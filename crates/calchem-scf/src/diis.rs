@@ -473,8 +473,16 @@ mod tests {
     #[test]
     fn test_disk_diis_never_falls_back_to_ram_on_io_error() {
         // 1. Directory unavailable (file-as-directory or invalid path)
-        let bad_dir = std::path::PathBuf::from("NUL:\\invalid\\calchem_diis_bad_dir");
+        // Cross-platform: a path whose parent is a regular file can never be created as a directory.
+        let blocker = std::env::temp_dir().join(format!(
+            "calchem_diis_blocker_{}_{}",
+            std::process::id(),
+            "lib"
+        ));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let bad_dir = blocker.join("calchem_diis_bad_dir");
         assert!(DiskDiisStore::create_in_dir(&bad_dir, 4, 4, 4).is_err());
+        let _ = std::fs::remove_file(&blocker);
 
         // 2. Inject real write/read failure into a live DiisState instance by replacing its file handle
         // with a read-only handle, and verify try_push_and_extrapolate returns Err without populating RAM
