@@ -1,1 +1,0 @@
-// Libxc & native functionals

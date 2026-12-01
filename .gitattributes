@@ -1,0 +1,3 @@
+# Mark vendored DFT-D3 parameter tables and historical audit artifacts so GitHub Linguist reflects Rust + CUDA core
+crates/calchem-dft/data/** linguist-vendored
+docs/** linguist-documentation
