@@ -39,7 +39,8 @@ Workspace resource discipline caps active threads at `<= 8` (`RAYON_NUM_THREADS=
 ```powershell
 $env:RAYON_NUM_THREADS = "4"
 $env:OMP_NUM_THREADS = "1"
-$env:CARGO_TARGET_DIR = "E:\YDW\Trae_Gaussian\build_target"
+# Optional: redirect Cargo build artifacts if desired
+# $env:CARGO_TARGET_DIR = ".\build_target"
 
 # Full Rust workspace test suite
 cargo test --workspace --no-fail-fast --jobs 4
@@ -48,7 +49,7 @@ cargo test --workspace --no-fail-fast --jobs 4
 cargo clippy --workspace --all-targets --jobs 4
 
 # Python contract verification tests
-python -m unittest discover -s E:\YDW\Trae_Gaussian\scripts -p "test_*.py" -v
+python -m unittest discover -s scripts -p "test_*.py" -v
 
 # Build release native CLI binary
 cargo build --release -p calchem-cli --jobs 4
@@ -84,7 +85,7 @@ calchem_cli mol.xyz --task opt --threads 4 --method rks --xc b3lyp --basis "6-31
 
 ## Verified Benchmarks & Reference Comparisons (`v0.3.0`, SHA256 `C9F553BB...`)
 
-All Phase 3 final runs were executed on the frozen `C9F553BB...` binary (`NewerThanExeCount = 0`) and archived under `D:\YDW\Calc\qc_benchmark_runs\phase3_m6\final_benchmarks\`. Pure CPU 8-thread (`AMD Ryzen 7 9700X`, `CALCHEM_DISABLE_GPU=1`) and **`含 GPU`** (`RTX 5060 Ti 8 GiB + 8T CPU`, `gpu_fallback_invocations = 0`) runs are separated strictly per `AGENTS.md` §2. Basis sets use Cartesian `6D/10F`, convergence thresholds `1e-10 / 1e-8`, and `Fine` grid unless noted (`Coarse` for 60/183-atom cases); G16 references run on the same host with 8 CPU threads unless noted.
+All Phase 3 final runs were executed on the frozen `C9F553BB...` binary (`NewerThanExeCount = 0`) using the Phase 3 M6 benchmark suite (`scripts/verify_calchem_job.py`). Pure CPU 8-thread (`AMD Ryzen 7 9700X`, `CALCHEM_DISABLE_GPU=1`) and **`含 GPU`** (`RTX 5060 Ti 8 GiB + 8T CPU`, `gpu_fallback_invocations = 0`) runs are separated strictly per `AGENTS.md` §2. Basis sets use Cartesian `6D/10F`, convergence thresholds `1e-10 / 1e-8`, and `Fine` grid unless noted (`Coarse` for 60/183-atom cases); G16 references run on the same host with 8 CPU threads unless noted.
 
 ### Pure CPU 8T Results (vs `v0.2.3` CPU 8T & G16 CPU 8T)
 
