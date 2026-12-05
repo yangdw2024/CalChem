@@ -4,9 +4,11 @@ use calchem_model::{CalcError, Molecule, ScfOptions};
 use calchem_tensor::Matrix2D;
 use serde::{Deserialize, Serialize};
 
+pub mod dlc;
 pub mod irc;
 pub mod prfo;
 
+pub use dlc::{build_primitive_ics, eval_primitives_and_b, DlcSubspace, PrimitiveIc};
 pub use irc::{run_irc, IrcBranch, IrcDirection, IrcOptions, IrcPoint, IrcResult};
 pub use prfo::{search_transition_state, TsOptions, TsResult};
 
