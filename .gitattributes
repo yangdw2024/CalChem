@@ -1,0 +1,6 @@
+# Keep GitHub Linguist language statistics focused on the Rust + CUDA core
+scripts/** linguist-generated
+benchmarks/** linguist-vendored
+crates/calchem-dft/data/** linguist-vendored
+crates/calchem-basis/data/** linguist-vendored
+docs/audits/** linguist-documentation

@@ -1,6 +1,7 @@
 # CalChem 全量问题台账与分阶段推进总规划
 
 > **生效日期**：2026-11-26（`v0.3.0` Phase 3 + Tier-5 加固发布版）  
+> **Phase 4 规划状态**：`Phase 4 / v0.4.0` 蓝图已于 `2026-11-26` 冻结；在正式启动实施前，`crates/` 源码与发布基线仍冻结于 `v0.3.0`（`master 2849318` / `C9F553BB...`）。  
 > **强制前置约束**：本规划下的一切研发、测试、基准对比与汇报，必须无条件遵守仓库根目录最高执行铁律 [AGENTS.md](file:///E:/YDW/Trae_Gaussian/AGENTS.md)。
 
 ---
@@ -38,15 +39,16 @@
 - **OPEN-04（Phase 3 CPU + GPU 攻坚）**：✅ 已交付 `v0.3.0`（`C9F553BB...`、`230/0/1`、`clippy=0`、CPU `83/92` & GPU `65/74` `fb=0`），并将遗留的梯度网格偏差/耗时、PBE RI-J 偏差与 `C2H3F` TD-DFT 根序拆分至下方 **OPEN-09 / OPEN-10** 跟进。
 - **OPEN-06（文档纠偏与 `v0.2.3` / `v0.3.0` 发布对齐）**：✅ 已对齐并随 `v0.3.0` 更新发布。
 
-### 2.2 尚未闭合的待办问题（按优先级排序）
+### 2.2 尚未闭合的待办问题（按 `2026-11-26` 冻结的 Phase 4 / `v0.4.0` 优先级排序）
 
 | 编号 | 优先级 | 问题描述 | 根因 / 现状 | 关单验收标准 |
 |---|---|---|---|---|
-| **OPEN-09** | **P0** | Caffeine/IC2F `Fine` 格点梯度偏差（`1.39e-4–2.22e-4 Eh/Bohr`）与解析梯度速度慢于 G16；`C2H3F` TD-DFT 根序差异 | `Fine` vs G16 `UltraFine` 格点敏感性及解析梯度阶段仍慢于 G16 8T；`C2H3F` `nstates=3` 与 G16 排序差异 | 核明格点收敛及解析梯度热点提速；确认 `C2H3F` 根序与 `UltraFine` 梯度与 G16 对齐至 `< 1e-4 Eh/Bohr` |
-| **OPEN-10** | **P1** | `PBE/auto-jfit`（`-0.13` 至 `-2.10 kcal/mol`）与 `STO-3G` RI-J（`-4.08 kcal/mol`）误差 | AutoAux 在 `PBE` / `STO-3G` 下库仑密度拟合残差偏大 | 极化基组 `PBE/auto-jfit` 收口至 `<= 0.1 kcal/mol`（或明确规则边界） |
-| **OPEN-05** | **P1** | 优化器为笛卡尔 BFGS，缺少冗余内坐标（DLC） | Rust `calchem-opt` 当前仅实现笛卡尔 BFGS/P-RFO | 在 `calchem-opt` 实现真实 DLC + 信赖域 RFO；咖啡因完整 Opt 收敛步数实测下降且驻点 Freq 0 虚频 |
-| **OPEN-07** | **P2** | `ubuntu-latest` CI 测试失败与第三方四引擎对照（ORCA/REST/G16 5D-6D）未闭环 | `v0.2.3` GitHub Actions `45367616846` Linux 权限相关 `disk_diis` 单测在容器权限模型下未拒绝写目录 | 修复 Linux `disk_diis` 测试并使 `ubuntu-latest` CI 全绿；恢复 Pueue（2×4 核上限）并补完四引擎对照表 |
-| **OPEN-08** | **P2** | 中大体系（72 / 94 / 199 / 726 原子）极化基组与梯度/频率缺实测 | 当前仅 `pm6_l8bo_60` / `D18` 单点 SCF 收敛（无 G16 对照） | 按 `24 -> 72 -> 94 -> 199 -> 726` 阶梯实测，落盘完整收敛 JSON + 峰值 RSS/VRAM |
+| **OPEN-09** | **P0（Phase 4 M1 + M2）** | 格点梯度偏差（`1.39e-4–2.22e-4 Eh/Bohr`）、全尺度 Pure CPU 8T 性能慢于 G16、`C2H3F` TD-DFT 根序差异 & `ethanol/DMSO` SMD CDS 符号偏差 | Becke `k=3` 与 G16 `UltraFine` 格点差异；`EriPairData` 堆分配/串行 1e 导数/缺 SIMD 与 RSH 筛选导致 `post_scf`（`231.9 s`/`346.8 s`）与 `wB97X-D`（`249.7 s`）慢于 G16；`C2H3F` G16 `nstates=3` 漏根待交叉核实 | 引入 SSF + 剪枝 SG-3/UltraFine 格点（CPU/GPU 含权重核导数）使梯度 `< 1e-4 Eh/Bohr`；全尺度（20–24 原子经典全集 + 60 原子 `pm6_l8bo_60`）Pure CPU 8T 全面快于 G16 8T（L1 不达标则自动触发 L2 COSX/RI-K），`含 GPU` `fb == 0`；`C2H3F` TD-DFT 与 `ethanol/DMSO` CDS 偏差清零 |
+| **OPEN-10** | **P0（Phase 4 M1）** | `PBE/auto-jfit`（`-0.13` 至 `-2.10 kcal/mol`）、`def2-jfit-f`（`-0.12` / `-0.36 kcal/mol`）与 `STO-3G` RI-J（`-4.08 kcal/mol`）误差 | AutoAux 指数/公比及 `compact_large` 规则在 `PBE` 下欠拟合；`def2-jfit-f` 在 `6D/10F` 下归一化/收缩待审计 | 升级 `auto-jfit` 与修正 `def2-jfit-f`，使极化基组 `PBE/B3LYP` 均 `<= 0.1 kcal/mol`（`trunc == 0`）；`STO-3G + --rij` 输出显式精度告警并建议 `--direct` |
+| **OPEN-05** | **P1（Phase 4 M3）** | 优化器为笛卡尔 BFGS，缺少冗余内坐标（DLC）与驻点衔接工作流 | Rust `calchem-opt` 当前仅实现笛卡尔 BFGS/P-RFO | 实现完整 DLC（成键 + 氢键 + 分子间非键、Wilson $B$ / SVD、信赖域 RFO 极小值 + TS P-RFO + IRC）与 `Opt -> Freq` 闭环；极小值步数下降且 `n_imag == 0`，经典 TS `n_imag == 1` |
+| **OPEN-11** | **P1（Phase 4 M3 新增）** | 解析 PCM/SMD 核梯度未实现，CLI `--solv` 仅支持单点能 | `calchem-solv/src/gradient.rs` `compute_pcm_gradient_analytic` 为 `UnsupportedMethod` 空桩，`cavity.rs` 为硬截断 | 升级 SwiG 光滑空腔、实现解析 `C-PCM/COSMO/IEF-PCM/SMD` 核梯度与 SMD-CDS 核导数（全松弛 SCRF vs 中心 FD `< 1e-6 Eh/Bohr`），打通 CLI `--solv ... --task grad/opt/freq` |
+| **OPEN-07** | **P2（拆分为 Phase 4 M4 与 Phase 5）** | `ubuntu-latest` CI `disk_diis` 测试失败、crate 版本未对齐、四引擎对照表未闭环 | `diis.rs:476` 使用 Windows 专用 `"NUL:\..."` 路径；`crates/*/Cargo.toml` 停留在 `0.2.2` | **Phase 4 M4**：修复跨平台 `disk_diis` 测试使 Linux/Windows CI 全绿，并统一 `crates/*/Cargo.toml` 与 `npm/` 至 `0.4.0`；**Phase 5**：补完 G16/ORCA/REST 四引擎同条件全表 |
+| **OPEN-08** | **P2（Phase 5 / `v0.5.0` Non-goal）** | `72 / 94 / 199 / 726` 原子超大体系与球谐 `5D/7F` / `def2` / meta-GGA / 激发态梯度 | 超出 `v0.4.0` 聚焦 20–60 原子高精度高速闭环的范围 | **明确延后至 Phase 5 (`v0.5.0`)**：`5D/7F` + `def2-SVP/TZVP` / `6-311G(d,p)`、meta-GGA（`M06-2X/r2SCAN`）、UKS/RI-J/激发态梯度 TD-DFT 及 `72–726` 原子大体系阶梯 |
 
 ---
 
@@ -57,8 +59,8 @@ flowchart LR
     P1["Phase 1: 精度与正确性收口\n(OPEN-01 / 02 / 03) ✅"]
     P2["Phase 2: 文档纠偏与 v0.2.3 发布\n(OPEN-06) ✅"]
     P3["Phase 3: CPU/GPU 攻坚与 v0.3.0 发布\n(OPEN-04 + Tier-5) ✅"]
-    P4["Phase 4: 梯度/PBE/TD-DFT 遗留闭环 + DLC 优化器\n(OPEN-09 / 10 / 05)"]
-    P5["Phase 5: Linux CI + 四引擎对齐与大体系验证\n(OPEN-07 / 08)"]
+    P4["Phase 4 (v0.4.0): 精度清零 + 全尺度反超G16 + DLC & 解析PCM/SMD Opt + Linux CI\n(Wave A: G16基线/M1/M2 -> Wave B: M3/M4)"]
+    P5["Phase 5 (v0.5.0): 5D/7F + def2/meta-GGA + 四引擎全表 + 72–726原子\n(OPEN-07后半 / OPEN-08)"]
     P1 --> P2 --> P3 --> P4 --> P5
 ```
 
@@ -67,6 +69,12 @@ flowchart LR
 - **Phase 2（`OPEN-06`）**：✅ `v0.2.3` 提交、打 tag、`windows-latest` CI 与 GitHub Release / `npm@0.2.3` 发布完成。
 - **Phase 3（`OPEN-04` + Tier-5 加固 + `v0.3.0`）**：✅ 完成纯 CPU（DirectFock 筛选缓存、增量 ΔP、SAD 初猜、TD-DFT 批量收缩）与 CUDA GPU（F-shell `L<=3` RI-J 3c、杂化 `Direct-K`、TD-DFT 响应收缩、解析梯度）全链路开发、3 轮 Tier-5 对抗加固（`230/0/1`、`clippy=0`）、92 CPU / 74 GPU E2E 复测及独立 `VICTORY CONFIRMED` 终验，并推进 `v0.3.0` GitHub/npm 发布。
 
-### 后续待办阶段
-- **Phase 4（`OPEN-09 / OPEN-10 / OPEN-05`）**：攻关 `Fine`/`UltraFine` 解析梯度精度与提速、`PBE/auto-jfit` 精度、`C2H3F` LR-TDDFT 根序，以及 `calchem-opt` 冗余内坐标（DLC）+ 咖啡因完整 `Opt -> Freq` 零虚频闭环。
-- **Phase 5（`OPEN-07 / OPEN-08`）**：修复 `ubuntu-latest` `disk_diis` CI、补完四引擎同条件对照、完成 `72 -> 94 -> 199 -> 726` 原子极化基组阶梯实测。
+### Phase 4 / `v0.4.0` 冻结蓝图（分两波推进，目标产物统一落盘 `D:\YDW\Calc\qc_benchmark_runs\phase4\`）
+- **Wave A（基线补齐 + M1 精度清零 + M2 全尺度性能攻坚）**：
+  - **Phase A0**：补齐 `C2H3F (nstates=10)`、`Aspirin`、`Alanine dipeptide`、`Anthracene`、`Benzene dimer`、`SN2 TS`、`Diels-Alder TS`、`Acetic/Ethanol` SMD(Water/DMSO) 与 `pm6_l8bo_60`（PBE+B3LYP `sp`/`force`）同机 G16 8T 基准。
+  - **M1**：SSF + 剪枝 SG-3/UltraFine 格点（CPU/GPU 含权重核导数）收口梯度 `< 1e-4 Eh/Bohr`；升级 `auto-jfit` 与修复 `def2-jfit-f` 使极化基组 `PBE/B3LYP <= 0.1 kcal/mol`（`STO-3G+--rij` 显式告警）；闭环 `C2H3F` TD-DFT 根序与 `ethanol/DMSO` SMD CDS 符号偏差；原 E2E 92 CPU / 74 GPU **0 FAIL**。
+  - **M2**：先做 `CALCHEM_PROFILE=1` 阶段耗时拆解，再按 L1（去 `EriPairData` 堆分配 `vrr_cache`、收缩级 HGP/MD + 平移不变性、Zen 5 AVX2/AVX-512 SIMD、并行 1e 导数、格点复用、RSH 筛选、CUDA 权重导数/grad4c 优化）实施；若 L1 后 20–24 原子或 60 原子 `pm6_l8bo_60` 任一 Pure CPU 8T 指标仍慢于 G16 8T，则**自动触发 L2（COSX / RI-K 含解析梯度）**，直至全尺度 Pure CPU 8T 全面快于 G16 8T 且 `含 GPU` `fb == 0`。
+- **Wave B（M3 气液相实用闭环 + M4 重度全集终验与封板）**：
+  - **M3**：`calchem-opt` 实现完整 DLC（成键 + 氢键 + 分子间非键、Wilson $B$/SVD、信赖域 RFO + TS P-RFO + IRC）与 `Opt -> Freq` 闭环；`calchem-solv` 升级 SwiG 光滑空腔并实现解析 `C-PCM/COSMO/IEF-PCM/SMD` 核梯度（全松弛 SCRF vs FD `< 1e-6 Eh/Bohr`），打通 CLI 液相 Grad/Opt/Freq。
+  - **M4**：完成重度化学全集（`Caffeine`, `IC2F`, `Anthracene`, `Aspirin`, `Alanine dipeptide`, `Benzene dimer`, `SN2 TS`, `Diels-Alder TS`, `Acetic/Ethanol/Aspirin` SMD, `pm6_l8bo_60`）终验；修复 Linux CI `disk_diis` 单测；统一 14 个 `Cargo.toml` 与 `npm/` 至 `0.4.0` 并冻结单 SHA256 发布。
+- **Non-goals（延后至 Phase 5 / `v0.5.0`）**：球谐 `5D/7F`、`def2-SVP/TZVP` / `6-311G(d,p)` / 弥散 `+`、meta-GGA（`M06-2X/r2SCAN/TPSSh`）、UKS/RI-J/激发态梯度 TD-DFT、G16/ORCA/REST 四引擎全表、`72–726` 原子阶梯实测、解析 Hessian。

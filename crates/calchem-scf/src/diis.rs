@@ -40,10 +40,6 @@ impl DiskDiisStore {
                 return PathBuf::from(trimmed).join("diis_spill");
             }
         }
-        let d_drive = PathBuf::from(r"D:\");
-        if d_drive.exists() {
-            return PathBuf::from(r"D:\YDW\Calc\calchem_diis_spill");
-        }
         std::env::temp_dir().join("calchem_diis_spill")
     }
 
@@ -472,9 +468,21 @@ mod tests {
 
     #[test]
     fn test_disk_diis_never_falls_back_to_ram_on_io_error() {
-        // 1. Directory unavailable (file-as-directory or invalid path)
-        let bad_dir = std::path::PathBuf::from("NUL:\\invalid\\calchem_diis_bad_dir");
-        assert!(DiskDiisStore::create_in_dir(&bad_dir, 4, 4, 4).is_err());
+        // 1. Directory unavailable (portable across Windows & Linux: existing regular file as dir)
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let blocker_file = std::env::temp_dir().join(format!(
+            "calchem_diis_dir_blocker_{}_{}.tmp",
+            std::process::id(),
+            DIIS_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&blocker_file, b"blocker").unwrap();
+        let _blocker_guard = TempFileGuard(blocker_file.clone());
+        assert!(DiskDiisStore::create_in_dir(&blocker_file, 4, 4, 4).is_err());
 
         // 2. Inject real write/read failure into a live DiisState instance by replacing its file handle
         // with a read-only handle, and verify try_push_and_extrapolate returns Err without populating RAM
