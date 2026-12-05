@@ -548,9 +548,11 @@ fn scf_gradient_core(
         vec![[0.0; 3]; n_atoms]
     };
 
-    let mut grad = vec![[0.0; 3]; n_atoms];
-    for a in 0..n_atoms {
-        for q in 0..3 {
+    let grad_flat: Vec<f64> = (0..(n_atoms * 3))
+        .into_par_iter()
+        .map(|aq| {
+            let a = aq / 3;
+            let q = aq % 3;
             let g_nuc = nuclear_repulsion_derivative_with_basis(mol, basis, a, q);
             let (ds, dt, dv) = one_electron_derivative(mol, basis, a, q);
             let mut g_1e = 0.0;
@@ -561,8 +563,12 @@ fn scf_gradient_core(
                 }
             }
             let g_ri = g_j_ri.as_ref().map_or(0.0, |g| g[a][q]);
-            grad[a][q] = g_nuc + g_1e + g_2e_total[a][q] + g_ri;
-        }
+            g_nuc + g_1e + g_2e_total[a][q] + g_ri
+        })
+        .collect();
+    let mut grad = vec![[0.0; 3]; n_atoms];
+    for a in 0..n_atoms {
+        grad[a] = [grad_flat[a * 3], grad_flat[a * 3 + 1], grad_flat[a * 3 + 2]];
     }
     Ok((grad, gpu_kernel_invocations, gpu_fallback_invocations))
 }

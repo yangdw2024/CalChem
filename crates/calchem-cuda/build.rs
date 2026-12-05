@@ -1,29 +1,167 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn detect_nvcc_supported_archs() -> Vec<u32> {
+    let out = match Command::new("nvcc").arg("--list-gpu-arch").output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => return Vec::new(),
+    };
+    let mut archs = Vec::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(num) = trimmed.strip_prefix("compute_") {
+            if let Ok(v) = num.parse::<u32>() {
+                archs.push(v);
+            }
+        }
+    }
+    archs
+}
+
+fn select_target_archs() -> Vec<u32> {
+    let requested: Vec<u32> = if let Ok(raw) = env::var("CALCHEM_CUDA_ARCHS") {
+        raw.split([',', ';', ' '])
+            .filter_map(|s| s.trim().trim_start_matches("sm_").trim_start_matches("compute_").parse::<u32>().ok())
+            .collect()
+    } else {
+        vec![80, 86, 89, 90, 120]
+    };
+
+    let supported = detect_nvcc_supported_archs();
+    if supported.is_empty() {
+        return if requested.is_empty() { vec![80, 86, 89, 90, 120] } else { requested };
+    }
+    let filtered: Vec<u32> = requested
+        .into_iter()
+        .filter(|a| supported.contains(a))
+        .collect();
+    if !filtered.is_empty() {
+        filtered
+    } else if let Some(&max_arch) = supported.iter().max() {
+        vec![max_arch]
+    } else {
+        vec![80]
+    }
+}
+
+fn find_nvcc_path() -> Option<PathBuf> {
+    if let Ok(cuda_path) = env::var("CUDA_PATH") {
+        let exe = if cfg!(target_os = "windows") { "nvcc.exe" } else { "nvcc" };
+        let cand = PathBuf::from(&cuda_path).join("bin").join(exe);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let probe = if cfg!(target_os = "windows") { "where" } else { "which" };
+    if let Ok(out) = Command::new(probe).arg("nvcc").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Some(first) = s.lines().next() {
+                let p = PathBuf::from(first.trim());
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_cuda_lib_dir(nvcc_path: &Path) -> Option<PathBuf> {
+    let subdirs: &[&[&str]] = if cfg!(target_os = "windows") {
+        &[&["lib", "x64"], &["lib64"], &["lib"]]
+    } else {
+        &[&["lib64"], &["lib"]]
+    };
+
+    if let Ok(cuda_path) = env::var("CUDA_PATH") {
+        let base = PathBuf::from(cuda_path);
+        for sub in subdirs {
+            let mut p = base.clone();
+            for s in *sub {
+                p.push(s);
+            }
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+
+    if let Some(bin_dir) = nvcc_path.parent() {
+        if let Some(root) = bin_dir.parent() {
+            for sub in subdirs {
+                let mut p = root.to_path_buf();
+                for s in *sub {
+                    p.push(s);
+                }
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_windows_ccbin() -> Option<PathBuf> {
+    if let Ok(ccbin) = env::var("CALCHEM_CUDA_CCBIN") {
+        let p = PathBuf::from(ccbin.trim());
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(vc_tools) = env::var("VCToolsInstallDir") {
+        let p = PathBuf::from(vc_tools.trim())
+            .join("bin")
+            .join("Hostx64")
+            .join("x64");
+        if p.join("cl.exe").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(out) = Command::new("where").arg("cl.exe").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Some(first) = s.lines().next() {
+                if let Some(parent) = PathBuf::from(first.trim()).parent() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn push_gencode_args(cmd: &mut Command, archs: &[u32]) {
+    for &a in archs {
+        cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+    }
+    // Always include PTX JIT fallback for forward compatibility across GPU generations
+    if let Some(&min_a) = archs.iter().min() {
+        cmd.arg(format!("-gencode=arch=compute_{min_a},code=compute_{min_a}"));
+    }
+}
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(no_cuda)");
     println!("cargo:rerun-if-changed=src/cuda_kernels.cu");
+    println!("cargo:rerun-if-env-changed=CALCHEM_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=CALCHEM_CUDA_CCBIN");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
-    let nvcc_check = Command::new("nvcc").arg("--version").output();
-    let has_nvcc = match nvcc_check {
-        Ok(out) => out.status.success(),
-        Err(_) => false,
-    };
-
-    if !has_nvcc {
+    let Some(nvcc_path) = find_nvcc_path() else {
         println!(
             "cargo:warning=NVCC not found; calchem-cuda will compile with CPU fallback stubs."
         );
         println!("cargo:rustc-cfg=no_cuda");
         return;
-    }
+    };
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let cu_path = manifest_dir.join("src").join("cuda_kernels.cu");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let cubin_path = out_dir.join("calchem_kernels_sm120.cubin");
+    let fatbin_path = out_dir.join("calchem_kernels.fatbin");
     let cubin_header_path = out_dir.join("calchem_cubin.h");
     let lib_name = if cfg!(target_os = "windows") {
         "calchem_cuda.lib"
@@ -32,26 +170,39 @@ fn main() {
     };
     let lib_path = out_dir.join(lib_name);
 
-    let mut compiled = false;
-    let ccbin = "D:\\MICROS~3\\VC\\Tools\\MSVC\\14.51.36231\\bin\\Hostx64\\x64";
+    let archs = select_target_archs();
+    let ccbin = if cfg!(target_os = "windows") {
+        detect_windows_ccbin()
+    } else {
+        env::var("CALCHEM_CUDA_CCBIN").ok().map(PathBuf::from)
+    };
 
-    // Step 1: Compile device kernel to native sm_120 cubin via NVCC
-    let cubin_cmd = format!(
-        "& nvcc -ccbin {ccbin} -arch=sm_120 --cubin -O3 -Xcompiler /MD -Xcompiler /wd4819 '{}' -o '{}'",
-        cu_path.display(),
-        cubin_path.display()
-    );
-    let cubin_ok = Command::new("powershell")
-        .arg("-NoProfile")
-        .arg("-Command")
-        .arg(&cubin_cmd)
+    // Step 1: Compile multi-arch device fatbin (+ PTX JIT fallback) via NVCC
+    let mut fb_cmd = Command::new(&nvcc_path);
+    if let Some(ref cc) = ccbin {
+        fb_cmd.arg("-ccbin").arg(cc);
+    }
+    push_gencode_args(&mut fb_cmd, &archs);
+    fb_cmd.arg("--fatbin").arg("-O3");
+    if cfg!(target_os = "windows") {
+        fb_cmd.args(["-Xcompiler", "/MD", "-Xcompiler", "/wd4819"]);
+    } else {
+        fb_cmd.args(["-Xcompiler", "-fPIC"]);
+    }
+    fb_cmd.arg(&cu_path).arg("-o").arg(&fatbin_path);
+
+    let fatbin_ok = fb_cmd
         .status()
-        .map(|s| s.success() && cubin_path.exists())
+        .map(|s| s.success() && fatbin_path.exists())
         .unwrap_or(false);
 
-    if cubin_ok {
-        if let Ok(bytes) = std::fs::read(&cubin_path) {
-            let mut header = String::from("// Auto-generated by build.rs from NVCC sm_120 cubin\n");
+    let mut compiled = false;
+    if fatbin_ok {
+        if let Ok(bytes) = std::fs::read(&fatbin_path) {
+            let mut header = format!(
+                "// Auto-generated by build.rs from multi-arch NVCC fatbin (archs: {:?} + PTX JIT)\n",
+                archs
+            );
             header.push_str("static const unsigned char CALCHEM_SM120_CUBIN[] = {");
             for (i, b) in bytes.iter().enumerate() {
                 if i % 16 == 0 {
@@ -63,40 +214,44 @@ fn main() {
             let _ = std::fs::write(&cubin_header_path, header);
         }
 
-        // Step 2: Compile host + device library via NVCC with embedded cubin header
-        let ps_cmd = format!(
-            "& nvcc -ccbin {ccbin} -arch=sm_120 --lib -O3 -DHAVE_CALCHEM_CUBIN_H -I'{}' -Xcompiler /MD -Xcompiler /wd4819 '{}' -o '{}'",
-            out_dir.display(),
-            cu_path.display(),
-            lib_path.display()
-        );
-        if let Ok(s) = Command::new("powershell")
-            .arg("-NoProfile")
-            .arg("-Command")
-            .arg(&ps_cmd)
-            .status()
-        {
+        // Step 2: Compile host + device static library embedding the multi-arch fatbin header
+        let mut lib_cmd = Command::new(&nvcc_path);
+        if let Some(ref cc) = ccbin {
+            lib_cmd.arg("-ccbin").arg(cc);
+        }
+        push_gencode_args(&mut lib_cmd, &archs);
+        lib_cmd
+            .arg("--lib")
+            .arg("-O3")
+            .arg("-DHAVE_CALCHEM_CUBIN_H")
+            .arg(format!("-I{}", out_dir.display()));
+        if cfg!(target_os = "windows") {
+            lib_cmd.args(["-Xcompiler", "/MD", "-Xcompiler", "/wd4819"]);
+        } else {
+            lib_cmd.args(["-Xcompiler", "-fPIC"]);
+        }
+        lib_cmd.arg(&cu_path).arg("-o").arg(&lib_path);
+
+        if let Ok(s) = lib_cmd.status() {
             if s.success() && lib_path.exists() {
                 compiled = true;
             }
         }
     }
 
-    // Never substitute an unverified prebuilt archive after a source build failure:
-    // it can silently reintroduce old kernels and invalidate every source-level fix.
-
     if compiled {
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static=calchem_cuda");
-
-        if let Ok(cuda_path) = env::var("CUDA_PATH") {
-            let p = PathBuf::from(cuda_path).join("lib").join("x64");
-            println!("cargo:rustc-link-search=native={}", p.display());
-        } else {
-            println!("cargo:rustc-link-search=native=D:\\NVIDIA_CUDA_Toolkit\\lib\\x64");
-            println!("cargo:rustc-link-search=native=C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.3\\lib\\x64");
+        if let Some(lib_dir) = detect_cuda_lib_dir(&nvcc_path) {
+            println!("cargo:rustc-link-search=native={}", lib_dir.display());
         }
         println!("cargo:rustc-link-lib=static=cudart_static");
+        if !cfg!(target_os = "windows") {
+            println!("cargo:rustc-link-lib=dylib=stdc++");
+            println!("cargo:rustc-link-lib=dylib=dl");
+            println!("cargo:rustc-link-lib=dylib=pthread");
+            println!("cargo:rustc-link-lib=dylib=rt");
+        }
     } else {
         println!("cargo:warning=CUDA kernels could not be built; using CPU fallback");
         println!("cargo:rustc-cfg=no_cuda");

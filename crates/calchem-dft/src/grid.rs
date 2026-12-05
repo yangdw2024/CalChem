@@ -459,6 +459,38 @@ pub fn becke_weight_nuclear_gradient(
         dist_r[c] = (dx * dx + dy * dy + dz * dz).sqrt();
     }
 
+    // Fast SSF compact-support early exit:
+    // If any pair (host, b) has nu >= SSF_A, P_host == 0 and dP_host == 0 -> weight grad is 0.
+    // If all pairs (host, b) have nu <= -SSF_A, host cell is strictly 1 with 0 derivative -> weight grad is 0.
+    let r_host = dist_r[host];
+    let pos_host = mol.atoms[host].position_bohr;
+    let mut any_boundary = false;
+    for b in 0..n_atoms {
+        if b == host {
+            continue;
+        }
+        let pb = mol.atoms[b].position_bohr;
+        let r_hb = ((pos_host[0] - pb[0]).powi(2)
+            + (pos_host[1] - pb[1]).powi(2)
+            + (pos_host[2] - pb[2]).powi(2))
+        .sqrt();
+        if r_hb < 1e-14 {
+            continue;
+        }
+        let mu = ((r_host - dist_r[b]) / r_hb).clamp(-1.0, 1.0);
+        let a_hb = becke_asymmetry_param(mol.atoms[host].z, mol.atoms[b].z);
+        let nu = mu + a_hb * (1.0 - mu * mu);
+        if nu >= SSF_A {
+            return;
+        }
+        if nu > -SSF_A {
+            any_boundary = true;
+        }
+    }
+    if !any_boundary {
+        return;
+    }
+
     // Store s_mat[c * n + d] and ds_dmu[c * n + d] = ds(nu_cd)/d(mu_cd).
     let mut s_mat = vec![1.0f64; n_atoms * n_atoms];
     let mut ds_dmu = vec![0.0f64; n_atoms * n_atoms];
