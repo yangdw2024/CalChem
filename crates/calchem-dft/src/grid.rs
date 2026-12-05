@@ -114,29 +114,24 @@ pub fn becke_asymmetry_param(z_c: u8, z_d: u8) -> f64 {
     a.clamp(-0.5, 0.5)
 }
 
-#[inline]
-fn becke_poly1(x: f64) -> f64 {
-    0.5 * x * (3.0 - x * x)
-}
+/// Stratmann-Scuseria-Frisch (SSF, 1996) compact-support cutoff parameter $a = 0.64$.
+const SSF_A: f64 = 0.64;
 
+/// Evaluates SSF (1996) step function $s(\mu) = \frac{1}{2}(1 - g(\mu/a))$ and derivative $s'(\mu)$.
 #[inline]
-fn becke_poly1_deriv(x: f64) -> f64 {
-    1.5 * (1.0 - x * x)
-}
-
-/// Evaluates Becke $k = 3$ step function $s(\nu) = \frac{1}{2}(1 - p_3(\nu))$ and its derivative $s'(\nu)$.
-#[inline]
-fn becke_step_and_deriv(nu: f64) -> (f64, f64) {
-    let x = nu.clamp(-1.0, 1.0);
-    let f1 = becke_poly1(x);
-    let d1 = becke_poly1_deriv(x);
-    let f2 = becke_poly1(f1);
-    let d2 = becke_poly1_deriv(f1);
-    let f3 = becke_poly1(f2);
-    let d3 = becke_poly1_deriv(f2);
-    let s = 0.5 * (1.0 - f3);
-    let ds_dnu = -0.5 * d3 * d2 * d1;
-    (s, ds_dnu)
+fn becke_step_and_deriv(mu: f64) -> (f64, f64) {
+    if mu <= -SSF_A {
+        return (1.0, 0.0);
+    }
+    if mu >= SSF_A {
+        return (0.0, 0.0);
+    }
+    let x = mu / SSF_A;
+    let x2 = x * x;
+    let g = (1.0 / 16.0) * x * (35.0 + x2 * (-35.0 + x2 * (21.0 - 5.0 * x2)));
+    let omx2 = 1.0 - x2;
+    let dg_dx = (35.0 / 16.0) * omx2 * omx2 * omx2;
+    (0.5 * (1.0 - g), -0.5 * dg_dx / SSF_A)
 }
 
 fn radial_shell_count(z: u8, level: GridLevel) -> usize {
@@ -168,11 +163,17 @@ fn radial_shell_count(z: u8, level: GridLevel) -> usize {
                 90
             }
         }
-        GridLevel::UltraFine => 200,
+        GridLevel::UltraFine => {
+            if z <= 18 {
+                99
+            } else {
+                115
+            }
+        }
     }
 }
 
-/// SG-1 / Treutler-style radial-region angular pruning based on `r / R_BS`.
+/// SG-1 / SG-3 / Treutler-style radial-region angular pruning based on `r / R_BS`.
 fn pruned_angular_degree(r_bohr: f64, r_bs: f64, level: GridLevel) -> LebedevDegree {
     let ratio = r_bohr / r_bs.max(0.3);
     match level {
@@ -213,9 +214,22 @@ fn pruned_angular_degree(r_bohr: f64, r_bs: f64, level: GridLevel) -> LebedevDeg
                 LebedevDegree::N194
             }
         }
-        // Unpruned 590-point angular rule for convergence studies. This has
-        // different radial coordinates and atomic weights from Gaussian's grid.
-        GridLevel::UltraFine => LebedevDegree::N590,
+        // Pruned (99, 590) SG-3/UltraFine-class angular rule matching Gaussian 16 UltraFine density.
+        GridLevel::UltraFine => {
+            if ratio < 0.15 {
+                LebedevDegree::N50
+            } else if ratio < 0.45 {
+                LebedevDegree::N110
+            } else if ratio < 0.85 {
+                LebedevDegree::N194
+            } else if ratio < 1.35 {
+                LebedevDegree::N302
+            } else if ratio < 5.50 {
+                LebedevDegree::N590
+            } else {
+                LebedevDegree::N302
+            }
+        }
     }
 }
 
@@ -318,17 +332,17 @@ impl BeckeAtomTable {
 }
 
 #[inline(always)]
-fn becke_step_fast(nu: f64) -> f64 {
-    if nu <= -1.0 {
+fn becke_step_fast(mu: f64) -> f64 {
+    if mu <= -SSF_A {
         return 1.0;
     }
-    if nu >= 1.0 {
+    if mu >= SSF_A {
         return 0.0;
     }
-    let f1 = 0.5 * nu * (3.0 - nu * nu);
-    let f2 = 0.5 * f1 * (3.0 - f1 * f1);
-    let f3 = 0.5 * f2 * (3.0 - f2 * f2);
-    0.5 * (1.0 - f3)
+    let x = mu / SSF_A;
+    let x2 = x * x;
+    let g = (1.0 / 16.0) * x * (35.0 + x2 * (-35.0 + x2 * (21.0 - 5.0 * x2)));
+    0.5 * (1.0 - g)
 }
 
 /// Screened zero-allocation Becke partition weight for grid point `r` centered on `host`.
@@ -595,7 +609,7 @@ impl MolecularGrid {
         let est_raw_pts: usize = mol
             .atoms
             .iter()
-            .map(|a| radial_shell_count(a.z, level).max(radial_min).saturating_mul(590))
+            .map(|a| radial_shell_count(a.z, level).max(radial_min).saturating_mul(320))
             .fold(0usize, usize::saturating_add);
         if level == GridLevel::UltraFine && est_raw_pts > 2_000_000 {
             return true;
@@ -954,15 +968,15 @@ mod tests {
             "9-atom C4H4S UltraFine should materialize instead of streaming"
         );
 
-        // 22-atom molecule -> 22 * 200 * 590 = 2.596M raw pts > 2.0M -> stays streaming
-        let atoms_22: Vec<Atom> = (0..22)
+        // 80-atom molecule -> 80 * 99 * 320 = 2.53M est pts > 2.0M -> stays streaming
+        let atoms_80: Vec<Atom> = (0..80)
             .map(|i| Atom::from_angstrom("C", [i as f64 * 1.5, 0.0, 0.0]).unwrap())
             .collect();
-        let mol_22 = Molecule::new(atoms_22, 0, 1);
-        let grid_large = MolecularGrid::build(&mol_22, GridLevel::UltraFine);
+        let mol_80 = Molecule::new(atoms_80, 0, 1);
+        let grid_large = MolecularGrid::build(&mol_80, GridLevel::UltraFine);
         assert!(
             grid_large.is_streaming() && grid_large.points.is_empty(),
-            "22-atom UltraFine should stay streaming"
+            "80-atom UltraFine should stay streaming"
         );
     }
 }

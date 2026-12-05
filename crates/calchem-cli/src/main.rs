@@ -74,7 +74,7 @@ fn print_usage() {
          \t--method <rks|uks|rhf|uhf>           (default: rks)\n\
          \t--xc <functional>                    (default: b3lyp)\n\
          \t--basis <basis>                      (default: sto-3g)\n\
-         \t--grid <coarse|medium|fine|ultrafine> (default: coarse)\n\
+         \t--grid <coarse|medium|fine|ultrafine> (default: fine)\n\
          \t--rij                                Enable RI-J density fitting\n\
          \t--gpu                                Enable native CUDA GPU acceleration\n\
          \t--direct                             Enable Direct SCF (on-the-fly ERIs)\n\
@@ -122,7 +122,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut method = Method::Rks;
     let mut xc = "b3lyp".to_string();
     let mut basis = "sto-3g".to_string();
-    let mut grid = "coarse".to_string();
+    let mut grid = "fine".to_string();
     let mut jfit_basis = calchem_model::JFitBasis::Auto;
     let mut rij = false;
     let mut direct: Option<bool> = None;
@@ -738,6 +738,16 @@ fn run() -> Result<(), String> {
 
     let xc = XcFunctional::from_name(&cli.xc).map_err(|e| e.to_string())?;
     let grid_level = parse_grid_level(&cli.grid)?;
+    if cli.rij && cli.basis.trim().eq_ignore_ascii_case("sto-3g") {
+        eprintln!(
+            "Warning: --rij with minimal basis 'sto-3g' can exhibit >1 kcal/mol Coulomb fitting error; prefer --direct without --rij for minimal bases."
+        );
+    }
+    if matches!(cli.method, Method::Rks | Method::Uks) && grid_level == GridLevel::Coarse {
+        eprintln!(
+            "Warning: --grid coarse is intended for quick screening only; use --grid fine or --grid ultrafine for production energies and gradients."
+        );
+    }
 
     let reference = match cli.method {
         Method::Rhf => Reference::Rhf, Method::Uhf => Reference::Uhf,
