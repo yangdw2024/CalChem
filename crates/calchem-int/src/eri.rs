@@ -3,6 +3,29 @@ use crate::primitive::GaussianPair;
 use calchem_basis::Shell;
 use std::f64::consts::PI;
 
+/// Reusable generation-stamped flat VRR cache avoiding per-quartet heap allocations and `memset`.
+#[derive(Debug, Clone, Default)]
+pub struct EriVrrScratch {
+    vals: Vec<f64>,
+    stamps: Vec<u32>,
+    gen: u32,
+}
+
+impl EriVrrScratch {
+    #[inline]
+    pub fn reset(&mut self, len: usize) {
+        if len > self.vals.len() {
+            self.vals.resize(len, 0.0);
+            self.stamps.resize(len, 0);
+        }
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.stamps.fill(0);
+            self.gen = 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EriPairData {
     pub pair_ab: GaussianPair,
@@ -18,7 +41,7 @@ pub struct EriPairData {
     pub qd: [f64; 3],
     pub cd: [f64; 3],
     pub prefactor: f64,
-    pub boys: Vec<f64>,
+    pub boys: [f64; 20],
     pub rho_over_p: f64,
     pub rho_over_q: f64,
     pub inv_2zeta: f64,
@@ -42,6 +65,100 @@ impl EriPairData {
         max_cd: usize,
     ) -> Self {
         Self::new_with_omega(alpha, a, beta, b, gamma, c, delta, d, max_ab, max_cd, None)
+    }
+
+    /// Zero-allocation constructor backed by a reusable [`EriVrrScratch`] generation-stamped cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_omega_scratch(
+        scratch: &mut EriVrrScratch,
+        pair_ab: GaussianPair,
+        pair_cd: GaussianPair,
+        max_ab: usize,
+        max_cd: usize,
+        omega: Option<f64>,
+    ) -> Self {
+        let p = pair_ab.gamma;
+        let q = pair_cd.gamma;
+        let zeta = p + q;
+        let rho = p * q / zeta;
+        let inv_zeta = 1.0 / zeta;
+        let w = [
+            (p * pair_ab.p[0] + q * pair_cd.p[0]) * inv_zeta,
+            (p * pair_ab.p[1] + q * pair_cd.p[1]) * inv_zeta,
+            (p * pair_ab.p[2] + q * pair_cd.p[2]) * inv_zeta,
+        ];
+        let wp = [
+            w[0] - pair_ab.p[0],
+            w[1] - pair_ab.p[1],
+            w[2] - pair_ab.p[2],
+        ];
+        let wq = [
+            w[0] - pair_cd.p[0],
+            w[1] - pair_cd.p[1],
+            w[2] - pair_cd.p[2],
+        ];
+        let pqx = pair_ab.p[0] - pair_cd.p[0];
+        let pqy = pair_ab.p[1] - pair_cd.p[1];
+        let pqz = pair_ab.p[2] - pair_cd.p[2];
+        let pq2 = pqx * pqx + pqy * pqy + pqz * pqz;
+        let max_m = max_ab + max_cd;
+        debug_assert!(max_m < 20, "max_m={max_m} exceeds stack Boys buffer");
+        let mut boys = [0.0f64; 20];
+
+        let (t_arg, theta) = match omega {
+            Some(w_val) => {
+                debug_assert!(w_val.is_finite() && w_val >= 0.0);
+                let theta = w_val / w_val.hypot(rho.sqrt());
+                let theta_sq = theta * theta;
+                (rho * theta_sq * pq2, Some((theta, theta_sq)))
+            }
+            None => (rho * pq2, None),
+        };
+
+        boys_batch(max_m, t_arg, &mut boys[..=max_m]);
+        let prefactor = 2.0 * PI.powf(2.5) / (p * q * zeta.sqrt()) * pair_ab.kab * pair_cd.kab;
+
+        if let Some((theta, theta_sq)) = theta {
+            let mut curr_theta = theta;
+            for item in boys.iter_mut().take(max_m + 1) {
+                *item *= curr_theta;
+                curr_theta *= theta_sq;
+            }
+        }
+
+        let da = max_ab + 1;
+        let dc = max_cd + 1;
+        let dm = max_m + 1;
+        let cache_len = if max_m == 0 {
+            0
+        } else {
+            da * da * da * dc * dc * dc * dm
+        };
+        scratch.reset(cache_len);
+
+        Self {
+            qc: pair_cd.pa,
+            qd: pair_cd.pb,
+            cd: pair_cd.ab,
+            pair_ab,
+            pair_cd,
+            p,
+            q,
+            zeta,
+            rho,
+            w,
+            wp,
+            wq,
+            prefactor,
+            boys,
+            rho_over_p: rho / p,
+            rho_over_q: rho / q,
+            inv_2zeta: 0.5 * inv_zeta,
+            max_ab,
+            max_cd,
+            max_m,
+            vrr_cache: Vec::new(),
+        }
     }
 
     pub fn new_with_omega(
@@ -82,7 +199,7 @@ impl EriPairData {
             + (pair_ab.p[1] - pair_cd.p[1]).powi(2)
             + (pair_ab.p[2] - pair_cd.p[2]).powi(2);
         let max_m = max_ab + max_cd;
-        let mut boys = vec![0.0; max_m + 1];
+        let mut boys = [0.0f64; 20];
 
         let (t_arg, theta) = match omega {
             Some(w_val) => {
@@ -98,14 +215,14 @@ impl EriPairData {
             None => (rho * pq2, None),
         };
 
-        boys_batch(max_m, t_arg, &mut boys);
+        boys_batch(max_m, t_arg, &mut boys[..=max_m]);
         let prefactor = 2.0 * PI.powf(2.5) / (p * q * zeta.sqrt()) * pair_ab.kab * pair_cd.kab;
 
         let (rho_over_p, rho_over_q, inv_2zeta) = if let Some((theta, theta_sq)) = theta {
             let mut curr_theta = theta;
             let theta2 = theta_sq;
-            for m in 0..=max_m {
-                boys[m] *= curr_theta;
+            for item in boys.iter_mut().take(max_m + 1) {
+                *item *= curr_theta;
                 curr_theta *= theta2;
             }
             (rho / p, rho / q, 1.0 / (2.0 * zeta))
@@ -249,6 +366,110 @@ impl EriPairData {
             }
         }
         self.vrr(a, c, 0)
+    }
+
+    /// Zero-allocation Obara-Saika VRR backed by a generation-stamped [`EriVrrScratch`].
+    pub fn vrr_with_scratch(&self, scratch: &mut EriVrrScratch, a: [u8; 3], c: [u8; 3], m: usize) -> f64 {
+        if a == [0, 0, 0] && c == [0, 0, 0] {
+            return self.prefactor * self.boys[m];
+        }
+
+        let cache_idx = self.vrr_index(a, c, m);
+        if scratch.stamps[cache_idx] == scratch.gen {
+            return scratch.vals[cache_idx];
+        }
+
+        for axis in 0..3 {
+            if a[axis] > 0 {
+                let mut a1 = a;
+                a1[axis] -= 1;
+
+                let v_m = self.vrr_with_scratch(scratch, a1, c, m);
+                let v_m1 = self.vrr_with_scratch(scratch, a1, c, m + 1);
+                let mut val = self.pair_ab.pa[axis] * v_m + self.wp[axis] * v_m1;
+
+                if a1[axis] > 0 {
+                    let mut a2 = a1;
+                    a2[axis] -= 1;
+                    let v2_m = self.vrr_with_scratch(scratch, a2, c, m);
+                    let v2_m1 = self.vrr_with_scratch(scratch, a2, c, m + 1);
+                    val += (a1[axis] as f64) / (2.0 * self.p) * (v2_m - self.rho_over_p * v2_m1);
+                }
+
+                if c[axis] > 0 {
+                    let mut c1 = c;
+                    c1[axis] -= 1;
+                    let vc_m1 = self.vrr_with_scratch(scratch, a1, c1, m + 1);
+                    val += (c[axis] as f64) * self.inv_2zeta * vc_m1;
+                }
+
+                scratch.stamps[cache_idx] = scratch.gen;
+                scratch.vals[cache_idx] = val;
+                return val;
+            }
+        }
+
+        for axis in 0..3 {
+            if c[axis] > 0 {
+                let mut c1 = c;
+                c1[axis] -= 1;
+
+                let v_m = self.vrr_with_scratch(scratch, a, c1, m);
+                let v_m1 = self.vrr_with_scratch(scratch, a, c1, m + 1);
+                let mut val = self.qc[axis] * v_m + self.wq[axis] * v_m1;
+
+                if c1[axis] > 0 {
+                    let mut c2 = c1;
+                    c2[axis] -= 1;
+                    let v2_m = self.vrr_with_scratch(scratch, a, c2, m);
+                    let v2_m1 = self.vrr_with_scratch(scratch, a, c2, m + 1);
+                    val += (c1[axis] as f64) / (2.0 * self.q) * (v2_m - self.rho_over_q * v2_m1);
+                }
+
+                scratch.stamps[cache_idx] = scratch.gen;
+                scratch.vals[cache_idx] = val;
+                return val;
+            }
+        }
+
+        unreachable!()
+    }
+
+    pub fn hrr_ket_with_scratch(&self, scratch: &mut EriVrrScratch, a: [u8; 3], c: [u8; 3], d: [u8; 3]) -> f64 {
+        for axis in 0..3 {
+            if d[axis] > 0 {
+                let mut d1 = d;
+                d1[axis] -= 1;
+                let mut c_plus = c;
+                c_plus[axis] += 1;
+                let t1 = self.hrr_ket_with_scratch(scratch, a, c_plus, d1);
+                let t2 = self.hrr_ket_with_scratch(scratch, a, c, d1);
+                return t1 + self.cd[axis] * t2;
+            }
+        }
+        self.vrr_with_scratch(scratch, a, c, 0)
+    }
+
+    pub fn hrr_bra_with_scratch(
+        &self,
+        scratch: &mut EriVrrScratch,
+        a: [u8; 3],
+        b: [u8; 3],
+        c: [u8; 3],
+        d: [u8; 3],
+    ) -> f64 {
+        for axis in 0..3 {
+            if b[axis] > 0 {
+                let mut b1 = b;
+                b1[axis] -= 1;
+                let mut a_plus = a;
+                a_plus[axis] += 1;
+                let t1 = self.hrr_bra_with_scratch(scratch, a_plus, b1, c, d);
+                let t2 = self.hrr_bra_with_scratch(scratch, a, b1, c, d);
+                return t1 + self.pair_ab.ab[axis] * t2;
+            }
+        }
+        self.hrr_ket_with_scratch(scratch, a, c, d)
     }
 
     /// Obara-Saika Horizontal Recurrence Relation (HRR) on bra centers `(a, b)`:

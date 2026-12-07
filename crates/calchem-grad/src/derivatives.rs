@@ -1,8 +1,13 @@
 use calchem_basis::{AtomEcp, BasisSet, Shell};
 use calchem_int::boys::boys_batch;
 use calchem_int::ecp::ecp_atom_primitive;
-use calchem_int::eri::EriPairData;
+use calchem_int::eri::{EriPairData, EriVrrScratch};
 use calchem_int::primitive::{kinetic_primitive, nuclear_vrr, overlap_primitive, GaussianPair};
+use std::cell::RefCell;
+
+thread_local! {
+    static ERI_VRR_SCRATCH: RefCell<EriVrrScratch> = RefCell::new(EriVrrScratch::default());
+}
 use calchem_model::Molecule;
 use calchem_tensor::Matrix2D;
 
@@ -610,97 +615,134 @@ pub fn contract_eri_derivative_quartet_all_centers(
     let mut grad_b = [0.0f64; 3];
     let mut grad_c = [0.0f64; 3];
 
+    // Precompute primitive pairs for AB and CD once per shell quartet (instead of inside 4-nested loop).
+    let mut pairs_ab = Vec::with_capacity(sh_a.primitives.len() * sh_b.primitives.len());
     for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
-        let two_ea = 2.0 * pa.exponent;
         for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
             let p_ab = pa.exponent + pb.exponent;
             let k_ab = (-pa.exponent * pb.exponent / p_ab * r_ab2).exp();
             if k_ab < 1e-16 {
                 continue;
             }
-            let two_eb = 2.0 * pb.exponent;
-            let c_ab = pa.coeff * pb.coeff;
-            for (pc_idx, pc) in sh_c.primitives.iter().enumerate() {
-                let two_ec = 2.0 * pc.exponent;
-                for (pd_idx, pd) in sh_d.primitives.iter().enumerate() {
-                    let p_cd = pc.exponent + pd.exponent;
-                    let k_cd = (-pc.exponent * pd.exponent / p_cd * r_cd2).exp();
-                    if k_ab * k_cd < 1e-18 {
-                        continue;
+            let pair_ab = GaussianPair::new(pa.exponent, sh_a.center, pb.exponent, sh_b.center);
+            pairs_ab.push((
+                pa_idx,
+                pb_idx,
+                2.0 * pa.exponent,
+                2.0 * pb.exponent,
+                pa.coeff * pb.coeff,
+                k_ab,
+                pair_ab,
+            ));
+        }
+    }
+    if pairs_ab.is_empty() {
+        return [[0.0; 3]; 4];
+    }
+
+    let mut pairs_cd = Vec::with_capacity(sh_c.primitives.len() * sh_d.primitives.len());
+    for (pc_idx, pc) in sh_c.primitives.iter().enumerate() {
+        for (pd_idx, pd) in sh_d.primitives.iter().enumerate() {
+            let p_cd = pc.exponent + pd.exponent;
+            let k_cd = (-pc.exponent * pd.exponent / p_cd * r_cd2).exp();
+            if k_cd < 1e-16 {
+                continue;
+            }
+            let pair_cd = GaussianPair::new(pc.exponent, sh_c.center, pd.exponent, sh_d.center);
+            pairs_cd.push((
+                pc_idx,
+                pd_idx,
+                2.0 * pc.exponent,
+                pc.coeff * pd.coeff,
+                k_cd,
+                pair_cd,
+            ));
+        }
+    }
+    if pairs_cd.is_empty() {
+        return [[0.0; 3]; 4];
+    }
+
+    ERI_VRR_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        for &(pa_idx, pb_idx, two_ea, two_eb, c_ab, k_ab, pair_ab) in &pairs_ab {
+            for &(pc_idx, pd_idx, two_ec, c_cd, k_cd, pair_cd) in &pairs_cd {
+                if k_ab * k_cd < 1e-18 {
+                    continue;
+                }
+                let c_abcd = c_ab * c_cd;
+                let rec = EriPairData::new_with_omega_scratch(
+                    &mut scratch,
+                    pair_ab,
+                    pair_cd,
+                    max_ab,
+                    max_cd,
+                    omega,
+                );
+
+                for &(ia, ib, ic, id, w_ao) in &active_indices {
+                    let ca = comps_a[ia];
+                    let cb = comps_b[ib];
+                    let cc = comps_c[ic];
+                    let cd = comps_d[id];
+                    let weight = w_ao
+                        * c_abcd
+                        * sh_a.primitive_norm_for(pa_idx, ca)
+                        * sh_b.primitive_norm_for(pb_idx, cb)
+                        * sh_c.primitive_norm_for(pc_idx, cc)
+                        * sh_d.primitive_norm_for(pd_idx, cd);
+
+                    if need_a {
+                        for axis in 0..3 {
+                            let mut ca_p = ca;
+                            ca_p[axis] += 1;
+                            let mut d_val =
+                                two_ea * rec.hrr_bra_with_scratch(&mut scratch, ca_p, cb, cc, cd);
+                            if ca[axis] > 0 {
+                                let mut ca_m = ca;
+                                ca_m[axis] -= 1;
+                                d_val -= (ca[axis] as f64)
+                                    * rec.hrr_bra_with_scratch(&mut scratch, ca_m, cb, cc, cd);
+                            }
+                            grad_a[axis] += weight * d_val;
+                        }
                     }
-                    let c_abcd = c_ab * pc.coeff * pd.coeff;
-                    let mut rec = EriPairData::new_with_omega(
-                        pa.exponent,
-                        sh_a.center,
-                        pb.exponent,
-                        sh_b.center,
-                        pc.exponent,
-                        sh_c.center,
-                        pd.exponent,
-                        sh_d.center,
-                        max_ab,
-                        max_cd,
-                        omega,
-                    );
 
-                    for &(ia, ib, ic, id, w_ao) in &active_indices {
-                        let ca = comps_a[ia];
-                        let cb = comps_b[ib];
-                        let cc = comps_c[ic];
-                        let cd = comps_d[id];
-                        let weight = w_ao
-                            * c_abcd
-                            * sh_a.primitive_norm_for(pa_idx, ca)
-                            * sh_b.primitive_norm_for(pb_idx, cb)
-                            * sh_c.primitive_norm_for(pc_idx, cc)
-                            * sh_d.primitive_norm_for(pd_idx, cd);
-
-                        if need_a {
-                            for axis in 0..3 {
-                                let mut ca_p = ca;
-                                ca_p[axis] += 1;
-                                let mut d_val = two_ea * rec.hrr_bra(ca_p, cb, cc, cd);
-                                if ca[axis] > 0 {
-                                    let mut ca_m = ca;
-                                    ca_m[axis] -= 1;
-                                    d_val -= (ca[axis] as f64) * rec.hrr_bra(ca_m, cb, cc, cd);
-                                }
-                                grad_a[axis] += weight * d_val;
+                    if need_b {
+                        for axis in 0..3 {
+                            let mut cb_p = cb;
+                            cb_p[axis] += 1;
+                            let mut d_val =
+                                two_eb * rec.hrr_bra_with_scratch(&mut scratch, ca, cb_p, cc, cd);
+                            if cb[axis] > 0 {
+                                let mut cb_m = cb;
+                                cb_m[axis] -= 1;
+                                d_val -= (cb[axis] as f64)
+                                    * rec.hrr_bra_with_scratch(&mut scratch, ca, cb_m, cc, cd);
                             }
+                            grad_b[axis] += weight * d_val;
                         }
+                    }
 
-                        if need_b {
-                            for axis in 0..3 {
-                                let mut cb_p = cb;
-                                cb_p[axis] += 1;
-                                let mut d_val = two_eb * rec.hrr_bra(ca, cb_p, cc, cd);
-                                if cb[axis] > 0 {
-                                    let mut cb_m = cb;
-                                    cb_m[axis] -= 1;
-                                    d_val -= (cb[axis] as f64) * rec.hrr_bra(ca, cb_m, cc, cd);
-                                }
-                                grad_b[axis] += weight * d_val;
+                    if need_c {
+                        for axis in 0..3 {
+                            let mut cc_p = cc;
+                            cc_p[axis] += 1;
+                            let mut d_val =
+                                two_ec * rec.hrr_bra_with_scratch(&mut scratch, ca, cb, cc_p, cd);
+                            if cc[axis] > 0 {
+                                let mut cc_m = cc;
+                                cc_m[axis] -= 1;
+                                d_val -= (cc[axis] as f64)
+                                    * rec.hrr_bra_with_scratch(&mut scratch, ca, cb, cc_m, cd);
                             }
-                        }
-
-                        if need_c {
-                            for axis in 0..3 {
-                                let mut cc_p = cc;
-                                cc_p[axis] += 1;
-                                let mut d_val = two_ec * rec.hrr_bra(ca, cb, cc_p, cd);
-                                if cc[axis] > 0 {
-                                    let mut cc_m = cc;
-                                    cc_m[axis] -= 1;
-                                    d_val -= (cc[axis] as f64) * rec.hrr_bra(ca, cb, cc_m, cd);
-                                }
-                                grad_c[axis] += weight * d_val;
-                            }
+                            grad_c[axis] += weight * d_val;
                         }
                     }
                 }
             }
         }
-    }
+    });
 
     let grad_d = [
         -(grad_a[0] + grad_b[0] + grad_c[0]),

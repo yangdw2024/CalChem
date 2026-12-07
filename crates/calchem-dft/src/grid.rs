@@ -432,6 +432,20 @@ fn becke_partition_weight_fast(
     }
 }
 
+#[derive(Default)]
+struct BeckeGradScratch {
+    vec_ra: Vec<[f64; 3]>,
+    dist_r: Vec<f64>,
+    s_mat: Vec<f64>,
+    ds_dmu: Vec<f64>,
+    cell_p: Vec<f64>,
+}
+
+thread_local! {
+    static BECKE_GRAD_SCRATCH: std::cell::RefCell<BeckeGradScratch> =
+        std::cell::RefCell::new(BeckeGradScratch::default());
+}
+
 /// Computes the exact total nuclear gradient $\frac{d w_g}{d \mathbf{R}_A}$ (`A = 0..n_atoms`)
 /// of a grid point $\mathbf{r}_g = \mathbf{R}_H + \mathbf{u}_g$ co-moving with `host` ($H$).
 pub fn becke_weight_nuclear_gradient(
@@ -447,186 +461,189 @@ pub fn becke_weight_nuclear_gradient(
         return;
     }
 
-    // Small stack/vec buffers? Note n_atoms is typically <= 200; for hot loops we use small Vecs
-    // or caller scratch, wait: let's compute cleanly with zero quadratic blowup!
-    let mut vec_ra = vec![[0.0f64; 3]; n_atoms];
-    let mut dist_r = vec![0.0f64; n_atoms];
-    for (c, atom) in mol.atoms.iter().enumerate() {
-        let dx = r[0] - atom.position_bohr[0];
-        let dy = r[1] - atom.position_bohr[1];
-        let dz = r[2] - atom.position_bohr[2];
-        vec_ra[c] = [dx, dy, dz];
-        dist_r[c] = (dx * dx + dy * dy + dz * dz).sqrt();
-    }
+    BECKE_GRAD_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        if sc.vec_ra.len() < n_atoms {
+            sc.vec_ra.resize(n_atoms, [0.0; 3]);
+            sc.dist_r.resize(n_atoms, 0.0);
+            sc.cell_p.resize(n_atoms, 1.0);
+        }
+        let nn = n_atoms * n_atoms;
+        if sc.s_mat.len() < nn {
+            sc.s_mat.resize(nn, 1.0);
+            sc.ds_dmu.resize(nn, 0.0);
+        }
 
-    // Fast SSF compact-support early exit:
-    // If any pair (host, b) has nu >= SSF_A, P_host == 0 and dP_host == 0 -> weight grad is 0.
-    // If all pairs (host, b) have nu <= -SSF_A, host cell is strictly 1 with 0 derivative -> weight grad is 0.
-    let r_host = dist_r[host];
-    let pos_host = mol.atoms[host].position_bohr;
-    let mut any_boundary = false;
-    for b in 0..n_atoms {
-        if b == host {
-            continue;
+        let BeckeGradScratch {
+            ref mut vec_ra,
+            ref mut dist_r,
+            ref mut s_mat,
+            ref mut ds_dmu,
+            ref mut cell_p,
+        } = *sc;
+
+        for (c, atom) in mol.atoms.iter().enumerate() {
+            let dx = r[0] - atom.position_bohr[0];
+            let dy = r[1] - atom.position_bohr[1];
+            let dz = r[2] - atom.position_bohr[2];
+            vec_ra[c] = [dx, dy, dz];
+            dist_r[c] = (dx * dx + dy * dy + dz * dz).sqrt();
         }
-        let pb = mol.atoms[b].position_bohr;
-        let r_hb = ((pos_host[0] - pb[0]).powi(2)
-            + (pos_host[1] - pb[1]).powi(2)
-            + (pos_host[2] - pb[2]).powi(2))
-        .sqrt();
-        if r_hb < 1e-14 {
-            continue;
+
+        // Fast SSF compact-support early exit:
+        let r_host = dist_r[host];
+        let pos_host = mol.atoms[host].position_bohr;
+        let mut any_boundary = false;
+        for b in 0..n_atoms {
+            if b == host {
+                continue;
+            }
+            let pb = mol.atoms[b].position_bohr;
+            let r_hb = ((pos_host[0] - pb[0]).powi(2)
+                + (pos_host[1] - pb[1]).powi(2)
+                + (pos_host[2] - pb[2]).powi(2))
+            .sqrt();
+            if r_hb < 1e-14 {
+                continue;
+            }
+            let mu = ((r_host - dist_r[b]) / r_hb).clamp(-1.0, 1.0);
+            let a_hb = becke_asymmetry_param(mol.atoms[host].z, mol.atoms[b].z);
+            let nu = mu + a_hb * (1.0 - mu * mu);
+            if nu >= SSF_A {
+                return;
+            }
+            if nu > -SSF_A {
+                any_boundary = true;
+            }
         }
-        let mu = ((r_host - dist_r[b]) / r_hb).clamp(-1.0, 1.0);
-        let a_hb = becke_asymmetry_param(mol.atoms[host].z, mol.atoms[b].z);
-        let nu = mu + a_hb * (1.0 - mu * mu);
-        if nu >= SSF_A {
+        if !any_boundary {
             return;
         }
-        if nu > -SSF_A {
-            any_boundary = true;
+
+        s_mat[..nn].fill(1.0);
+        ds_dmu[..nn].fill(0.0);
+        cell_p[..n_atoms].fill(1.0);
+
+        for c in 0..n_atoms {
+            for d in (c + 1)..n_atoms {
+                let ac = mol.atoms[c].position_bohr;
+                let ad = mol.atoms[d].position_bohr;
+                let r_cd = ((ac[0] - ad[0]).powi(2)
+                    + (ac[1] - ad[1]).powi(2)
+                    + (ac[2] - ad[2]).powi(2))
+                .sqrt();
+                if r_cd < 1e-14 {
+                    continue;
+                }
+                let mu = ((dist_r[c] - dist_r[d]) / r_cd).clamp(-1.0, 1.0);
+                let a_cd = becke_asymmetry_param(mol.atoms[c].z, mol.atoms[d].z);
+                let nu_cd = mu + a_cd * (1.0 - mu * mu);
+                let (s_cd, ds_dnu) = becke_step_and_deriv(nu_cd);
+                let s_dc = 1.0 - s_cd;
+                let deriv_mu_cd = ds_dnu * (1.0 - 2.0 * a_cd * mu);
+
+                s_mat[c * n_atoms + d] = s_cd;
+                s_mat[d * n_atoms + c] = s_dc;
+                ds_dmu[c * n_atoms + d] = deriv_mu_cd;
+                ds_dmu[d * n_atoms + c] = deriv_mu_cd;
+
+                cell_p[c] *= s_cd;
+                cell_p[d] *= s_dc;
+            }
         }
-    }
-    if !any_boundary {
-        return;
-    }
 
-    // Store s_mat[c * n + d] and ds_dmu[c * n + d] = ds(nu_cd)/d(mu_cd).
-    let mut s_mat = vec![1.0f64; n_atoms * n_atoms];
-    let mut ds_dmu = vec![0.0f64; n_atoms * n_atoms];
-    let mut cell_p = vec![1.0f64; n_atoms];
+        let z_sum: f64 = cell_p[..n_atoms].iter().sum();
+        if z_sum <= 1e-30 {
+            return;
+        }
+        let w_norm = cell_p[host] / z_sum;
+        let pref = raw_weight * f_xc_val / z_sum;
 
-    for c in 0..n_atoms {
-        for d in (c + 1)..n_atoms {
-            let ac = mol.atoms[c].position_bohr;
-            let ad = mol.atoms[d].position_bohr;
-            let r_cd =
-                ((ac[0] - ad[0]).powi(2) + (ac[1] - ad[1]).powi(2) + (ac[2] - ad[2]).powi(2))
-                    .sqrt();
-            if r_cd < 1e-14 {
+        let mut host_accum = [0.0f64; 3];
+
+        for a in 0..n_atoms {
+            if a == host {
                 continue;
             }
-            let mu = ((dist_r[c] - dist_r[d]) / r_cd).clamp(-1.0, 1.0);
-            let a_cd = becke_asymmetry_param(mol.atoms[c].z, mol.atoms[d].z);
-            let nu_cd = mu + a_cd * (1.0 - mu * mu);
-            let (s_cd, ds_dnu) = becke_step_and_deriv(nu_cd);
-            let s_dc = 1.0 - s_cd;
-            // d(nu_cd)/d(mu_cd) = 1 - 2 * a_cd * mu
-            let deriv_mu_cd = ds_dnu * (1.0 - 2.0 * a_cd * mu);
+            let ra = dist_r[a];
+            if ra < 1e-14 {
+                continue;
+            }
+            let pos_a = mol.atoms[a].position_bohr;
+            let dr_a = [-vec_ra[a][0] / ra, -vec_ra[a][1] / ra, -vec_ra[a][2] / ra];
 
-            s_mat[c * n_atoms + d] = s_cd;
-            s_mat[d * n_atoms + c] = s_dc;
-            // Note: mu_dc = -mu_cd and s_dc = 1 - s_cd => d(s_dc)/d(mu_dc) = d(1 - s_cd)/d(-mu_cd) = +deriv_mu_cd!
-            ds_dmu[c * n_atoms + d] = deriv_mu_cd;
-            ds_dmu[d * n_atoms + c] = deriv_mu_cd;
+            let prod_except = |c: usize, skip: usize| -> f64 {
+                let s_val = s_mat[c * n_atoms + skip];
+                if s_val > 1e-12 {
+                    cell_p[c] / s_val
+                } else {
+                    let mut p = 1.0;
+                    for d in 0..n_atoms {
+                        if d != c && d != skip {
+                            p *= s_mat[c * n_atoms + d];
+                        }
+                    }
+                    p
+                }
+            };
 
-            cell_p[c] *= s_cd;
-            cell_p[d] *= s_dc;
-        }
-    }
+            let mut dp_host = [0.0f64; 3];
+            let mut dz_sum = [0.0f64; 3];
 
-    let z_sum: f64 = cell_p.iter().sum();
-    if z_sum <= 1e-30 {
-        return;
-    }
-    let w_norm = cell_p[host] / z_sum;
-    let pref = raw_weight * f_xc_val / z_sum;
+            for b in 0..n_atoms {
+                if b == a {
+                    continue;
+                }
+                let slope = ds_dmu[a * n_atoms + b];
+                if slope.abs() < 1e-30 {
+                    continue;
+                }
+                let pos_b = mol.atoms[b].position_bohr;
+                let rab_vec = [
+                    pos_a[0] - pos_b[0],
+                    pos_a[1] - pos_b[1],
+                    pos_a[2] - pos_b[2],
+                ];
+                let rab = (rab_vec[0] * rab_vec[0]
+                    + rab_vec[1] * rab_vec[1]
+                    + rab_vec[2] * rab_vec[2])
+                    .sqrt();
+                if rab < 1e-14 {
+                    continue;
+                }
+                let mu_ab = ((ra - dist_r[b]) / rab).clamp(-1.0, 1.0);
+                let inv_rab = 1.0 / rab;
+                let dmu_ab = [
+                    (dr_a[0] - mu_ab * rab_vec[0] * inv_rab) * inv_rab,
+                    (dr_a[1] - mu_ab * rab_vec[1] * inv_rab) * inv_rab,
+                    (dr_a[2] - mu_ab * rab_vec[2] * inv_rab) * inv_rab,
+                ];
 
-    // For each atom A != host, hold `r = R_host + u` FIXED while moving `R_A`:
-    // Only pairs involving A (`(A, B)` and `(B, A)` for `B != A`) depend on `R_A`!
-    // Specifically, for B != A:
-    //   mu_{AB} = (r_A - r_B) / R_{AB}
-    //   grad_{R_A} mu_{AB} = [ -(r - R_A)/r_A - mu_{AB} * (R_A - R_B)/R_{AB} ] / R_{AB}
-    // and mu_{BA} = -mu_{AB}, so grad_{R_A} mu_{BA} = -grad_{R_A} mu_{AB}!
-    let mut host_accum = [0.0f64; 3];
+                let p_a_no_b = prod_except(a, b);
+                let p_b_no_a = prod_except(b, a);
 
-    for a in 0..n_atoms {
-        if a == host {
-            continue;
-        }
-        let ra = dist_r[a];
-        if ra < 1e-14 {
-            continue;
-        }
-        let pos_a = mol.atoms[a].position_bohr;
-        let dr_a = [-vec_ra[a][0] / ra, -vec_ra[a][1] / ra, -vec_ra[a][2] / ra];
-
-        // Compute dP_A / dR_A = sum_{B != A} (P_A / s_{AB}) * ds_{AB}/dR_A
-        // and for each B != A: dP_B / dR_A = (P_B / s_{BA}) * ds_{BA}/dR_A
-        // Notice we can compute exact product-without-one `prod_{D != C, k} s_{CD}` safely even if `s_{Ck} == 0`!
-        let prod_except = |c: usize, skip: usize| -> f64 {
-            let s_val = s_mat[c * n_atoms + skip];
-            if s_val > 1e-12 {
-                cell_p[c] / s_val
-            } else {
-                let mut p = 1.0;
-                for d in 0..n_atoms {
-                    if d != c && d != skip {
-                        p *= s_mat[c * n_atoms + d];
+                for q in 0..3 {
+                    let ds_ab = slope * dmu_ab[q];
+                    let dpa_term = p_a_no_b * ds_ab;
+                    let dpb_term = -p_b_no_a * ds_ab;
+                    dz_sum[q] += dpa_term + dpb_term;
+                    if b == host {
+                        dp_host[q] += dpb_term;
                     }
                 }
-                p
             }
-        };
-
-        let mut dp_host = [0.0f64; 3];
-        let mut dz_sum = [0.0f64; 3];
-
-        for b in 0..n_atoms {
-            if b == a {
-                continue;
-            }
-            let pos_b = mol.atoms[b].position_bohr;
-            let rab_vec = [
-                pos_a[0] - pos_b[0],
-                pos_a[1] - pos_b[1],
-                pos_a[2] - pos_b[2],
-            ];
-            let rab = (rab_vec[0] * rab_vec[0] + rab_vec[1] * rab_vec[1] + rab_vec[2] * rab_vec[2])
-                .sqrt();
-            if rab < 1e-14 {
-                continue;
-            }
-            let mu_ab = ((ra - dist_r[b]) / rab).clamp(-1.0, 1.0);
-            let inv_rab = 1.0 / rab;
-            let dmu_ab = [
-                (dr_a[0] - mu_ab * rab_vec[0] * inv_rab) * inv_rab,
-                (dr_a[1] - mu_ab * rab_vec[1] * inv_rab) * inv_rab,
-                (dr_a[2] - mu_ab * rab_vec[2] * inv_rab) * inv_rab,
-            ];
-
-            // ds_{AB} / dR_A = ds_dmu[a, b] * dmu_ab
-            // ds_{BA} / dR_A = -ds_{AB} / dR_A  (since s_{BA} = 1 - s_{AB}!)
-            let slope = ds_dmu[a * n_atoms + b];
-            if slope.abs() < 1e-30 {
-                continue;
-            }
-            let p_a_no_b = prod_except(a, b);
-            let p_b_no_a = prod_except(b, a);
 
             for q in 0..3 {
-                let ds_ab = slope * dmu_ab[q];
-                let dpa_term = p_a_no_b * ds_ab;
-                let dpb_term = -p_b_no_a * ds_ab;
-                dz_sum[q] += dpa_term + dpb_term;
-                if b == host {
-                    dp_host[q] += dpb_term;
-                }
+                let dw_f = pref * (dp_host[q] - w_norm * dz_sum[q]);
+                out_grad[a][q] += dw_f;
+                host_accum[q] -= dw_f;
             }
         }
 
-        // Note: since `a != host`, `P_host` only depends on `R_A` through `b == host` above!
-        // d(P_host / Z) / dR_A = (dp_host - w_norm * dz_sum) / Z
         for q in 0..3 {
-            let dw_f = pref * (dp_host[q] - w_norm * dz_sum[q]);
-            out_grad[a][q] += dw_f;
-            host_accum[q] -= dw_f;
+            out_grad[host][q] += host_accum[q];
         }
-    }
-
-    for q in 0..3 {
-        out_grad[host][q] += host_accum[q];
-    }
+    });
 }
 
 impl MolecularGrid {
