@@ -4,6 +4,8 @@
 
 Pure Rust (+ optional CUDA) quantum chemistry CLI engine for molecular SCF, gradients, geometry optimization, harmonic frequencies, TD-DFT, and continuum solvation.
 
+![CalChem Pure-Rust B3LYP/6-31G(d) H2O SCF Live Demo (78.5 ms)](docs/media/demo.gif)
+
 > **Release baseline (`v0.3.0`)**: Native pure Rust (+ optional CUDA `sm_120`) `calchem_cli` engine with a strict fail-fast zero-Python Node.js CLI wrapper (`npm/@yangdw2024/calchem@0.3.0`).
 > - Frozen `v0.3.0` Release binary (`build_target/release/calchem_cli.exe`, `22,292,480` B): SHA256 `C9F553BB0F96D183F34BD1E4A79563D0FAF750C33EFC3B6B9426DD908F1FD653`
 > - CUDA `sm_120` cubin (`calchem_kernels_sm120.cubin`, `7,183,120` B): SHA256 `5A7DBBFC0908E9A40DCD2BFE5DAA34CD9C98F2EEFCA919B7A1E379A4BC30F533`
