@@ -3,6 +3,7 @@ pub mod fock_builder;
 pub mod guess;
 pub mod rhf;
 pub mod rks;
+pub mod stability;
 pub mod uhf;
 pub mod uks;
 
@@ -11,6 +12,7 @@ pub use fock_builder::{RksFockAccumulator, RksFockBuilder, UksFockAccumulator, U
 pub use guess::{sad_guess, sad_guess_uhf, InitialGuess};
 pub use rhf::{rhf, rhf_with_guess};
 pub use rks::{rks, rks_with_grid, rks_with_grid_and_guess};
+pub use stability::{check_uhf_internal_stability, check_uks_internal_stability, StabilityResult};
 pub use uhf::{uhf, uhf_s_squared, uhf_with_guess};
 pub use uks::{uks, uks_with_grid, uks_with_grid_and_guess};
 
