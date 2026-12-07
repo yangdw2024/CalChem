@@ -733,3 +733,103 @@ fn test_scrf_rejects_invalid_dielectric_cavity_and_triplet_on_restricted_entry()
     assert!(run_scrf_rhf(&o2_triplet, &bs_o2, &scf_opts, &solv_opts).is_err());
     assert!(run_scrf_rks(&o2_triplet, &bs_o2, &scf_opts, &solv_opts, XcFunctional::B3lyp).is_err());
 }
+
+#[test]
+fn test_analytic_pcm_and_smd_gradient_matches_fd_to_1e6() {
+    use calchem_solv::{compute_pcm_gradient_analytic, compute_pcm_gradient_fd};
+    use calchem_tensor::Matrix2D;
+
+    // Distorted methanol (6 atoms: C, O, 4 H) exercises C-O, C-H, O-H SMD-CDS terms + SwiG intersections
+    let ch3oh = Molecule::new(
+        vec![
+            Atom::from_angstrom("C", [0.00, 0.00, 0.00]).unwrap(),
+            Atom::from_angstrom("O", [1.38, 0.05, 0.00]).unwrap(),
+            Atom::from_angstrom("H", [1.72, 0.94, 0.08]).unwrap(),
+            Atom::from_angstrom("H", [-0.36, 1.02, 0.02]).unwrap(),
+            Atom::from_angstrom("H", [-0.38, -0.51, 0.89]).unwrap(),
+            Atom::from_angstrom("H", [-0.35, -0.54, -0.87]).unwrap(),
+        ],
+        0,
+        1,
+    );
+    let bs = BasisSet::from_name("sto-3g", &ch3oh).unwrap();
+    let scf_opts = ScfOptions::default();
+
+    let cases = [
+        (
+            "C-PCM Water (elec)",
+            SolvationOptions {
+                solvent: Solvent::water(),
+                model: SolventModel::Cpcm,
+                include_cds: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "C-PCM Water (elec+CDS)",
+            SolvationOptions {
+                solvent: Solvent::water(),
+                model: SolventModel::Cpcm,
+                include_cds: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "COSMO Water",
+            SolvationOptions {
+                solvent: Solvent::water(),
+                model: SolventModel::Cosmo,
+                ..Default::default()
+            },
+        ),
+        (
+            "IEF-PCM Water",
+            SolvationOptions {
+                solvent: Solvent::water(),
+                model: SolventModel::IefPcm,
+                ..Default::default()
+            },
+        ),
+        (
+            "SMD Water",
+            SolvationOptions {
+                solvent: Solvent::water(),
+                model: SolventModel::Smd,
+                ..Default::default()
+            },
+        ),
+        (
+            "SMD DMSO",
+            SolvationOptions {
+                solvent: Solvent::dmso(),
+                model: SolventModel::Smd,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, opts) in cases {
+        let scrf = run_scrf_rhf(&ch3oh, &bs, &scf_opts, &opts).unwrap();
+        let p = Matrix2D {
+            rows: bs.n_ao,
+            cols: bs.n_ao,
+            data: scrf.wavefunction.density_alpha.clone(),
+        };
+        let g_ana = compute_pcm_gradient_analytic(&ch3oh, &bs, &p, &opts).unwrap();
+        let g_fd = compute_pcm_gradient_fd(&ch3oh, &bs, &p, &opts, 1e-5).unwrap();
+        let mut max_err = 0.0f64;
+        for a in 0..ch3oh.atoms.len() {
+            for c in 0..3 {
+                let err = (g_ana[a][c] - g_fd[a][c]).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+            }
+        }
+        eprintln!("{label}: max|g_ana - g_fd| = {max_err:.3e} Eh/Bohr");
+        assert!(
+            max_err < 1e-6,
+            "{label}: analytic vs FD mismatch {max_err:.3e} >= 1e-6 Eh/Bohr"
+        );
+    }
+}

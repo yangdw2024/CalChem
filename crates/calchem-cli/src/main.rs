@@ -775,7 +775,9 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
-    if solv.is_some() && cli.task != Task::Energy { return Err("CLI continuum solvation (SCRF) is supported for single-point energy only; derivatives and excited-state response require consistent solvent derivatives/response".into()); }
+    if solv.is_some() && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt) {
+        return Err("CLI continuum solvation (SCRF) is supported for energy, grad, and opt tasks; freq and tddft require solvent Hessian/LR-PCM response".into());
+    }
     if cli.task == Task::TdDft && (cli.rij || matches!(cli.method,Method::Uhf|Method::Uks)) {
         return Err("TD response requires a restricted exact-Coulomb reference".into());
     }
@@ -800,7 +802,7 @@ fn run() -> Result<(), String> {
     let final_energy;
     let e_disp;
     match cli.task {
-        Task::Energy if solv.is_some() => {
+        Task::Energy | Task::Gradient if solv.is_some() => {
             let (Some(model), Some((name, solvent))) = (solv, resolved_solvent) else {
                 unreachable!("solv.is_some() guarantees resolved_solvent");
             };
@@ -845,6 +847,34 @@ fn run() -> Result<(), String> {
                 "cavity_surface_area_angstrom2": res.cavity_surface_area_angstrom2,
                 "total_surface_charge": res.total_surface_charge,
             });
+            if cli.task == Task::Gradient {
+                let opt_opts = calchem_opt::OptOptions {
+                    reference,
+                    grid_level,
+                    dispersion: cli.dispersion.clone(),
+                    solvent: Some(name),
+                    solvent_model: cli.solv_model.clone(),
+                    scf_options: opts.clone(),
+                    ..calchem_opt::OptOptions::default()
+                };
+                let (_e_tot, g) = calchem_opt::scf_energy_gradient_with_options(&mol, &basis, &opt_opts)
+                    .map_err(|e| e.to_string())?;
+                let mut max_g: f64 = 0.0;
+                let mut sum_g2: f64 = 0.0;
+                for atom_g in &g {
+                    for &comp in atom_g {
+                        let a = comp.abs();
+                        if a > max_g {
+                            max_g = a;
+                        }
+                        sum_g2 += comp * comp;
+                    }
+                }
+                let rms_g = (sum_g2 / (3.0 * mol.atoms.len() as f64)).sqrt();
+                max_g_val = Some(max_g);
+                rms_g_val = Some(rms_g);
+                grad_out = Some(g);
+            }
         }
         Task::Energy | Task::Gradient | Task::TdDft => {
             let start = Instant::now();
@@ -938,8 +968,13 @@ fn run() -> Result<(), String> {
             }
             let opt_opts = calchem_opt::OptOptions {
                 max_steps: cli.opt_max_cycles,
-                reference, grid_level, dispersion: cli.dispersion.clone(),
-                scf_options: opt_scf_opts, ..cli.optimizer.clone()
+                reference,
+                grid_level,
+                dispersion: cli.dispersion.clone(),
+                solvent: resolved_solvent.as_ref().map(|(n, _)| n.clone()),
+                solvent_model: cli.solv_model.clone(),
+                scf_options: opt_scf_opts,
+                ..cli.optimizer.clone()
             };
             let mut progress = checkpoint::Progress::new(&cli, &mol, &opt_opts)?;
             let resume = progress.load(cli.resume.as_deref())?;

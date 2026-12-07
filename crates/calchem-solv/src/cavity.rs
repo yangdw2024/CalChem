@@ -136,6 +136,34 @@ impl Default for CavityOptions {
     }
 }
 
+/// Half-width (Bohr) of the C^2 SwiG/York-Karplus sphere-intersection switching window.
+pub const SWIG_HALF_WIDTH_BOHR: f64 = 0.05;
+
+/// Minimum switching factor `F_k` retained in the active cavity boundary.
+pub const SWIG_KEEP_THRESHOLD: f64 = 1e-8;
+
+/// Evaluates the C^2 quintic SwiG switching function `f(r)` and `df/dr` across
+/// `[r_j - delta, r_j + delta]`: `f(x) = x^3 (10 - 15x + 6x^2)`.
+#[inline]
+pub fn swig_switch_and_deriv(r: f64, r_j: f64, delta: f64) -> (f64, f64) {
+    let r_lo = r_j - delta;
+    let r_hi = r_j + delta;
+    if r <= r_lo {
+        (0.0, 0.0)
+    } else if r >= r_hi {
+        (1.0, 0.0)
+    } else {
+        let inv_w = 1.0 / (2.0 * delta);
+        let x = (r - r_lo) * inv_w;
+        let x2 = x * x;
+        let x3 = x2 * x;
+        let f = x3 * (10.0 - 15.0 * x + 6.0 * x2);
+        let omx = 1.0 - x;
+        let df_dr = 30.0 * x2 * omx * omx * inv_w;
+        (f, df_dr)
+    }
+}
+
 /// Single surface element (tessera) on the molecular cavity boundary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tessera {
@@ -143,8 +171,14 @@ pub struct Tessera {
     pub position_bohr: [f64; 3],
     /// Outward unit normal vector.
     pub normal: [f64; 3],
-    /// Surface area of this tessera (Bohr^2).
+    /// Effective switched surface area of this tessera `a_k = w_k * R_i^2 * F_k` (Bohr^2).
     pub area_bohr2: f64,
+    /// Unswitched Lebedev surface area `a_k^(0) = w_k * R_i^2` (Bohr^2).
+    #[serde(default)]
+    pub unswitched_area_bohr2: f64,
+    /// Smooth SwiG switching factor `F_k in (0, 1]`.
+    #[serde(default)]
+    pub switching_factor: f64,
     /// Radius of the parent atomic sphere (Bohr).
     #[serde(default)]
     pub radius_bohr: f64,
@@ -163,11 +197,14 @@ pub struct MolecularCavity {
     pub total_area_angstrom2: f64,
     /// Solvent-accessible surface area per atom (Angstrom^2).
     pub atomic_areas_angstrom2: Vec<f64>,
+    /// Effective sphere radii per atom (Bohr) used to construct the cavity.
+    #[serde(default)]
+    pub radii_bohr: Vec<f64>,
 }
 
 impl MolecularCavity {
     /// Builds the molecular cavity by placing Lebedev-tessellated spheres on each atom
-    /// and filtering out points buried inside intersecting spheres of neighboring atoms.
+    /// and applying smooth C^2 York-Karplus / SwiG sphere-intersection switching.
     pub fn build(mol: &Molecule, opts: &CavityOptions) -> Self {
         let n_atoms = mol.atoms.len();
         let angstrom_to_bohr = 1.0 / BOHR_TO_ANGSTROM;
@@ -199,36 +236,39 @@ impl MolecularCavity {
             let r_i2 = r_i * r_i;
 
             for &(u, w) in lebedev_points {
-                // Point on sphere surface
                 let s = [
                     c_i[0] + r_i * u[0],
                     c_i[1] + r_i * u[1],
                     c_i[2] + r_i * u[2],
                 ];
-                let area = w * r_i2;
+                let unswitched_area = w * r_i2;
 
-                // Check whether this point lies inside any other atomic sphere
-                let mut buried = false;
+                let mut f_prod = 1.0f64;
                 for (j, other_atom) in mol.atoms.iter().enumerate() {
                     if i == j {
                         continue;
                     }
                     let c_j = other_atom.position_bohr;
                     let r_j = radii_bohr[j];
-                    let dist2 =
-                        (s[0] - c_j[0]).powi(2) + (s[1] - c_j[1]).powi(2) + (s[2] - c_j[2]).powi(2);
-
-                    if dist2 < (r_j - opts.exclusion_tol_bohr).powi(2) {
-                        buried = true;
+                    let dx = s[0] - c_j[0];
+                    let dy = s[1] - c_j[1];
+                    let dz = s[2] - c_j[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let (f_ij, _) = swig_switch_and_deriv(dist, r_j, SWIG_HALF_WIDTH_BOHR);
+                    f_prod *= f_ij;
+                    if f_prod <= SWIG_KEEP_THRESHOLD {
                         break;
                     }
                 }
 
-                if !buried {
+                if f_prod > SWIG_KEEP_THRESHOLD {
+                    let area = unswitched_area * f_prod;
                     tesserae.push(Tessera {
                         position_bohr: s,
                         normal: u,
                         area_bohr2: area,
+                        unswitched_area_bohr2: unswitched_area,
+                        switching_factor: f_prod,
                         radius_bohr: r_i,
                         atom_index: i,
                     });
@@ -250,6 +290,52 @@ impl MolecularCavity {
             total_area_bohr2,
             total_area_angstrom2,
             atomic_areas_angstrom2,
+            radii_bohr,
+        }
+    }
+
+    /// Accumulates `coeff * (1 / F_k) * (d F_k / d R_A)` onto `grad` for tessera `k`.
+    /// Note that `d a_k / d R_A = a_k * (1 / F_k) * (d F_k / d R_A)` and
+    /// `d S_{kk} / d R_A = -S_{kk} * (1 / F_k) * (d F_k / d R_A)`.
+    pub fn accumulate_switching_log_grad(
+        &self,
+        mol: &Molecule,
+        tess_idx: usize,
+        coeff: f64,
+        grad: &mut [[f64; 3]],
+    ) {
+        if coeff == 0.0 {
+            return;
+        }
+        let t = &self.tesserae[tess_idx];
+        let i = t.atom_index;
+        let s = t.position_bohr;
+        for (j, other_atom) in mol.atoms.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let c_j = other_atom.position_bohr;
+            let r_j = self.radii_bohr[j];
+            let dx = s[0] - c_j[0];
+            let dy = s[1] - c_j[1];
+            let dz = s[2] - c_j[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist <= r_j - SWIG_HALF_WIDTH_BOHR || dist >= r_j + SWIG_HALF_WIDTH_BOHR {
+                continue;
+            }
+            let (f_ij, df_dr) = swig_switch_and_deriv(dist, r_j, SWIG_HALF_WIDTH_BOHR);
+            if f_ij > 1e-15 && dist > 1e-12 {
+                let scale = coeff * (df_dr / f_ij) / dist;
+                let gx = scale * dx;
+                let gy = scale * dy;
+                let gz = scale * dz;
+                grad[i][0] += gx;
+                grad[i][1] += gy;
+                grad[i][2] += gz;
+                grad[j][0] -= gx;
+                grad[j][1] -= gy;
+                grad[j][2] -= gz;
+            }
         }
     }
 

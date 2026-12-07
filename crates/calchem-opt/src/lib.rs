@@ -101,6 +101,10 @@ pub struct OptOptions {
     pub dispersion: Option<String>,
     #[serde(default)]
     pub solvent: Option<String>,
+    /// Solvation model name when `solvent` is set (`"cpcm"`, `"iefpcm"`, `"pcm"`, `"cosmo"`, `"smd"`).
+    /// Defaults to `"cpcm"` when `None`.
+    #[serde(default)]
+    pub solvent_model: Option<String>,
     /// Use Delocalized Internal Coordinates (DLC; Baker et al. 1996) for polyatomic molecules
     /// (`n_atoms >= 3`). Automatically falls back to Cartesian BFGS if disabled or degenerate.
     #[serde(default = "default_use_dlc")]
@@ -131,6 +135,7 @@ impl Default for OptOptions {
             grid_level: GridLevel::Medium,
             dispersion: None,
             solvent: None,
+            solvent_model: None,
             use_dlc: true,
         }
     }
@@ -141,27 +146,9 @@ pub fn scf_energy_gradient_with_options(
     bs: &BasisSet,
     opts: &OptOptions,
 ) -> Result<(f64, Vec<[f64; 3]>), CalcError> {
-    // Gas-phase derivatives are analytic. The optional SCRF surface uses explicit
-    // central differences of *fully reconverged total energies*, including CDS.
-    // A frozen gas density is not the derivative of either relaxed surface.
     let (mut e, mut g) = if opts.solvent.is_some() {
-        let e = solvent_total_energy(mol, bs, opts)?;
-        let h = 1e-4;
-        let mut g = vec![[0.0; 3]; mol.atoms.len()];
-        for a in 0..mol.atoms.len() {
-            for q in 0..3 {
-                let mut plus = mol.clone();
-                let mut minus = mol.clone();
-                plus.atoms[a].position_bohr[q] += h;
-                minus.atoms[a].position_bohr[q] -= h;
-                let bp = BasisSet::from_name(&bs.name, &plus)?;
-                let bm = BasisSet::from_name(&bs.name, &minus)?;
-                g[a][q] = (solvent_total_energy(&plus, &bp, opts)?
-                    - solvent_total_energy(&minus, &bm, opts)?)
-                    / (2.0 * h);
-            }
-        }
-        (e, g)
+        let (e_solv, g_solv) = solvent_energy_and_gradient(mol, bs, opts)?;
+        (e_solv, g_solv)
     } else {
         scf_energy_gradient(mol, bs, opts.reference, opts.grid_level, &opts.scf_options)?
     };
@@ -205,13 +192,32 @@ fn dispersion_model(opts: &OptOptions) -> Result<calchem_dft::D3Model, CalcError
     calchem_dft::D3Model::from_scheme(opts.dispersion.as_deref().unwrap_or(""), functional)
 }
 
+fn resolve_solvation_options(opts: &OptOptions) -> Result<calchem_solv::SolvationOptions, CalcError> {
+    let solvent = calchem_solv::Solvent::from_name(opts.solvent.as_deref().unwrap_or(""))
+        .ok_or_else(|| CalcError::InvalidMolecule("Unknown solvent".into()))?;
+    let model = match opts.solvent_model.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("cpcm") => calchem_solv::SolventModel::Cpcm,
+        Some("iefpcm") | Some("pcm") => calchem_solv::SolventModel::IefPcm,
+        Some("cosmo") => calchem_solv::SolventModel::Cosmo,
+        Some("smd") => calchem_solv::SolventModel::Smd,
+        Some(other) => {
+            return Err(CalcError::UnsupportedMethod(format!(
+                "Unsupported solvation model '{other}'"
+            )))
+        }
+    };
+    Ok(calchem_solv::SolvationOptions {
+        solvent,
+        model,
+        ..Default::default()
+    })
+}
+
 fn solvent_total_energy(
     mol: &Molecule,
     bs: &BasisSet,
     opts: &OptOptions,
 ) -> Result<f64, CalcError> {
-    let solvent = calchem_solv::Solvent::from_name(opts.solvent.as_deref().unwrap_or(""))
-        .ok_or_else(|| CalcError::InvalidMolecule("Unknown solvent".into()))?;
     let (method, xc) = match opts.reference.resolve(mol) {
         Reference::Rhf | Reference::Auto => ("rhf", None),
         Reference::Rks(xc) => ("rks", Some(xc)),
@@ -221,10 +227,7 @@ fn solvent_total_energy(
             ))
         }
     };
-    let solv_opts = calchem_solv::SolvationOptions {
-        solvent,
-        ..Default::default()
-    };
+    let solv_opts = resolve_solvation_options(opts)?;
     let res = calchem_solv::run_scrf_with_grid(
         mol,
         bs,
@@ -242,6 +245,86 @@ fn solvent_total_energy(
         });
     }
     Ok(res.solvated_energy)
+}
+
+/// Evaluates the fully relaxed SCRF energy and exact analytical nuclear gradient
+/// (`gas+Pulay(solvated_wf) + analytic_PCM/SMD_elec + analytic_CDS`).
+fn solvent_energy_and_gradient(
+    mol: &Molecule,
+    bs: &BasisSet,
+    opts: &OptOptions,
+) -> Result<(f64, Vec<[f64; 3]>), CalcError> {
+    let (e, g, _) = solvent_energy_and_gradient_with_summary(mol, bs, opts)?;
+    Ok((e, g))
+}
+
+fn solvent_energy_and_gradient_with_summary(
+    mol: &Molecule,
+    bs: &BasisSet,
+    opts: &OptOptions,
+) -> Result<(f64, Vec<[f64; 3]>, calchem_model::ScfSummary), CalcError> {
+    let resolved = opts.reference.resolve(mol);
+    let (method, xc) = match resolved {
+        Reference::Rhf | Reference::Auto => ("rhf", None),
+        Reference::Rks(xc) => ("rks", Some(xc)),
+        _ => {
+            return Err(CalcError::UnsupportedMethod(
+                "Open-shell SCRF gradients are not implemented; use an external backend".into(),
+            ))
+        }
+    };
+    let solv_opts = resolve_solvation_options(opts)?;
+    let res = calchem_solv::run_scrf_with_grid(
+        mol,
+        bs,
+        &opts.scf_options,
+        &solv_opts,
+        method,
+        xc,
+        opts.grid_level,
+    )?;
+    if !res.converged {
+        return Err(CalcError::NotConverged {
+            iterations: opts.scf_options.max_iter,
+            delta_e: f64::INFINITY,
+            rms_d: f64::INFINITY,
+        });
+    }
+
+    let wf = &res.wavefunction;
+    let n = bs.n_ao;
+    let p_mat = Matrix2D {
+        rows: n,
+        cols: n,
+        data: wf.density_alpha.clone(),
+    };
+    let mut g = match resolved {
+        Reference::Rhf | Reference::Auto => {
+            calchem_grad::rhf_gradient_with_gpu(mol, bs, wf, opts.scf_options.use_gpu)?.gradient
+        }
+        Reference::Rks(xc_func) => {
+            calchem_grad::rks_gradient_with_gpu(
+                mol,
+                bs,
+                xc_func,
+                opts.grid_level,
+                wf,
+                opts.scf_options.use_gpu,
+            )?
+            .gradient
+        }
+        _ => unreachable!(),
+    };
+
+    let g_pcm = calchem_solv::compute_pcm_gradient_analytic(mol, bs, &p_mat, &solv_opts)?;
+    for (ga, gp) in g.iter_mut().zip(g_pcm.iter()) {
+        ga[0] += gp[0];
+        ga[1] += gp[1];
+        ga[2] += gp[2];
+    }
+
+    let summary: calchem_model::ScfSummary = (&res.wavefunction).into();
+    Ok((res.solvated_energy, g, summary))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +389,78 @@ pub(crate) fn mat_vec_mul(mat: &Matrix2D, vec: &[f64]) -> Vec<f64> {
 
 pub(crate) fn dot_prod(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// Projects out global rigid-body translation and rotation modes from a `3N` Cartesian gradient.
+/// For translationally/rotationally invariant potentials this is a no-op to machine precision;
+/// for lab-frame Lebedev cavities (PCM/SMD) it removes artificial grid-orientation torque so
+/// internal coordinates converge cleanly.
+fn project_out_trans_rot(x: &[f64], g: &[f64]) -> Vec<f64> {
+    let n = x.len() / 3;
+    if n < 2 {
+        return g.to_vec();
+    }
+    let mut com = [0.0f64; 3];
+    for a in 0..n {
+        for c in 0..3 {
+            com[c] += x[3 * a + c];
+        }
+    }
+    for c in 0..3 {
+        com[c] /= n as f64;
+    }
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(6);
+    for axis in 0..3 {
+        let mut v = vec![0.0; 3 * n];
+        for a in 0..n {
+            v[3 * a + axis] = 1.0;
+        }
+        basis.push(v);
+    }
+    for axis in 0..3 {
+        let mut v = vec![0.0; 3 * n];
+        for a in 0..n {
+            let r = [
+                x[3 * a] - com[0],
+                x[3 * a + 1] - com[1],
+                x[3 * a + 2] - com[2],
+            ];
+            let cross = match axis {
+                0 => [0.0, -r[2], r[1]],
+                1 => [r[2], 0.0, -r[0]],
+                _ => [-r[1], r[0], 0.0],
+            };
+            v[3 * a] = cross[0];
+            v[3 * a + 1] = cross[1];
+            v[3 * a + 2] = cross[2];
+        }
+        basis.push(v);
+    }
+    // Modified Gram-Schmidt orthonormalization
+    let mut ortho: Vec<Vec<f64>> = Vec::with_capacity(6);
+    for mut v in basis {
+        for q in &ortho {
+            let proj = dot_prod(&v, q);
+            for (vi, qi) in v.iter_mut().zip(q.iter()) {
+                *vi -= proj * qi;
+            }
+        }
+        let norm = dot_prod(&v, &v).sqrt();
+        if norm > 1e-10 {
+            for vi in &mut v {
+                *vi /= norm;
+            }
+            ortho.push(v);
+        }
+    }
+    let mut out = g.to_vec();
+    for q in &ortho {
+        let proj = dot_prod(&out, q);
+        for (oi, qi) in out.iter_mut().zip(q.iter()) {
+            *oi -= proj * qi;
+        }
+    }
+    out
 }
 
 /// Optimizes the molecular geometry using the requested HF or DFT method and basis set.
@@ -404,8 +559,19 @@ impl TrialPoint {
                 g_res.gpu_fallback_invocations,
             ))
         } else {
-            let (e, g) = scf_energy_gradient_with_options(mol, &self.basis, opts)?;
-            Ok((e, g, None, None, 0, 0))
+            let (mut e, mut g, summary) =
+                solvent_energy_and_gradient_with_summary(mol, &self.basis, opts)?;
+            if opts.dispersion.is_some() {
+                let d3 = dispersion_model(opts)?;
+                let (e_d3, g_d3) = d3.energy_and_gradient(&mol.atoms, true)?;
+                e += e_d3;
+                for (ga, gd) in g.iter_mut().zip(g_d3.iter()) {
+                    ga[0] += gd[0];
+                    ga[1] += gd[1];
+                    ga[2] += gd[2];
+                }
+            }
+            Ok((e, g, Some(summary), None, 0, 0))
         }
     }
 }
@@ -489,8 +655,13 @@ pub fn optimize_geometry_observed(
             g.extend_from_slice(atom_g);
         }
 
-        let max_force = g.iter().map(|v| v.abs()).fold(0.0, f64::max);
-        let sum_sq_g: f64 = g.iter().map(|v| v * v).sum();
+        let g_check = if dlc_state.is_some() {
+            project_out_trans_rot(&x, &g)
+        } else {
+            g.clone()
+        };
+        let max_force = g_check.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        let sum_sq_g: f64 = g_check.iter().map(|v| v * v).sum();
         let rms_force = (sum_sq_g / (dim as f64)).sqrt();
 
         history.push(OptStep {
@@ -571,7 +742,10 @@ pub fn optimize_geometry_observed(
                     }
                     gs_dot_ps *= scale;
                 }
-                if gs_dot_ps < 0.0 && p_cart.iter().all(|v| v.is_finite()) {
+                if gs_dot_ps < 0.0
+                    && p_cart.iter().all(|v| v.is_finite())
+                    && (p_norm >= 1e-6 || max_force < opts.max_force)
+                {
                     dlc_step_ctx = Some((g_s.to_vec(), p_s));
                     (p_cart, gs_dot_ps)
                 } else {
@@ -937,5 +1111,62 @@ mod tests {
             eth_dlc.steps,
             eth_cart.steps
         );
+    }
+
+    #[test]
+    fn test_relaxed_scrf_analytic_gradient_and_opt_for_iefpcm_and_smd() {
+        let h2o = Molecule::new(
+            vec![
+                Atom::from_bohr("O", [0.0, 0.0, 0.12]).unwrap(),
+                Atom::from_bohr("H", [1.46, 0.0, -1.00]).unwrap(),
+                Atom::from_bohr("H", [-1.42, 0.05, -0.96]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let bs = BasisSet::from_name("sto-3g", &h2o).unwrap();
+        let h = 1e-4;
+
+        for (model, solv_name) in [("iefpcm", "water"), ("smd", "water"), ("smd", "dmso")] {
+            let mut opts = OptOptions::default();
+            opts.reference = Reference::Rhf;
+            opts.solvent = Some(solv_name.to_string());
+            opts.solvent_model = Some(model.to_string());
+            opts.scf_options.use_gpu = false;
+            opts.scf_options.conv_energy = 1e-12;
+            opts.scf_options.conv_density = 1e-10;
+
+            let (_e0, g_ana) = scf_energy_gradient_with_options(&h2o, &bs, &opts).unwrap();
+            let mut max_err = 0.0f64;
+            for a in 0..h2o.atoms.len() {
+                for q in 0..3 {
+                    let mut p = h2o.clone();
+                    let mut m = h2o.clone();
+                    p.atoms[a].position_bohr[q] += h;
+                    m.atoms[a].position_bohr[q] -= h;
+                    let bp = BasisSet::from_name("sto-3g", &p).unwrap();
+                    let bm = BasisSet::from_name("sto-3g", &m).unwrap();
+                    let ep = scf_energy_with_options(&p, &bp, &opts).unwrap();
+                    let em = scf_energy_with_options(&m, &bm, &opts).unwrap();
+                    let g_fd = (ep - em) / (2.0 * h);
+                    max_err = max_err.max((g_ana[a][q] - g_fd).abs());
+                }
+            }
+            eprintln!("Relaxed SCRF {model}/{solv_name}: max|g_ana - g_fd| = {max_err:.3e} Eh/Bohr");
+            assert!(
+                max_err < 1e-6,
+                "Relaxed SCRF {model}/{solv_name} analytic gradient mismatch {max_err:.3e} >= 1e-6"
+            );
+        }
+
+        // Also verify solvated SMD/Water DLC optimization converges cleanly
+        let mut opt_opts = OptOptions::default();
+        opt_opts.reference = Reference::Rhf;
+        opt_opts.solvent = Some("water".to_string());
+        opt_opts.solvent_model = Some("smd".to_string());
+        opt_opts.max_steps = 15;
+        opt_opts.scf_options.use_gpu = false;
+        let opt_res = optimize_geometry_with_options(&h2o, "sto-3g", &opt_opts).unwrap();
+        assert!(opt_res.converged, "SMD Water DLC geometry optimization must converge");
     }
 }

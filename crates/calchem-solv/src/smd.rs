@@ -121,23 +121,42 @@ impl SmdTensionTables {
 }
 
 #[inline]
-fn switching_t(r_ang: f64, r_hold: f64, delta_r: f64) -> f64 {
+fn switching_t_and_deriv(r_ang: f64, r_hold: f64, delta_r: f64) -> (f64, f64) {
     if r_hold <= 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let cutoff = r_hold + delta_r;
     if r_ang >= cutoff {
-        0.0
+        (0.0, 0.0)
     } else {
-        (delta_r / (r_ang - cutoff)).exp()
+        let diff = r_ang - cutoff;
+        let t = (delta_r / diff).exp();
+        let dt_dr = -t * delta_r / (diff * diff);
+        (t, dt_dr)
     }
+}
+
+#[inline]
+fn switching_t(r_ang: f64, r_hold: f64, delta_r: f64) -> f64 {
+    switching_t_and_deriv(r_ang, r_hold, delta_r).0
 }
 
 /// Computes `(g_cds_hartree, sasa_angstrom2)` using Marenich-Cramer-Truhlar 2009 SMD CDS rules.
 pub fn compute_smd_cds_energy(mol: &Molecule, solvent: &Solvent) -> (f64, f64) {
+    let (e, a, _) = compute_smd_cds_energy_and_gradient(mol, solvent);
+    (e, a)
+}
+
+/// Computes `(g_cds_hartree, sasa_angstrom2, grad_cds_eh_per_bohr)` analytically using the
+/// smooth SwiG SASA cavity and exact `COT(i, j)` / `switching_t` nuclear derivatives.
+pub fn compute_smd_cds_energy_and_gradient(
+    mol: &Molecule,
+    solvent: &Solvent,
+) -> (f64, f64, Vec<[f64; 3]>) {
     let nat = mol.atoms.len();
+    let mut grad = vec![[0.0f64; 3]; nat];
     if nat == 0 || (solvent.epsilon - 1.0).abs() < 1e-12 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, grad);
     }
 
     let sasa_cav = MolecularCavity::build(
@@ -167,8 +186,9 @@ pub fn compute_smd_cds_energy(mol: &Molecule, solvent: &Solvent) -> (f64, f64) {
         }
     }
 
-    // Switching matrix COT(i, j)
+    // Switching matrix COT(i, j) and its derivative dCOT(i, j)/d(r_ij_ang)
     let mut cot = vec![0.0f64; nat * nat];
+    let mut dcot = vec![0.0f64; nat * nat];
     for i in 0..nat {
         let zi = mol.atoms[i].z as u8;
         let ti = mnsol_type(zi);
@@ -188,15 +208,28 @@ pub fn compute_smd_cds_energy(mol: &Molecule, solvent: &Solvent) -> (f64, f64) {
             } else {
                 (rkk_threshold(ti, tj), 0.30)
             };
-            cot[i * nat + j] = switching_t(r_ang[i * nat + j], r_hold, delta_r);
+            let (t, dt) = switching_t_and_deriv(r_ang[i * nat + j], r_hold, delta_r);
+            cot[i * nat + j] = t;
+            dcot[i * nat + j] = dt;
         }
     }
 
     let tables = SmdTensionTables::for_solvent(solvent);
     let mut energy_cal = 0.0;
+    let mut sts_total = vec![0.0f64; nat];
+    // Accumulates d(energy_cal) / d(r_ab_ang) for unordered pair (a, b) with a < b
+    let mut d_e_dr_ang = vec![0.0f64; nat * nat];
+    let add_pair_dr = |buf: &mut [f64], a: usize, b: usize, val: f64| {
+        if a == b || val == 0.0 {
+            return;
+        }
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        buf[lo * nat + hi] += val;
+    };
 
     for i in 0..nat {
         let zi = mol.atoms[i].z as usize;
+        let area_i = areas[i];
         let mut sts = if zi < tables.sigma.len() {
             tables.sigma[zi]
         } else {
@@ -210,19 +243,32 @@ pub fn compute_smd_cds_energy(mol: &Molecule, solvent: &Solvent) -> (f64, f64) {
                 }
                 let zj = mol.atoms[j].z as usize;
                 let cij = cot[i * nat + j];
+                let dcij = dcot[i * nat + j];
                 if zj < tables.hsigma.len() {
-                    sts += cij * tables.hsigma[zj];
+                    let hs = tables.hsigma[zj];
+                    sts += cij * hs;
+                    add_pair_dr(&mut d_e_dr_ang, i, j, area_i * hs * dcij);
                 }
                 if zj == 7 {
+                    let s112 = tables.sigma[112];
                     for k in 0..nat {
                         if k != j && mol.atoms[k].z == 7 {
-                            sts += cij * cot[j * nat + k] * tables.sigma[112];
+                            let cjk = cot[j * nat + k];
+                            let dcjk = dcot[j * nat + k];
+                            sts += cij * cjk * s112;
+                            add_pair_dr(&mut d_e_dr_ang, i, j, area_i * s112 * cjk * dcij);
+                            add_pair_dr(&mut d_e_dr_ang, j, k, area_i * s112 * cij * dcjk);
                         }
                     }
                 } else if zj == 8 {
+                    let s113 = tables.sigma[113];
                     for k in 0..nat {
                         if k != i && mol.atoms[k].z == 1 {
-                            sts += cij * cot[j * nat + k] * tables.sigma[113];
+                            let cjk = cot[j * nat + k];
+                            let dcjk = dcot[j * nat + k];
+                            sts += cij * cjk * s113;
+                            add_pair_dr(&mut d_e_dr_ang, i, j, area_i * s113 * cjk * dcij);
+                            add_pair_dr(&mut d_e_dr_ang, j, k, area_i * s113 * cij * dcjk);
                         }
                     }
                 }
@@ -234,26 +280,30 @@ pub fn compute_smd_cds_energy(mol: &Molecule, solvent: &Solvent) -> (f64, f64) {
                 }
                 let zj = mol.atoms[j].z;
                 let cij = cot[i * nat + j];
-                match zj {
-                    6 => sts += cij * tables.sigma[103],
-                    7 => sts += cij * tables.sigma[106],
-                    16 => sts += cij * tables.sigma[118],
-                    14 => sts += cij * tables.sigma[117],
-                    15 => sts += cij * tables.sigma[114],
-                    8 => sts += cij * tables.sigma[104],
-                    _ => {}
-                }
+                let dcij = dcot[i * nat + j];
+                let sig = match zj {
+                    6 => tables.sigma[103],
+                    7 => tables.sigma[106],
+                    16 => tables.sigma[118],
+                    14 => tables.sigma[117],
+                    15 => tables.sigma[114],
+                    8 => tables.sigma[104],
+                    _ => 0.0,
+                };
+                sts += cij * sig;
+                add_pair_dr(&mut d_e_dr_ang, i, j, area_i * sig * dcij);
             }
         } else if zi == 7 {
             let mut rtkks = 0.0;
             let mut rtkks2 = 0.0;
+            let tj = mnsol_type(6);
+            let mut rtkk3_by_j = vec![0.0f64; nat];
             for j in 0..nat {
                 if i == j || mol.atoms[j].z != 6 {
                     continue;
                 }
                 let mut rtkk3 = 0.0;
                 let mut rtkk5 = 0.0;
-                let tj = mnsol_type(6);
                 for k in 0..nat {
                     if k == i || k == j {
                         continue;
@@ -270,34 +320,87 @@ pub fn compute_smd_cds_energy(mol: &Molecule, solvent: &Solvent) -> (f64, f64) {
                     }
                     rtkk3 += t_jk;
                 }
+                rtkk3_by_j[j] = rtkk3;
                 let cij = cot[i * nat + j];
                 rtkks += cij * rtkk3 * rtkk3;
                 rtkks2 += cij * rtkk5;
             }
-            if rtkks > 0.0 {
+            let d_sts_drtkks = if rtkks > 0.0 {
                 sts += rtkks.powf(1.3) * tables.sigma[105];
-            }
+                1.3 * rtkks.powf(0.3) * tables.sigma[105]
+            } else {
+                0.0
+            };
             sts += rtkks2 * tables.sigma[111];
+            let s111 = tables.sigma[111];
+            for j in 0..nat {
+                if i == j || mol.atoms[j].z != 6 {
+                    continue;
+                }
+                let cij = cot[i * nat + j];
+                let dcij = dcot[i * nat + j];
+                let rtkk3 = rtkk3_by_j[j];
+                let mut rtkk5 = 0.0;
+                for k in 0..nat {
+                    if k == i || k == j {
+                        continue;
+                    }
+                    let zk = mol.atoms[k].z as u8;
+                    let tk = mnsol_type(zk);
+                    if tk == 0 {
+                        continue;
+                    }
+                    let r_hold2 = rkk_threshold(tk, tj);
+                    let (t_jk, dt_jk) = switching_t_and_deriv(r_ang[j * nat + k], r_hold2, 0.30);
+                    if zk == 8 {
+                        rtkk5 += t_jk;
+                        add_pair_dr(&mut d_e_dr_ang, j, k, area_i * s111 * cij * dt_jk);
+                    }
+                    if d_sts_drtkks != 0.0 {
+                        add_pair_dr(
+                            &mut d_e_dr_ang,
+                            j,
+                            k,
+                            area_i * d_sts_drtkks * cij * 2.0 * rtkk3 * dt_jk,
+                        );
+                    }
+                }
+                add_pair_dr(
+                    &mut d_e_dr_ang,
+                    i,
+                    j,
+                    area_i * (d_sts_drtkks * rtkk3 * rtkk3 + s111 * rtkk5) * dcij,
+                );
+            }
 
             // N-C triple bond term
             let mut rtkk_nc3 = 0.0;
+            let s116 = tables.sigma[116];
             for j in 0..nat {
                 if j != i && mol.atoms[j].z == 6 {
-                    rtkk_nc3 += switching_t(r_ang[i * nat + j], 1.225, 0.065);
+                    let (t, dt) = switching_t_and_deriv(r_ang[i * nat + j], 1.225, 0.065);
+                    rtkk_nc3 += t;
+                    add_pair_dr(&mut d_e_dr_ang, i, j, area_i * s116 * dt);
                 }
             }
-            sts += rtkk_nc3 * tables.sigma[116];
+            sts += rtkk_nc3 * s116;
         } else if zi == 6 {
             let tc = mnsol_type(6);
             let mut rtkk1 = 0.0;
             let mut rtkk2 = 0.0;
+            let s101 = tables.sigma[101];
+            let s102 = tables.sigma[102];
             for j in 0..nat {
                 if j != i && mol.atoms[j].z == 6 {
-                    rtkk1 += switching_t(r_ang[i * nat + j], rkk_threshold(tc, tc), 0.30);
-                    rtkk2 += switching_t(r_ang[i * nat + j], 1.27, 0.07);
+                    let (t1, dt1) =
+                        switching_t_and_deriv(r_ang[i * nat + j], rkk_threshold(tc, tc), 0.30);
+                    let (t2, dt2) = switching_t_and_deriv(r_ang[i * nat + j], 1.27, 0.07);
+                    rtkk1 += t1;
+                    rtkk2 += t2;
+                    add_pair_dr(&mut d_e_dr_ang, i, j, area_i * (s101 * dt1 + s102 * dt2));
                 }
             }
-            sts += rtkk1 * tables.sigma[101] + rtkk2 * tables.sigma[102];
+            sts += rtkk1 * s101 + rtkk2 * s102;
 
             let mut rtkk_cn = 0.0;
             for j in 0..nat {
@@ -305,20 +408,81 @@ pub fn compute_smd_cds_energy(mol: &Molecule, solvent: &Solvent) -> (f64, f64) {
                     rtkk_cn += cot[i * nat + j];
                 }
             }
-            sts += rtkk_cn * rtkk_cn * tables.sigma[110];
+            let s110 = tables.sigma[110];
+            sts += rtkk_cn * rtkk_cn * s110;
+            if rtkk_cn != 0.0 && s110 != 0.0 {
+                for j in 0..nat {
+                    if j != i && mol.atoms[j].z == 7 {
+                        add_pair_dr(
+                            &mut d_e_dr_ang,
+                            i,
+                            j,
+                            area_i * 2.0 * rtkk_cn * s110 * dcot[i * nat + j],
+                        );
+                    }
+                }
+            }
         } else if zi == 16 {
             for j in 0..nat {
                 if j != i && mol.atoms[j].z == 16 {
                     sts += cot[i * nat + j] * tables.sigma[107];
+                    add_pair_dr(
+                        &mut d_e_dr_ang,
+                        i,
+                        j,
+                        area_i * tables.sigma[107] * dcot[i * nat + j],
+                    );
                 } else if j != i && mol.atoms[j].z == 15 {
                     sts += cot[i * nat + j] * tables.sigma[115];
+                    add_pair_dr(
+                        &mut d_e_dr_ang,
+                        i,
+                        j,
+                        area_i * tables.sigma[115] * dcot[i * nat + j],
+                    );
                 }
             }
         }
 
-        energy_cal += (sts + tables.cssigm) * areas[i];
+        sts_total[i] = sts + tables.cssigm;
+        energy_cal += sts_total[i] * area_i;
     }
 
-    let g_cds_eh = (energy_cal / 1000.0) / HARTREE_TO_KCAL_SMD;
-    (g_cds_eh, total_area_a2)
+    let cal_to_eh = 1.0 / (1000.0 * HARTREE_TO_KCAL_SMD);
+    let bohr2_to_a2 = BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM;
+
+    // 1. SASA area nuclear derivative: sum_k (sts_total[atom(k)] * cal_to_eh * area_k_a2) * d(ln F_k)/dR
+    for (k, t) in sasa_cav.tesserae.iter().enumerate() {
+        let coeff = sts_total[t.atom_index] * cal_to_eh * (t.area_bohr2 * bohr2_to_a2);
+        sasa_cav.accumulate_switching_log_grad(mol, k, coeff, &mut grad);
+    }
+
+    // 2. Pairwise switching_t / COT nuclear derivative
+    for a in 0..nat {
+        for b in (a + 1)..nat {
+            let w_cal_per_ang = d_e_dr_ang[a * nat + b];
+            if w_cal_per_ang == 0.0 {
+                continue;
+            }
+            let ra = mol.atoms[a].position_bohr;
+            let rb = mol.atoms[b].position_bohr;
+            let dx = ra[0] - rb[0];
+            let dy = ra[1] - rb[1];
+            let dz = ra[2] - rb[2];
+            let r_bohr = (dx * dx + dy * dy + dz * dz).sqrt();
+            if r_bohr > 1e-12 {
+                // dr_ang / dR_a_bohr = BOHR_TO_ANGSTROM * (R_a - R_b) / r_bohr
+                let fac = w_cal_per_ang * cal_to_eh * BOHR_TO_ANGSTROM / r_bohr;
+                grad[a][0] += fac * dx;
+                grad[a][1] += fac * dy;
+                grad[a][2] += fac * dz;
+                grad[b][0] -= fac * dx;
+                grad[b][1] -= fac * dy;
+                grad[b][2] -= fac * dz;
+            }
+        }
+    }
+
+    let g_cds_eh = energy_cal * cal_to_eh;
+    (g_cds_eh, total_area_a2, grad)
 }
