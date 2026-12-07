@@ -14,3 +14,18 @@ test_cuda.lib
 _test_baseline/
 _build_temp/
 
+
+# Local archives, handoff packages, and credential guardrails
+_archive/
+_chatgpt*/
+*.zip
+*HANDOFF*.md
+*PROMPT*.md
+.env
+.env.*
+!.env.example
+*cred*
+*token*
+*secret*
+*.key
+*.pem

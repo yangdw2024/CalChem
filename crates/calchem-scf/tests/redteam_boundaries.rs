@@ -94,9 +94,21 @@ fn disk_diis_io_failure_is_propagated_by_scf_solvers() {
         1,
     );
     let bs = BasisSet::from_name("sto-3g", &mol).unwrap();
+    // Cross-platform invalid spill dir: a path whose parent is a regular file cannot be created.
+    let blocker = std::env::temp_dir().join(format!(
+        "calchem_scf_diis_blocker_{}_{}",
+        std::process::id(),
+        "redteam"
+    ));
+    std::fs::write(&blocker, b"not a directory").unwrap();
     let opts = ScfOptions {
         diis_disk: true,
-        diis_dir: Some("NUL:\\invalid\\calchem_scf_diis_fail".into()),
+        diis_dir: Some(
+            blocker
+                .join("calchem_scf_diis_fail")
+                .to_string_lossy()
+                .into_owned(),
+        ),
         ..Default::default()
     };
     let err_rhf = calchem_scf::rhf(&mol, &bs, &opts).unwrap_err();
