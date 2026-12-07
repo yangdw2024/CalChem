@@ -9,7 +9,7 @@ use calchem_basis::BasisSet;
 use calchem_dft::{GridLevel, MolecularGrid, RksVxcEngine, XcFunctional};
 use calchem_int::{compute_ecp, compute_kinetic, compute_nuclear, compute_overlap};
 use calchem_model::{CalcError, Molecule, ScfDiagnostics, ScfOptions, ScfWavefunction};
-use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, transpose, Matrix2D};
+use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, Matrix2D};
 use std::time::{Duration, Instant};
 
 fn assemble_rks_fock_and_energy(
@@ -51,21 +51,22 @@ fn diagonalize_fock_with_shift(
 ) -> Result<(Vec<f64>, Matrix2D, Matrix2D, Matrix2D), CalcError> {
     let n = fock.rows;
     let mut fp = matmul(&matmul(xt, fock), x);
+    let n_mo = fp.rows;
     if level_shift > 0.0 {
         if let Some(cp_old) = cp_prev {
-            // Shift virtual subspace by +level_shift: F'_shift = F' + shift * (I - P'_occ)
-            // where P'_occ = C'_occ * C'_occ^T
-            for i in 0..n {
-                fp.data[i * n + i] += level_shift;
-                for j in 0..=i {
-                    let mut p_occ_ij = 0.0;
-                    for m in 0..n_occ {
-                        p_occ_ij += cp_old.data[i * n + m] * cp_old.data[j * n + m];
-                    }
-                    let delta = level_shift * p_occ_ij;
-                    fp.data[i * n + j] -= delta;
-                    if i != j {
-                        fp.data[j * n + i] -= delta;
+            if cp_old.rows == n_mo && cp_old.cols == n_mo {
+                for i in 0..n_mo {
+                    fp.data[i * n_mo + i] += level_shift;
+                    for j in 0..=i {
+                        let mut p_occ_ij = 0.0;
+                        for m in 0..n_occ {
+                            p_occ_ij += cp_old.data[i * n_mo + m] * cp_old.data[j * n_mo + m];
+                        }
+                        let delta = level_shift * p_occ_ij;
+                        fp.data[i * n_mo + j] -= delta;
+                        if i != j {
+                            fp.data[j * n_mo + i] -= delta;
+                        }
                     }
                 }
             }
@@ -73,12 +74,13 @@ fn diagonalize_fock_with_shift(
     }
     let (eps, cp) = eigh_sym(&fp, 100, 1e-14)?;
     let c = matmul(x, &cp);
-    // Compute P = 2 * C_occ * C_occ^T using faer-backed matmul for large n or direct loop
+    let c_cols = c.cols;
+    // Compute P = 2 * C_occ * C_occ^T
     let mut p = Matrix2D::zeros(n, n);
     for mu in 0..n {
-        let c_mu = &c.data[mu * n..mu * n + n_occ];
+        let c_mu = &c.data[mu * c_cols..mu * c_cols + n_occ];
         for nu in 0..=mu {
-            let c_nu = &c.data[nu * n..nu * n + n_occ];
+            let c_nu = &c.data[nu * c_cols..nu * c_cols + n_occ];
             let mut sum = 0.0;
             for m in 0..n_occ {
                 sum += c_mu[m] * c_nu[m];
@@ -196,20 +198,8 @@ pub fn rks_with_grid_and_guess(
     };
 
     let t_o0 = Instant::now();
-    let (s_vals, s_vecs) = eigh_sym(&s, 100, 1e-14)?;
-    let mut s_inv_sqrt = Matrix2D::zeros(n, n);
-    for (i, &val) in s_vals.iter().enumerate() {
-        if val <= 1e-10 {
-            return Err(CalcError::LinearAlgebra(format!(
-                "Overlap matrix is singular or too ill-conditioned for full-rank SCF (eigenvalue {val:.3e})"
-            )));
-        }
-        if val > 1e-10 {
-            s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
-        }
-    }
-    let x = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
-    let xt = transpose(&x);
+    let (x, xt) = crate::build_orthogonalizer(basis, &s, opts.spherical)?;
+    let n_mo = x.cols;
 
     let projected = match guess {
         Some(crate::guess::InitialGuess::Restricted {
@@ -282,12 +272,7 @@ pub fn rks_with_grid_and_guess(
         energy_history.push(e_tot);
 
         let t_c0 = Instant::now();
-        let fps = matmul(&matmul(&f, &p), &s);
-        let spf = matmul(&matmul(&s, &p), &f);
-        let mut err = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            err.data[i] = fps.data[i] - spf.data[i];
-        }
+        let err = crate::scf_commutator(&f, &p, &s, &x, &xt);
         let diis_err = frobenius_norm(&err);
         diis_err_history.push(diis_err);
         d_comm += t_c0.elapsed();
@@ -400,15 +385,7 @@ pub fn rks_with_grid_and_guess(
     let fp_density_tol = opts.conv_density;
     let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6);
 
-    let comm_0 = {
-        let fps = matmul(&matmul(&final_f, &final_p), &s);
-        let spf = matmul(&matmul(&s, &final_p), &final_f);
-        let mut comm = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            comm.data[i] = fps.data[i] - spf.data[i];
-        }
-        comm
-    };
+    let comm_0 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
     let comm_norm_0 = frobenius_norm(&comm_0);
     let (eps_cand, c_cand, p_cand) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
     let diff_cand = rms_diff(&p_cand, &final_p);
@@ -438,12 +415,7 @@ pub fn rks_with_grid_and_guess(
 
         let max_fp_steps = 50;
         for fp_step in 1..max_fp_steps {
-            let fps = matmul(&matmul(&final_f, &final_p), &s);
-            let spf = matmul(&matmul(&s, &final_p), &final_f);
-            let mut comm = Matrix2D::zeros(n, n);
-            for i in 0..n * n {
-                comm.data[i] = fps.data[i] - spf.data[i];
-            }
+            let comm = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
             let comm_norm = frobenius_norm(&comm);
             if comm_norm <= fp_comm_tol && fp_step == 1 {
                 let (eps_c, c_c, p_c) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
@@ -494,12 +466,7 @@ pub fn rks_with_grid_and_guess(
             final_f = f_rebuilt;
             e_elec_final = e_rebuilt;
 
-            let fps2 = matmul(&matmul(&final_f, &final_p), &s);
-            let spf2 = matmul(&matmul(&s, &final_p), &final_f);
-            let mut comm2 = Matrix2D::zeros(n, n);
-            for i in 0..n * n {
-                comm2.data[i] = fps2.data[i] - spf2.data[i];
-            }
+            let comm2 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
             let comm_norm2 = frobenius_norm(&comm2);
 
             if diff < fp_density_tol && comm_norm2 < fp_comm_tol {
@@ -522,15 +489,8 @@ pub fn rks_with_grid_and_guess(
                 );
                 final_f = f_exact;
                 e_elec_final = e_exact;
-                let fps_exact = matmul(&matmul(&final_f, &final_p), &s);
-                let spf_exact = matmul(&matmul(&s, &final_p), &final_f);
-                let norm_exact = fps_exact
-                    .data
-                    .iter()
-                    .zip(&spf_exact.data)
-                    .map(|(a, b)| (a - b).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
+                let comm_exact = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+                let norm_exact = frobenius_norm(&comm_exact);
                 if norm_exact.is_finite() && norm_exact <= fp_comm_tol {
                     break;
                 }
@@ -539,12 +499,7 @@ pub fn rks_with_grid_and_guess(
     }
 
     {
-        let fps = matmul(&matmul(&final_f, &final_p), &s);
-        let spf = matmul(&matmul(&s, &final_p), &final_f);
-        let mut comm = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            comm.data[i] = fps.data[i] - spf.data[i];
-        }
+        let comm = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
         let comm_norm = frobenius_norm(&comm);
         if !comm_norm.is_finite() || comm_norm > fp_comm_tol {
             return Err(CalcError::NotConverged {
@@ -572,7 +527,7 @@ pub fn rks_with_grid_and_guess(
     }
 
     let e_tot_final = e_elec_final + e_nuc + e_disp;
-    let mut occ = vec![0.0; n];
+    let mut occ = vec![0.0; n_mo];
     for slot in occ.iter_mut().take(n_occ) {
         *slot = 2.0;
     }
@@ -591,10 +546,10 @@ pub fn rks_with_grid_and_guess(
         electronic_energy_hartree: e_elec_final,
         nuclear_repulsion_hartree: e_nuc,
         n_ao: n,
-        n_mo: n,
+        n_mo,
         mo_energies: final_eps,
         mo_occupations: occ,
-        mo_coefficients: final_c.data,
+        mo_coefficients: crate::pad_mo_to_cart(&final_c, n),
         density_alpha: final_p.data,
         density_beta: None,
         fock_alpha: final_f.data,

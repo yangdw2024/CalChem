@@ -8,7 +8,7 @@ use calchem_basis::BasisSet;
 use calchem_dft::{GridLevel, MolecularGrid, UksVxcEngine, XcFunctional};
 use calchem_int::{compute_ecp, compute_kinetic, compute_nuclear, compute_overlap};
 use calchem_model::{CalcError, Molecule, ScfDiagnostics, ScfOptions, UhfWavefunction};
-use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, transpose, Matrix2D};
+use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, Matrix2D};
 
 fn assemble_uks_fock_and_energy(
     h_core: &Matrix2D,
@@ -68,14 +68,14 @@ fn diagonalize_spin(
     Ok((eps, c, p))
 }
 
-fn commutator(f: &Matrix2D, p: &Matrix2D, s: &Matrix2D) -> Matrix2D {
-    let fps = matmul(&matmul(f, p), s);
-    let spf = matmul(&matmul(s, p), f);
-    let mut e = Matrix2D::zeros(f.rows, f.cols);
-    for i in 0..e.data.len() {
-        e.data[i] = fps.data[i] - spf.data[i];
-    }
-    e
+fn commutator(
+    f: &Matrix2D,
+    p: &Matrix2D,
+    s: &Matrix2D,
+    x: &Matrix2D,
+    xt: &Matrix2D,
+) -> Matrix2D {
+    crate::scf_commutator(f, p, s, x, xt)
 }
 
 fn stack(a: &Matrix2D, b: &Matrix2D) -> Matrix2D {
@@ -168,20 +168,7 @@ pub fn uks_with_grid_and_guess(
         0.0
     };
 
-    let (s_vals, s_vecs) = eigh_sym(&s, 100, 1e-14)?;
-    let mut s_inv_sqrt = Matrix2D::zeros(n, n);
-    for (i, &val) in s_vals.iter().enumerate() {
-        if val <= 1e-10 {
-            return Err(CalcError::LinearAlgebra(format!(
-                "Overlap matrix is singular or too ill-conditioned for full-rank SCF (eigenvalue {val:.3e})"
-            )));
-        }
-        if val > 1e-10 {
-            s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
-        }
-    }
-    let x = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
-    let xt = transpose(&x);
+    let (x, xt) = crate::build_orthogonalizer(basis, &s, opts.spherical)?;
 
     let projected = match guess {
         Some(crate::guess::InitialGuess::Unrestricted {
@@ -256,7 +243,7 @@ pub fn uks_with_grid_and_guess(
         let e_tot = e_1e_2e + e_xc + e_nuc + e_disp;
         energy_history.push(e_tot);
 
-        let err = stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s));
+        let err = stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt));
         let diis_err = frobenius_norm(&err);
         diis_err_history.push(diis_err);
 
@@ -356,7 +343,7 @@ pub fn uks_with_grid_and_guess(
     let fp_density_tol = opts.conv_density;
     let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6);
 
-    let err_0 = stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s));
+    let err_0 = stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt));
     let comm_norm_0 = frobenius_norm(&err_0);
     let (ea_cand, ca_cand, pa_cand) = diagonalize_spin(&fa, &x, &xt, n_alpha)?;
     let (eb_cand, cb_cand, pb_cand) = diagonalize_spin(&fb, &x, &xt, n_beta)?;
@@ -392,7 +379,7 @@ pub fn uks_with_grid_and_guess(
         e_elec_final = e_1;
 
         for fp_step in 1..60 {
-            let err = stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s));
+            let err = stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt));
             let comm_norm_cur = frobenius_norm(&err);
             if comm_norm_cur <= fp_comm_tol && fp_step == 1 {
                 let (ea_c, ca_c, pa_c) = diagonalize_spin(&fa, &x, &xt, n_alpha)?;
@@ -454,7 +441,7 @@ pub fn uks_with_grid_and_guess(
             fb = fb_reb;
             e_elec_final = e_reb;
 
-            let err2 = stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s));
+            let err2 = stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt));
             let comm_norm = frobenius_norm(&err2);
 
             if diff < fp_density_tol && comm_norm < fp_comm_tol {
@@ -484,7 +471,7 @@ pub fn uks_with_grid_and_guess(
                 fb = fb_ex;
                 e_elec_final = e_ex;
                 let exact_comm =
-                    frobenius_norm(&stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s)));
+                    frobenius_norm(&stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt)));
                 if exact_comm.is_finite() && exact_comm <= fp_comm_tol {
                     break;
                 }
@@ -493,7 +480,7 @@ pub fn uks_with_grid_and_guess(
     }
 
     // Recheck after the final exact diagonalization and density rebuild too.
-    let final_error = stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s));
+    let final_error = stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt));
     let final_comm_norm = frobenius_norm(&final_error);
     if !final_comm_norm.is_finite() || final_comm_norm > fp_comm_tol {
         return Err(CalcError::NotConverged {
@@ -522,8 +509,8 @@ pub fn uks_with_grid_and_guess(
         n_beta,
         mo_energies_alpha: eps_a,
         mo_energies_beta: eps_b,
-        mo_coefficients_alpha: ca.data,
-        mo_coefficients_beta: cb.data,
+        mo_coefficients_alpha: crate::pad_mo_to_cart(&ca, n),
+        mo_coefficients_beta: crate::pad_mo_to_cart(&cb, n),
         density_alpha: pa.data,
         density_beta: pb.data,
         s_squared: s2,

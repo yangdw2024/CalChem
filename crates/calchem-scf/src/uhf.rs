@@ -12,7 +12,7 @@ use crate::fock_builder::{UksFockAccumulator, UksFockBuilder};
 use calchem_basis::BasisSet;
 use calchem_int::{compute_ecp, compute_kinetic, compute_nuclear, compute_overlap};
 use calchem_model::{CalcError, Molecule, ScfDiagnostics, ScfOptions, UhfWavefunction};
-use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, transpose, Matrix2D};
+use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, Matrix2D};
 
 /// Builds `(F^a, F^b)` from per-spin densities with explicit ERI screening threshold.
 fn build_uhf_fock_with_thresh(
@@ -73,14 +73,14 @@ fn diagonalize_spin(
     Ok((eps, c, p))
 }
 
-fn commutator(f: &Matrix2D, p: &Matrix2D, s: &Matrix2D) -> Matrix2D {
-    let fps = matmul(&matmul(f, p), s);
-    let spf = matmul(&matmul(s, p), f);
-    let mut e = Matrix2D::zeros(f.rows, f.cols);
-    for i in 0..e.data.len() {
-        e.data[i] = fps.data[i] - spf.data[i];
-    }
-    e
+fn commutator(
+    f: &Matrix2D,
+    p: &Matrix2D,
+    s: &Matrix2D,
+    x: &Matrix2D,
+    xt: &Matrix2D,
+) -> Matrix2D {
+    crate::scf_commutator(f, p, s, x, xt)
 }
 
 fn stack(a: &Matrix2D, b: &Matrix2D) -> Matrix2D {
@@ -164,19 +164,8 @@ pub fn uhf_with_guess(
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 
-    // Symmetric orthogonalization X = U s^{-1/2} U^T
-    let (s_vals, s_vecs) = eigh_sym(&s, 100, 1e-14)?;
-    let mut s_inv_sqrt = Matrix2D::zeros(n, n);
-    for (i, &val) in s_vals.iter().enumerate() {
-        if val <= 1e-10 {
-            return Err(CalcError::LinearAlgebra(format!(
-                "Overlap matrix is singular or too ill-conditioned for full-rank SCF (eigenvalue {val:.3e})"
-            )));
-        }
-        s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
-    }
-    let x = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
-    let xt = transpose(&x);
+    // Symmetric (Cartesian 6D/10F) or pure spherical (5D/7F) orthogonalizer
+    let (x, xt) = crate::build_orthogonalizer(basis, &s, opts.spherical)?;
 
     // Projected adjacent-geometry orbital guess (falls back to Core-Hamiltonian guess)
     let projected = match guess {
@@ -248,7 +237,7 @@ pub fn uhf_with_guess(
         let e_tot = uhf_electronic_energy(&h_core, &pa, &pb, &fa, &fb) + e_nuc;
         energy_history.push(e_tot);
 
-        let err = stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s));
+        let err = stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt));
         let diis_err = frobenius_norm(&err);
         diis_err_history.push(diis_err);
 
@@ -338,7 +327,7 @@ pub fn uhf_with_guess(
     let fp_density_tol = opts.conv_density;
     let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6);
 
-    let err_0 = stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s));
+    let err_0 = stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt));
     let comm_0 = frobenius_norm(&err_0);
     let (ea_cand, ca_cand, pa_cand) = diagonalize_spin(&fa, &x, &xt, n_alpha)?;
     let (eb_cand, cb_cand, pb_cand) = diagonalize_spin(&fb, &x, &xt, n_beta)?;
@@ -364,8 +353,8 @@ pub fn uhf_with_guess(
         fb = fb_1;
 
         for fp_step in 1..60 {
-            let err_a = commutator(&fa, &pa, &s);
-            let err_b = commutator(&fb, &pb, &s);
+            let err_a = commutator(&fa, &pa, &s, &x, &xt);
+            let err_b = commutator(&fb, &pb, &s, &x, &xt);
             let err_st = stack(&err_a, &err_b);
             if frobenius_norm(&err_st) <= fp_comm_tol && fp_step == 1 {
                 let (ea_c, ca_c, pa_c) = diagonalize_spin(&fa, &x, &xt, n_alpha)?;
@@ -415,7 +404,7 @@ pub fn uhf_with_guess(
             fa = fa_n;
             fb = fb_n;
             let comm_norm =
-                frobenius_norm(&stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s)));
+                frobenius_norm(&stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt)));
             if diff < fp_density_tol && comm_norm < fp_comm_tol {
                 if fp_step < 2 {
                     break;
@@ -439,7 +428,7 @@ pub fn uhf_with_guess(
                 fa = fa_ex;
                 fb = fb_ex;
                 let exact_comm =
-                    frobenius_norm(&stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s)));
+                    frobenius_norm(&stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt)));
                 if exact_comm.is_finite() && exact_comm <= fp_comm_tol {
                     break;
                 }
@@ -447,7 +436,7 @@ pub fn uhf_with_guess(
         }
     }
 
-    let final_comm = frobenius_norm(&stack(&commutator(&fa, &pa, &s), &commutator(&fb, &pb, &s)));
+    let final_comm = frobenius_norm(&stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt)));
     if !final_comm.is_finite() || final_comm > fp_comm_tol {
         return Err(CalcError::NotConverged {
             iterations: used_iter,
@@ -473,8 +462,8 @@ pub fn uhf_with_guess(
         n_beta,
         mo_energies_alpha: eps_a,
         mo_energies_beta: eps_b,
-        mo_coefficients_alpha: ca.data,
-        mo_coefficients_beta: cb.data,
+        mo_coefficients_alpha: crate::pad_mo_to_cart(&ca, n),
+        mo_coefficients_beta: crate::pad_mo_to_cart(&cb, n),
         density_alpha: pa.data,
         density_beta: pb.data,
         s_squared: s2,

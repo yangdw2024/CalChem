@@ -37,6 +37,7 @@ struct CliArgs {
     grid: String,
     rij: bool,
     jfit_basis: calchem_model::JFitBasis,
+    spherical: bool,
     direct: Option<bool>,
     gpu: bool,
     charge_override: Option<i32>,
@@ -73,7 +74,9 @@ fn print_usage() {
          Electronic Structure Options:\n\
          \t--method <rks|uks|rhf|uhf>           (default: rks)\n\
          \t--xc <functional>                    (default: b3lyp)\n\
-         \t--basis <basis>                      (default: sto-3g)\n\
+         \t--basis <basis>                      (default: sto-3g; supports 6-31G(d,p), 6-311G(d,p), def2-SVP, def2-TZVP, LANL2DZ)\n\
+         \t--spherical                          Use pure spherical harmonic 5D/7F AO basis\n\
+         \t--cartesian                          Use Cartesian 6D/10F AO basis (default)\n\\
          \t--grid <coarse|medium|fine|ultrafine> (default: fine)\n\
          \t--rij                                Enable RI-J density fitting\n\
          \t--gpu                                Enable native CUDA GPU acceleration\n\
@@ -125,6 +128,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut grid = "fine".to_string();
     let mut jfit_basis = calchem_model::JFitBasis::Auto;
     let mut rij = false;
+    let mut spherical = false;
+    let mut spherical_flag = false;
+    let mut cartesian_flag = false;
     let mut direct: Option<bool> = None;
     let mut direct_flag = false;
     let mut stored_flag = false;
@@ -224,6 +230,20 @@ fn parse_args() -> Result<CliArgs, String> {
                 }
                 stored_flag = true;
                 direct = Some(false);
+            }
+            "--spherical" | "--5d" => {
+                if cartesian_flag {
+                    return Err("--spherical and --cartesian cannot be combined".into());
+                }
+                spherical_flag = true;
+                spherical = true;
+            }
+            "--cartesian" | "--6d" => {
+                if spherical_flag {
+                    return Err("--spherical and --cartesian cannot be combined".into());
+                }
+                cartesian_flag = true;
+                spherical = false;
             }
             "--charge" => {
                 let v = next_val(&mut i, "--charge")?;
@@ -348,7 +368,7 @@ fn parse_args() -> Result<CliArgs, String> {
         xc,
         basis,
         grid,
-        rij, jfit_basis,
+        rij, jfit_basis, spherical,
         direct,
         gpu,
         charge_override,
@@ -718,6 +738,7 @@ fn run() -> Result<(), String> {
         diis_disk: false,
         diis_dir: None,
         jfit_basis: cli.jfit_basis,
+        spherical: cli.spherical,
     };
 
     let threads = rayon::current_num_threads();

@@ -283,6 +283,9 @@ pub struct ScfOptions {
     pub diis_dir: Option<String>,
     #[serde(default)]
     pub jfit_basis: JFitBasis,
+    /// Use pure spherical harmonic (5D / 7F) AO subspace instead of Cartesian (6D / 10F).
+    #[serde(default)]
+    pub spherical: bool,
 }
 
 impl Default for ScfOptions {
@@ -301,6 +304,7 @@ impl Default for ScfOptions {
             diis_disk: false,
             diis_dir: None,
             jfit_basis: JFitBasis::Auto,
+            spherical: false,
         }
     }
 }

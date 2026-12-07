@@ -3,7 +3,7 @@ use crate::fock_builder::{RksFockAccumulator, RksFockBuilder};
 use calchem_basis::BasisSet;
 use calchem_int::{compute_ecp, compute_kinetic, compute_nuclear, compute_overlap};
 use calchem_model::{CalcError, Molecule, ScfDiagnostics, ScfOptions, ScfWavefunction};
-use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, transpose, Matrix2D};
+use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, Matrix2D};
 
 fn compute_electronic_energy(p: &Matrix2D, h_core: &Matrix2D, fock: &Matrix2D) -> f64 {
     let n = h_core.rows;
@@ -95,22 +95,9 @@ pub fn rhf_with_guess(
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 
-    // Symmetric orthogonalization X = U * s^{-1/2} * U^T
-    let (s_vals, s_vecs) = eigh_sym(&s, 100, 1e-14)?;
-    let mut s_inv_sqrt = Matrix2D::zeros(n, n);
-    for (i, &val) in s_vals.iter().enumerate() {
-        if val <= 1e-10 {
-            return Err(CalcError::LinearAlgebra(format!(
-                "Overlap matrix is singular or too ill-conditioned for full-rank SCF (eigenvalue {:.3e})",
-                val
-            )));
-        }
-        if val > 1e-10 {
-            s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
-        }
-    }
-    let x = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
-    let xt = transpose(&x);
+    // Symmetric (Cartesian 6D/10F) or pure spherical (5D/7F) orthogonalizer
+    let (x, xt) = crate::build_orthogonalizer(basis, &s, opts.spherical)?;
+    let n_mo = x.cols;
 
     // Projected adjacent-geometry orbital guess (falls back to SAD, then H_core)
     let projected = match guess {
@@ -169,13 +156,8 @@ pub fn rhf_with_guess(
         let e_tot = e_elec + e_nuc;
         energy_history.push(e_tot);
 
-        // Pulay commutator error e = F P S - S P F
-        let fps = matmul(&matmul(&f, &p), &s);
-        let spf = matmul(&matmul(&s, &p), &f);
-        let mut err = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            err.data[i] = fps.data[i] - spf.data[i];
-        }
+        // Pulay commutator error e = F P S - S P F (projected to X^T e X in spherical mode)
+        let err = crate::scf_commutator(&f, &p, &s, &x, &xt);
         let diis_err = frobenius_norm(&err);
         diis_err_history.push(diis_err);
 
@@ -261,15 +243,7 @@ pub fn rhf_with_guess(
     let fp_density_tol = opts.conv_density;
     let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6);
 
-    let comm_0 = {
-        let fps = matmul(&matmul(&final_f, &final_p), &s);
-        let spf = matmul(&matmul(&s, &final_p), &final_f);
-        let mut comm = Matrix2D::zeros(n, n);
-        for idx in 0..n * n {
-            comm.data[idx] = fps.data[idx] - spf.data[idx];
-        }
-        comm
-    };
+    let comm_0 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
     let comm_norm_0 = frobenius_norm(&comm_0);
     let (eps_cand, c_cand, p_cand) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
     let diff_cand = rms_diff(&p_cand, &final_p);
@@ -288,12 +262,7 @@ pub fn rhf_with_guess(
         final_f = fock_builder.build_fock_with_thresh(&h_core, basis, &final_p, 1.0, tight_base);
 
         for fp_step in 1..20 {
-            let fps = matmul(&matmul(&final_f, &final_p), &s);
-            let spf = matmul(&matmul(&s, &final_p), &final_f);
-            let mut comm = Matrix2D::zeros(n, n);
-            for idx in 0..n * n {
-                comm.data[idx] = fps.data[idx] - spf.data[idx];
-            }
+            let comm = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
             let comm_norm = frobenius_norm(&comm);
             if comm_norm <= fp_comm_tol && fp_step == 1 {
                 let (eps_c, c_c, p_c) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
@@ -332,12 +301,7 @@ pub fn rhf_with_guess(
             final_c = c_new;
             final_f =
                 fock_builder.build_fock_with_thresh(&h_core, basis, &final_p, 1.0, tight_base);
-            let fps2 = matmul(&matmul(&final_f, &final_p), &s);
-            let spf2 = matmul(&matmul(&s, &final_p), &final_f);
-            let mut comm2 = Matrix2D::zeros(n, n);
-            for idx in 0..n * n {
-                comm2.data[idx] = fps2.data[idx] - spf2.data[idx];
-            }
+            let comm2 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
             let comm_norm2 = frobenius_norm(&comm2);
             if diff < fp_density_tol && comm_norm2 < fp_comm_tol {
                 if fp_step < 2 {
@@ -349,15 +313,8 @@ pub fn rhf_with_guess(
                 final_p = p_exact;
                 final_f = fock_builder
                     .build_fock_with_thresh(&h_core, basis, &final_p, 1.0, tight_base);
-                let fps_exact = matmul(&matmul(&final_f, &final_p), &s);
-                let spf_exact = matmul(&matmul(&s, &final_p), &final_f);
-                let norm_exact = fps_exact
-                    .data
-                    .iter()
-                    .zip(&spf_exact.data)
-                    .map(|(a, b)| (a - b).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
+                let comm_exact = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+                let norm_exact = frobenius_norm(&comm_exact);
                 if norm_exact.is_finite() && norm_exact <= fp_comm_tol {
                     break;
                 }
@@ -365,12 +322,7 @@ pub fn rhf_with_guess(
         }
     }
 
-    let fps_chk = matmul(&matmul(&final_f, &final_p), &s);
-    let spf_chk = matmul(&matmul(&s, &final_p), &final_f);
-    let mut comm_chk = Matrix2D::zeros(n, n);
-    for idx in 0..n * n {
-        comm_chk.data[idx] = fps_chk.data[idx] - spf_chk.data[idx];
-    }
+    let comm_chk = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
     let final_comm_norm = frobenius_norm(&comm_chk);
     if !final_comm_norm.is_finite() || final_comm_norm > fp_comm_tol {
         return Err(CalcError::NotConverged {
@@ -382,7 +334,7 @@ pub fn rhf_with_guess(
     let e_elec_final = compute_electronic_energy(&final_p, &h_core, &final_f);
     let e_tot_final = e_elec_final + e_nuc;
 
-    let mut occ = vec![0.0; n];
+    let mut occ = vec![0.0; n_mo];
     for slot in occ.iter_mut().take(n_occ) {
         *slot = 2.0;
     }
@@ -399,10 +351,10 @@ pub fn rhf_with_guess(
         electronic_energy_hartree: e_elec_final,
         nuclear_repulsion_hartree: e_nuc,
         n_ao: n,
-        n_mo: n,
+        n_mo,
         mo_energies: final_eps,
         mo_occupations: occ,
-        mo_coefficients: final_c.data,
+        mo_coefficients: crate::pad_mo_to_cart(&final_c, n),
         density_alpha: final_p.data,
         density_beta: None,
         fock_alpha: final_f.data,

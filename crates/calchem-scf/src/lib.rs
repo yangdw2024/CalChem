@@ -171,3 +171,99 @@ pub fn validate_open_shell_stored_resources(
     }
     Ok(())
 }
+
+/// Builds the AO orthogonalizer `(X, X^T)` where `X` has shape `(n_cart, n_mo)`:
+/// - Cartesian (`spherical == false` or no D/F shells): symmetric `X = S^{-1/2}` (`n_cart x n_cart`).
+/// - Spherical (`spherical == true` with D/F shells): `X = T * S_sph^{-1/2}` (`n_cart x n_sph`),
+///   restricting all MOs and densities strictly to the pure `5D/7F` spherical harmonic subspace.
+pub(crate) fn build_orthogonalizer(
+    basis: &calchem_basis::BasisSet,
+    s: &calchem_tensor::Matrix2D,
+    spherical: bool,
+) -> Result<(calchem_tensor::Matrix2D, calchem_tensor::Matrix2D), calchem_model::CalcError> {
+    use calchem_model::CalcError;
+    use calchem_tensor::{eigh_sym, matmul, transpose, Matrix2D};
+
+    let n_cart = basis.n_ao;
+    let n_sph = basis.n_ao_spherical();
+    if spherical && n_sph < n_cart {
+        let (ns, t_data) = calchem_basis::spherical::basis_cart_to_sph(basis);
+        let t_mat = Matrix2D {
+            rows: n_cart,
+            cols: ns,
+            data: t_data,
+        };
+        let t_t = transpose(&t_mat);
+        let s_sph = matmul(&matmul(&t_t, s), &t_mat);
+        let (s_vals, s_vecs) = eigh_sym(&s_sph, 100, 1e-14)?;
+        let mut s_inv_sqrt = Matrix2D::zeros(ns, ns);
+        for (i, &val) in s_vals.iter().enumerate() {
+            if val <= 1e-10 {
+                return Err(CalcError::LinearAlgebra(format!(
+                    "Spherical overlap matrix is singular or too ill-conditioned (eigenvalue {val:.3e})"
+                )));
+            }
+            s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
+        }
+        let x_sph = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
+        let x = matmul(&t_mat, &x_sph);
+        let xt = transpose(&x);
+        return Ok((x, xt));
+    }
+
+    let (s_vals, s_vecs) = eigh_sym(s, 100, 1e-14)?;
+    let mut s_inv_sqrt = Matrix2D::zeros(n_cart, n_cart);
+    for (i, &val) in s_vals.iter().enumerate() {
+        if val <= 1e-10 {
+            return Err(CalcError::LinearAlgebra(format!(
+                "Overlap matrix is singular or too ill-conditioned for full-rank SCF (eigenvalue {val:.3e})"
+            )));
+        }
+        s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
+    }
+    let x = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
+    let xt = transpose(&x);
+    Ok((x, xt))
+}
+
+/// Pads an `(n_cart x n_mo)` MO coefficient matrix to row-major `(n_cart x n_cart)` by
+/// appending zero columns for `n_mo..n_cart` so downstream Cartesian-stride consumers
+/// (`mu * n_ao + m` for `m < n_occ`) remain 100% compatible in `5D/7F` spherical mode.
+pub(crate) fn pad_mo_to_cart(c: &calchem_tensor::Matrix2D, n_cart: usize) -> Vec<f64> {
+    if c.rows == n_cart && c.cols == n_cart {
+        return c.data.clone();
+    }
+    let mut out = vec![0.0; n_cart * n_cart];
+    let cols = c.cols.min(n_cart);
+    for mu in 0..n_cart {
+        for m in 0..cols {
+            out[mu * n_cart + m] = c.get(mu, m);
+        }
+    }
+    out
+}
+
+/// Computes the SCF Pulay commutator:
+/// - Cartesian (`x.cols == f.rows`): `F P S - S P F` (`n x n`).
+/// - Spherical (`x.cols < f.rows`): `X^T (F P S - S P F) X` (`n_sph x n_sph`),
+///   which vanishes identically at the variational stationary point in the pure `5D/7F` subspace.
+pub(crate) fn scf_commutator(
+    f: &calchem_tensor::Matrix2D,
+    p: &calchem_tensor::Matrix2D,
+    s: &calchem_tensor::Matrix2D,
+    x: &calchem_tensor::Matrix2D,
+    xt: &calchem_tensor::Matrix2D,
+) -> calchem_tensor::Matrix2D {
+    use calchem_tensor::{matmul, Matrix2D};
+    let fps = matmul(&matmul(f, p), s);
+    let spf = matmul(&matmul(s, p), f);
+    let mut e = Matrix2D::zeros(f.rows, f.cols);
+    for i in 0..e.data.len() {
+        e.data[i] = fps.data[i] - spf.data[i];
+    }
+    if x.cols < f.rows {
+        matmul(&matmul(xt, &e), x)
+    } else {
+        e
+    }
+}

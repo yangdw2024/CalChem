@@ -1,4 +1,5 @@
 pub mod normalization;
+pub mod spherical;
 
 use calchem_model::{atomic_number_from_symbol, CalcError, Molecule};
 pub use normalization::{
@@ -11,6 +12,9 @@ const STO_3G_JSON: &str = include_str!("../data/sto-3g.json");
 const BASIS_631G_JSON: &str = include_str!("../data/6-31g.json");
 const BASIS_631GD_JSON: &str = include_str!("../data/6-31gd.json");
 const BASIS_631GDP_JSON: &str = include_str!("../data/6-31gdp.json");
+const BASIS_6311GDP_JSON: &str = include_str!("../data/6-311gdp.json");
+const DEF2_SVP_JSON: &str = include_str!("../data/def2-svp.json");
+const DEF2_TZVP_JSON: &str = include_str!("../data/def2-tzvp.json");
 const LANL2DZ_JSON: &str = include_str!("../data/lanl2dz.json");
 const LANL2DZDP_JSON: &str = include_str!("../data/lanl2dzdp.json");
 const DEF2_UNIVERSAL_JFIT_JSON: &str = include_str!("../data/def2-universal-jfit.json");
@@ -112,6 +116,16 @@ impl ShellType {
             ShellType::P => 3,
             ShellType::D => 6,
             ShellType::F => 10,
+        }
+    }
+
+    /// Number of pure spherical harmonic (5D / 7F) AO components in this shell.
+    pub fn n_ao_spherical(&self) -> usize {
+        match self {
+            ShellType::S => 1,
+            ShellType::P => 3,
+            ShellType::D => 5,
+            ShellType::F => 7,
         }
     }
 
@@ -261,6 +275,9 @@ impl BasisSet {
         "6-31g",
         "6-31g(d)",
         "6-31g(d,p)",
+        "6-311g(d,p)",
+        "def2-svp",
+        "def2-tzvp",
         "lanl2dz",
         "lanl2dzdp",
     ];
@@ -271,6 +288,9 @@ impl BasisSet {
             "6-31g" | "631g" => Some("6-31g"),
             "6-31g(d)" | "6-31g*" | "631gd" | "631g*" | "6-31gd" => Some("6-31g(d)"),
             "6-31g(d,p)" | "6-31g**" | "631gdp" | "631g**" | "6-31gdp" => Some("6-31g(d,p)"),
+            "6-311g(d,p)" | "6-311g**" | "6311gdp" | "6311g**" | "6-311gdp" => Some("6-311g(d,p)"),
+            "def2-svp" | "def2svp" => Some("def2-svp"),
+            "def2-tzvp" | "def2tzvp" => Some("def2-tzvp"),
             "lanl2dz" | "lanl-2dz" => Some("lanl2dz"),
             "lanl2dzdp" | "lanl2dz(d,p)" | "lanl2dz*" => Some("lanl2dzdp"),
             _ => None,
@@ -283,6 +303,9 @@ impl BasisSet {
             Some("6-31g") => Self::basis_6_31g(mol),
             Some("6-31g(d)") => Self::basis_6_31gd(mol),
             Some("6-31g(d,p)") => Self::basis_6_31gdp(mol),
+            Some("6-311g(d,p)") => Self::basis_6_311gdp(mol),
+            Some("def2-svp") => Self::def2_svp(mol),
+            Some("def2-tzvp") => Self::def2_tzvp(mol),
             Some("lanl2dz") => Self::lanl2dz(mol),
             Some("lanl2dzdp") => Self::lanl2dzdp(mol),
             _ => Err(CalcError::UnsupportedBasis(format!(
@@ -290,6 +313,11 @@ impl BasisSet {
                 name.trim()
             ))),
         }
+    }
+
+    /// Total number of pure spherical harmonic (5D / 7F) AO functions in this basis.
+    pub fn n_ao_spherical(&self) -> usize {
+        self.shells.iter().map(|s| s.shell_type.n_ao_spherical()).sum()
     }
 
     pub fn sto_3g(mol: &Molecule) -> Result<Self, CalcError> {
@@ -310,6 +338,18 @@ impl BasisSet {
 
     pub fn basis_6_31gdp(mol: &Molecule) -> Result<Self, CalcError> {
         Self::from_json_str(BASIS_631GDP_JSON, mol)
+    }
+
+    pub fn basis_6_311gdp(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(BASIS_6311GDP_JSON, mol)
+    }
+
+    pub fn def2_svp(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(DEF2_SVP_JSON, mol)
+    }
+
+    pub fn def2_tzvp(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(DEF2_TZVP_JSON, mol)
     }
 
     pub fn lanl2dz(mol: &Molecule) -> Result<Self, CalcError> {
