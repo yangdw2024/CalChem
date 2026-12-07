@@ -1,5 +1,7 @@
 # CalChem
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24931948.svg)](https://doi.org/10.5281/zenodo.24931948)
+
 Pure Rust (+ optional CUDA) quantum chemistry CLI engine for molecular SCF, gradients, geometry optimization, harmonic frequencies, TD-DFT, and continuum solvation.
 
 > **Release baseline (`v0.3.0`)**: Native pure Rust (+ optional CUDA `sm_120`) `calchem_cli` engine with a strict fail-fast zero-Python Node.js CLI wrapper (`npm/@yangdw2024/calchem@0.3.0`).
