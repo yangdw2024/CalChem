@@ -241,32 +241,64 @@ pub fn rks_with_grid_and_guess(
     let mut prev_diis_err = f64::INFINITY;
 
     let mut acc = RksFockAccumulator::new(n, &p, opts.conv_density);
+    let coarse_mg = if use_direct
+        && !acc.in_tight_pass()
+        && matches!(grid.level, GridLevel::Fine | GridLevel::UltraFine)
+        && (grid.points.len() > 80_000 || grid.streaming.is_some())
+        && std::env::var_os("CALCHEM_NO_MULTIGRID").is_none()
+    {
+        let cg = MolecularGrid::build_for_basis(mol, basis, GridLevel::Coarse);
+        let cv = RksVxcEngine::new_with_gpu(basis, &cg, opts.use_gpu);
+        Some((cg, cv))
+    } else {
+        None
+    };
 
     for iter in 1..=opts.max_iter {
         used_iter = iter;
 
-        let t_2e0 = Instant::now();
-        let g_2e = acc.update(
-            &fock_builder,
-            basis,
-            &p,
-            xc.exact_exchange_fraction(),
-            xc.range_separated_params(),
-            iter,
-            use_direct,
-            last_rms_d,
-            prev_diis_err,
-        );
-        d_2e += t_2e0.elapsed();
-
-        let t_vx0 = Instant::now();
-        let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, &p);
-        d_vxc += t_vx0.elapsed();
+        let was_coarse = !acc.in_tight_pass();
         f = Matrix2D::zeros(n, n);
         let mut e_1e_2e = 0.0;
+        let t_2e0 = Instant::now();
+        {
+            let g_2e = acc.update(
+                &fock_builder,
+                basis,
+                &p,
+                xc.exact_exchange_fraction(),
+                xc.range_separated_params(),
+                iter,
+                use_direct,
+                last_rms_d,
+                prev_diis_err,
+            );
+            for i in 0..n * n {
+                f.data[i] = h_core.data[i] + g_2e.data[i];
+                e_1e_2e += p.data[i] * (h_core.data[i] + 0.5 * g_2e.data[i]);
+            }
+        }
+        d_2e += t_2e0.elapsed();
+
+        let in_tight_now = acc.in_tight_pass();
+        if was_coarse && in_tight_now && coarse_mg.is_some() {
+            diis = DiisState::from_scf_options(opts);
+            diis_pushed = 0;
+        }
+
+        let t_vx0 = Instant::now();
+        let (e_xc, v_xc) = if !in_tight_now {
+            if let Some((ref cg, ref cv)) = coarse_mg {
+                cv.evaluate(basis, cg, xc, &p)
+            } else {
+                vxc_engine.evaluate(basis, grid, xc, &p)
+            }
+        } else {
+            vxc_engine.evaluate(basis, grid, xc, &p)
+        };
+        d_vxc += t_vx0.elapsed();
         for i in 0..n * n {
-            f.data[i] = h_core.data[i] + g_2e.data[i] + v_xc.data[i];
-            e_1e_2e += p.data[i] * (h_core.data[i] + 0.5 * g_2e.data[i]);
+            f.data[i] += v_xc.data[i];
         }
         let e_tot = e_1e_2e + e_xc + e_nuc + e_disp;
         energy_history.push(e_tot);
@@ -534,8 +566,12 @@ pub fn rks_with_grid_and_guess(
 
     let (f_gpu_k, f_gpu_fb, rij_metric_truncated_modes) = fock_builder.telemetry();
     let (vxc_gpu_k, vxc_gpu_fb) = vxc_engine.telemetry();
-    let gpu_kernel_invocations = f_gpu_k + vxc_gpu_k;
-    let gpu_fallback_invocations = f_gpu_fb + vxc_gpu_fb;
+    let (cv_k, cv_fb) = coarse_mg
+        .as_ref()
+        .map(|(_, cv)| cv.telemetry())
+        .unwrap_or((0, 0));
+    let gpu_kernel_invocations = f_gpu_k + vxc_gpu_k + cv_k;
+    let gpu_fallback_invocations = f_gpu_fb + vxc_gpu_fb + cv_fb;
     let diis_disk_backed = diis.is_disk_backed();
 
     Ok(ScfWavefunction {

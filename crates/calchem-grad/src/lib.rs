@@ -202,7 +202,14 @@ fn try_gpu_grad4c(
     let mut gpu_prims = Vec::new();
     let mut ends = Vec::with_capacity(sig_pairs.len());
 
-    for (pi, &(i, j, bound)) in sig_pairs.iter().enumerate() {
+    for (pi, &(i_raw, j_raw, bound)) in sig_pairs.iter().enumerate() {
+        let (i, j) = if basis.shells[i_raw].shell_type.angular_momentum()
+            < basis.shells[j_raw].shell_type.angular_momentum()
+        {
+            (j_raw, i_raw)
+        } else {
+            (i_raw, j_raw)
+        };
         let sa = &basis.shells[i];
         let sb = &basis.shells[j];
         let la = sa.shell_type.angular_momentum();

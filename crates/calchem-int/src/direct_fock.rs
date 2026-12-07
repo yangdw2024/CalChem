@@ -1039,12 +1039,22 @@ pub struct DirectFockEngine {
     pub gpu_fallback_invocations: Arc<AtomicUsize>,
 }
 
-fn resolve_gpu_fp32_thresh() -> f64 {
+fn resolve_gpu_fp32_thresh() -> Option<f64> {
     std::env::var("CALCHEM_GPU_FP32_THRESH")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|&x| x.is_finite() && x >= 0.0)
-        .unwrap_or(1e-5)
+}
+
+fn resolve_effective_gpu_fp32_thresh(threshold: f64) -> f64 {
+    if let Some(pinned) = resolve_gpu_fp32_thresh() {
+        return pinned;
+    }
+    if threshold <= 0.0 || threshold <= 1e-12 {
+        0.0
+    } else {
+        (threshold * 1e7).min(1e-3)
+    }
 }
 
 impl DirectFockEngine {
@@ -1174,9 +1184,17 @@ impl DirectFockEngine {
 
                 let mut gpu_prims = Vec::new();
                 let mut pair_prim_ranges = Vec::with_capacity(self.sig_pairs.len());
+                let mut canon_shell_ids = Vec::with_capacity(self.sig_pairs.len());
                 for sp in &self.sig_pairs {
+                    let (sa, sb) = if basis.shells[sp.shell_i].shell_type.angular_momentum()
+                        < basis.shells[sp.shell_j].shell_type.angular_momentum()
+                    {
+                        (sp.shell_j, sp.shell_i)
+                    } else {
+                        (sp.shell_i, sp.shell_j)
+                    };
                     let start = gpu_prims.len() as i32;
-                    let pps = collect_egp_pairs(&basis.shells[sp.shell_i], &basis.shells[sp.shell_j]);
+                    let pps = collect_egp_pairs(&basis.shells[sa], &basis.shells[sb]);
                     for pp in &pps {
                         gpu_prims.push(calchem_cuda::DirectPrimPairGpu {
                             gamma: pp.pair.gamma,
@@ -1186,13 +1204,14 @@ impl DirectFockEngine {
                         });
                     }
                     pair_prim_ranges.push((start, pps.len() as i32));
+                    canon_shell_ids.push((sa, sb));
                 }
 
                 let pair_prefix_u64: Vec<u64> = self.pair_prefix.iter().map(|&v| v as u64).collect();
                 let max_cap = std::env::var("CALCHEM_MAX_GPU_K_CACHE_BYTES")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(3usize << 30);
+                    .unwrap_or(4608usize << 20);
                 let rec_bytes = calchem_cuda::GpuDirectEngine::recommended_cache_bytes(max_cap);
                 let meta_est = gpu_shells.len() * std::mem::size_of::<calchem_cuda::DirectShellGpu>()
                     + self.sig_pairs.len() * std::mem::size_of::<calchem_cuda::DirectShellPairGpu>()
@@ -1249,9 +1268,10 @@ impl DirectFockEngine {
                     let ck = gpu_cached_kets[pi];
                     let bra_w = self.pair_prefix[pi + 1] - self.pair_prefix[pi];
                     let (p_start, p_len) = pair_prim_ranges[pi];
+                    let (sa, sb) = canon_shell_ids[pi];
                     gpu_pairs.push(calchem_cuda::DirectShellPairGpu {
-                        shell_i: sp.shell_i as i32,
-                        shell_j: sp.shell_j as i32,
+                        shell_i: sa as i32,
+                        shell_j: sb as i32,
                         bound: sp.bound,
                         prim_pair_start: p_start,
                         n_prim_pairs: p_len,
@@ -1417,7 +1437,7 @@ impl DirectFockEngine {
                     &ends,
                     exx_fraction,
                     threshold,
-                    resolve_gpu_fp32_thresh(),
+                    resolve_effective_gpu_fp32_thresh(threshold),
                     &mut g_raw,
                 ) {
                     self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
@@ -1716,7 +1736,7 @@ impl DirectFockEngine {
                         &ends,
                         omega,
                         threshold,
-                        resolve_gpu_fp32_thresh(),
+                        resolve_effective_gpu_fp32_thresh(threshold),
                         &mut k_raw,
                     )
                     .is_some()
@@ -1859,7 +1879,7 @@ impl DirectFockEngine {
                         &ends,
                         omega,
                         threshold,
-                        resolve_gpu_fp32_thresh(),
+                        resolve_effective_gpu_fp32_thresh(threshold),
                         &mut ka_raw,
                         &mut kb_raw,
                     )
@@ -2229,7 +2249,7 @@ impl DirectFockEngine {
                     &ends,
                     exx_fraction,
                     threshold,
-                    resolve_gpu_fp32_thresh(),
+                    resolve_effective_gpu_fp32_thresh(threshold),
                     &mut ga_raw,
                     &mut gb_raw,
                 ) {
@@ -2907,10 +2927,12 @@ impl DirectFockEngine {
                     } else {
                         Vec::new()
                     };
-                    let eff_fp32_thresh = if opts.threshold <= 0.0 {
+                    let eff_fp32_thresh = if opts.threshold <= 0.0 || opts.threshold <= 1e-12 {
                         0.0
+                    } else if let Some(pinned) = resolve_gpu_fp32_thresh() {
+                        pinned.min(opts.threshold * 1e6)
                     } else {
-                        resolve_gpu_fp32_thresh().min(opts.threshold * 1e6)
+                        (opts.threshold * 1e7).min(1e-3)
                     };
 
                     match gpu.contract_tddft_batch_with_code(
@@ -5145,5 +5167,67 @@ mod tests {
         let (ghi_g, _) = gpu_hi.build_rks_bounded(&bs_hi, &phi, 0.20, 1e-12, 4);
         let err_hi = ghi_c.iter().zip(&ghi_g).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
         assert!(err_hi < 1e-11, "GPU Direct ECP HI err={err_hi:.3e}");
+    }
+
+    #[test]
+    fn test_gpu_direct_d_low_and_f_low_mixed_precision_parity() {
+        let _gpu_guard = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !calchem_cuda::is_cuda_available() {
+            return;
+        }
+        let _env = EnvVarGuard::new(&["CALCHEM_GPU_FP32_THRESH"]);
+        // Exercise WL_D_LOW_64/32 (d/s/p) and WL_F_LOW_64/32 (f/s/p) + TD-DFT batch FP32/FP64
+        let mol = Molecule::new(
+            vec![
+                Atom::from_bohr("Fe", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_bohr("C", [0.0, 0.0, 3.6]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let bs = BasisSet::from_name("6-31g(d)", &mol).unwrap();
+        let n = bs.n_ao;
+        let mut p = vec![0.0f64; n * n];
+        for r in 0..n {
+            for c in 0..=r {
+                let v = if r == c { 0.4 } else { 0.015 / ((r - c) as f64 + 1.0) };
+                p[r * n + c] = v;
+                p[c * n + r] = v;
+            }
+        }
+        let cpu = DirectFockEngine::new_with_gpu(&bs, 1e-12, false);
+        let (g_cpu, _) = cpu.build_rks_bounded(&bs, &p, 0.20, 1e-12, 4);
+
+        // Exact FP64 parity (< 1e-11)
+        std::env::set_var("CALCHEM_GPU_FP32_THRESH", "0");
+        let gpu_64 = DirectFockEngine::new_with_gpu(&bs, 1e-12, true);
+        let (g_64, _) = gpu_64.build_rks_bounded(&bs, &p, 0.20, 1e-12, 4);
+        let err_64 = g_cpu.iter().zip(&g_64).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(err_64 < 1e-11, "GPU d_low/f_low FP64 RKS err={err_64:.3e}");
+
+        // Mixed-precision FP32 parity for weak quartets (< 1e-5)
+        std::env::set_var("CALCHEM_GPU_FP32_THRESH", "1e-3");
+        let gpu_32 = DirectFockEngine::new_with_gpu(&bs, 1e-11, true);
+        let (g_32, _) = gpu_32.build_rks_bounded(&bs, &p, 0.20, 1e-11, 4);
+        let err_32 = g_cpu.iter().zip(&g_32).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(err_32 < 1e-5, "GPU d_low/f_low FP32 RKS err={err_32:.3e}");
+
+        // TD-DFT batch parity in both FP64 and FP32 modes
+        let (ds, da) = build_test_sym_anti_pair(n, 5, true);
+        let opts = DirectJkBatchOptions {
+            compute_j: true,
+            compute_k_sym: true,
+            compute_k_anti: true,
+            j_screen_weight: 2.0,
+            k_screen_weight: 0.25,
+            omega: None,
+            threshold: 1e-11,
+        };
+        let td_cpu = cpu.build_jk_batch_sym_anti_bounded(&bs, &[&ds], &[&da], opts, 4);
+        let td_gpu = gpu_32.build_jk_batch_sym_anti_bounded(&bs, &[&ds], &[&da], opts, 4);
+        let ej = td_cpu.j_sym[0].iter().zip(&td_gpu.j_sym[0]).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let eks = td_cpu.k_sym[0].iter().zip(&td_gpu.k_sym[0]).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let eka = td_cpu.k_anti[0].iter().zip(&td_gpu.k_anti[0]).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(ej < 1e-5 && eks < 1e-5 && eka < 1e-5, "TD d_low/f_low FP32 err=({ej:.2e}, {eks:.2e}, {eka:.2e})");
     }
 }

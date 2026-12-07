@@ -411,6 +411,24 @@ pub struct RksVxcEngine {
     pub gpu_fallback_invocations: AtomicUsize,
 }
 
+#[inline]
+fn part1by2_u32(mut x: u32) -> u32 {
+    x &= 0x0000_03ff;
+    x = (x | (x << 16)) & 0x0300_00ff;
+    x = (x | (x << 8)) & 0x0300_f00f;
+    x = (x | (x << 4)) & 0x030c_30c3;
+    x = (x | (x << 2)) & 0x0924_9249;
+    x
+}
+
+#[inline]
+fn morton_key_3d(coords: [f64; 3], min_c: [f64; 3], inv_span: [f64; 3]) -> u32 {
+    let ix = ((coords[0] - min_c[0]) * inv_span[0]).clamp(0.0, 1023.0) as u32;
+    let iy = ((coords[1] - min_c[1]) * inv_span[1]).clamp(0.0, 1023.0) as u32;
+    let iz = ((coords[2] - min_c[2]) * inv_span[2]).clamp(0.0, 1023.0) as u32;
+    part1by2_u32(ix) | (part1by2_u32(iy) << 1) | (part1by2_u32(iz) << 2)
+}
+
 impl RksVxcEngine {
     /// Builds a CPU BLAS-3 RKS $V_{\text{xc}}$ engine for a fixed geometry/basis/grid.
     pub fn new(basis: &BasisSet, grid: &MolecularGrid) -> Self {
@@ -440,20 +458,48 @@ impl RksVxcEngine {
         }
 
         let shells = PrecomputedAoShell::from_basis(basis);
-        let raw_chunks: Vec<&[GridPoint]> = grid.points.chunks(BATCH_SIZE).collect();
 
-        // First pass: screen shells per batch and compute active point indices.
-        let batch_meta: Vec<(Vec<usize>, Vec<usize>)> = raw_chunks
+        let mut g_min = [f64::INFINITY; 3];
+        let mut g_max = [-f64::INFINITY; 3];
+        let mut active_indices = Vec::with_capacity(grid.points.len());
+        for (orig_g, gp) in grid.points.iter().enumerate() {
+            if gp.weight.abs() < 1e-24 {
+                continue;
+            }
+            active_indices.push(orig_g);
+            for q in 0..3 {
+                if gp.coords[q] < g_min[q] {
+                    g_min[q] = gp.coords[q];
+                }
+                if gp.coords[q] > g_max[q] {
+                    g_max[q] = gp.coords[q];
+                }
+            }
+        }
+        let inv_span = std::array::from_fn(|q| {
+            let span = g_max[q] - g_min[q];
+            if span > 1e-12 {
+                1023.0 / span
+            } else {
+                0.0
+            }
+        });
+        let mut keyed: Vec<(u32, usize)> = active_indices
+            .into_iter()
+            .map(|orig_g| (morton_key_3d(grid.points[orig_g].coords, g_min, inv_span), orig_g))
+            .collect();
+        keyed.sort_unstable_by_key(|&(k, idx)| (k, idx));
+        let sorted_indices: Vec<usize> = keyed.into_iter().map(|(_, idx)| idx).collect();
+        let raw_chunks: Vec<&[usize]> = sorted_indices.chunks(BATCH_SIZE).collect();
+
+        // First pass: screen shells per spatially localized Morton batch.
+        let batch_meta: Vec<(Vec<usize>, &[usize])> = raw_chunks
             .par_iter()
-            .map(|sub_chunk| {
+            .map(|&pt_idxs| {
                 let mut min_c = [f64::INFINITY; 3];
                 let mut max_c = [-f64::INFINITY; 3];
-                let mut pt_idxs = Vec::with_capacity(sub_chunk.len());
-                for (local_g, gp) in sub_chunk.iter().enumerate() {
-                    if gp.weight.abs() < 1e-24 {
-                        continue;
-                    }
-                    pt_idxs.push(local_g);
+                for &orig_g in pt_idxs {
+                    let gp = &grid.points[orig_g];
                     for q in 0..3 {
                         if gp.coords[q] < min_c[q] {
                             min_c[q] = gp.coords[q];
@@ -529,14 +575,14 @@ impl RksVxcEngine {
                     });
                 }
 
-                let mut gpu_pts = Vec::with_capacity(grid.points.len());
-                let mut weights = Vec::with_capacity(grid.points.len());
+                let mut gpu_pts = Vec::with_capacity(sorted_indices.len());
+                let mut weights = Vec::with_capacity(sorted_indices.len());
                 let mut cand_offsets = Vec::with_capacity(batch_meta.len() + 1);
                 let mut cand_shells_flat = Vec::new();
                 cand_offsets.push(0i32);
                 let mut batch_id = 0i32;
 
-                for (sub_chunk, (cand_sh, pt_idxs)) in raw_chunks.iter().zip(batch_meta.iter()) {
+                for (cand_sh, pt_idxs) in &batch_meta {
                     if pt_idxs.is_empty() || cand_sh.is_empty() {
                         continue;
                     }
@@ -544,8 +590,8 @@ impl RksVxcEngine {
                         cand_shells_flat.push(si as i32);
                     }
                     cand_offsets.push(cand_shells_flat.len() as i32);
-                    for &lg in pt_idxs {
-                        let gp = &sub_chunk[lg];
+                    for &orig_g in *pt_idxs {
+                        let gp = &grid.points[orig_g];
                         gpu_pts.push(calchem_cuda::GridPtGpu {
                             x: gp.coords[0],
                             y: gp.coords[1],
@@ -649,10 +695,9 @@ impl RksVxcEngine {
         }
 
         // Second pass: evaluate AO values & gradients into contiguous row-major (m x b) blocks.
-        let batches: Vec<CachedAoBatch> = raw_chunks
+        let batches: Vec<CachedAoBatch> = batch_meta
             .par_iter()
-            .zip(batch_meta.par_iter())
-            .filter_map(|(sub_chunk, (cand_shell_idxs, pt_idxs))| {
+            .filter_map(|(cand_shell_idxs, pt_idxs)| {
                 let b = pt_idxs.len();
                 if b == 0 || cand_shell_idxs.is_empty() {
                     return None;
@@ -678,8 +723,8 @@ impl RksVxcEngine {
                 let mut dphi_z = vec![0.0f64; m * b];
                 let mut active = Vec::with_capacity(m);
 
-                for (g, &local_g) in pt_idxs.iter().enumerate() {
-                    let gp = &sub_chunk[local_g];
+                for (g, &orig_g) in pt_idxs.iter().enumerate() {
+                    let gp = &grid.points[orig_g];
                     weights.push(gp.weight);
                     eval_aos_grad_filtered(&cand_shells, gp.coords, &mut active);
                     for a in &active {
@@ -2813,5 +2858,66 @@ mod tests {
         } else {
             std::env::remove_var("CALCHEM_DISABLE_GPU");
         }
+    }
+
+    #[test]
+    fn test_gpu_vxc_multi_tile_and_tight_vram_fallback_parity() {
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !calchem_cuda::is_cuda_available() {
+            return;
+        }
+        struct MemEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for MemEnvGuard {
+            fn drop(&mut self) {
+                if let Some(v) = self.0.take() {
+                    std::env::set_var("CALCHEM_MAX_GPU_MEM_MB", v);
+                } else {
+                    std::env::remove_var("CALCHEM_MAX_GPU_MEM_MB");
+                }
+            }
+        }
+        let _mem_guard = MemEnvGuard(std::env::var_os("CALCHEM_MAX_GPU_MEM_MB"));
+
+        // Molecule with n_ao > 32 to exercise multiple 16x16 batch tiles in vxc_accum_batch_syr2k_kernel
+        let mol = Molecule::new(
+            vec![
+                Atom::from_bohr("C", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_bohr("O", [0.0, 0.0, 2.3]).unwrap(),
+                Atom::from_bohr("H", [1.7, 0.0, -0.9]).unwrap(),
+                Atom::from_bohr("H", [-1.7, 0.0, -0.9]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let basis = BasisSet::from_name("6-311g(d,p)", &mol).unwrap();
+        assert!(basis.n_ao > 32);
+        let grid = MolecularGrid::build_for_basis(&mol, &basis, GridLevel::Coarse);
+        let p_tot = make_positive_density(basis.n_ao, 11);
+        let (e_ref, v_ref) = evaluate_vxc_rks(&basis, &grid, XcFunctional::B3lyp, &p_tot);
+
+        let gpu_eng = RksVxcEngine::new_with_gpu(&basis, &grid, true);
+        assert!(gpu_eng.gpu.is_some());
+        let (e_gpu, v_gpu) = gpu_eng.evaluate(&basis, &grid, XcFunctional::B3lyp, &p_tot);
+        assert!((e_gpu - e_ref).abs() < 1e-12);
+        let max_err = v_gpu
+            .data
+            .iter()
+            .zip(&v_ref.data)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_err < 1e-11, "Multi-tile GPU Vxc error {max_err:.3e}");
+
+        // Tight-VRAM stress check (1 MB cap): must still produce exact parity without CUDA OOM/UB
+        std::env::set_var("CALCHEM_MAX_GPU_MEM_MB", "1");
+        let tight_eng = RksVxcEngine::new_with_gpu(&basis, &grid, true);
+        let (e_tight, v_tight) = tight_eng.evaluate(&basis, &grid, XcFunctional::B3lyp, &p_tot);
+        assert!((e_tight - e_ref).abs() < 1e-12);
+        let tight_err = v_tight
+            .data
+            .iter()
+            .zip(&v_ref.data)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(tight_err < 1e-11, "Tight-VRAM GPU Vxc error {tight_err:.3e}");
     }
 }

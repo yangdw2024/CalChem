@@ -1,6 +1,20 @@
 use calchem_model::CalcError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(not(no_cuda))]
+#[repr(C, align(16))]
+struct AlignedBytes<T: ?Sized>(T);
+
+#[cfg(not(no_cuda))]
+static CALCHEM_FATBIN: &AlignedBytes<[u8]> =
+    &AlignedBytes(*include_bytes!(concat!(env!("OUT_DIR"), "/calchem_kernels.fatbin")));
+
+#[cfg(not(no_cuda))]
+#[no_mangle]
+pub extern "C" fn calchem_rust_fatbin_ptr() -> *const u8 {
+    CALCHEM_FATBIN.0.as_ptr()
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AuxShellGpu {
