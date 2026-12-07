@@ -604,10 +604,20 @@ pub fn optimize_geometry_observed(
     let mut first_step = 0;
     let mut total_gpu_kernels = 0usize;
     let mut total_gpu_fallbacks = 0usize;
-    let is_resume = resume.is_some();
+    let mut dlc_state: Option<(DlcSubspace, Matrix2D)> = if opts.use_dlc && n_atoms >= 3 {
+        DlcSubspace::build(mol)
+            .ok()
+            .and_then(|sub| sub.initial_inv_hessian().ok().map(|h0| (sub, h0)))
+    } else {
+        None
+    };
+
     if let Some(restart) = resume {
         let last = restart.history.last().ok_or_else(|| CalcError::InvalidMolecule("Empty optimizer checkpoint".into()))?;
-        if restart.molecule.atoms.len() != n_atoms || restart.gradient.len() != n_atoms || restart.inverse_hessian.len() != dim * dim
+        let dlc_h_len = dlc_state.as_ref().map(|(d, _)| d.active_dim() * d.active_dim());
+        let h_ok = restart.inverse_hessian.len() == dim * dim
+            || dlc_h_len.is_some_and(|l| restart.inverse_hessian.len() == l);
+        if restart.molecule.atoms.len() != n_atoms || restart.gradient.len() != n_atoms || !h_ok
             || restart.molecule.charge != mol.charge || restart.molecule.multiplicity != mol.multiplicity
             || !restart.molecule.atoms.iter().zip(&mol.atoms).all(|(a,b)| a.z == b.z && a.symbol == b.symbol && a.position_bohr.iter().all(|x| x.is_finite()))
             || restart.gradient.iter().flatten().chain(&restart.inverse_hessian).any(|v| !v.is_finite())
@@ -622,15 +632,16 @@ pub fn optimize_geometry_observed(
         history = restart.history;
         history.pop();
         x = coords_from_mol(&restart.molecule);
-        h_inv.data = restart.inverse_hessian;
+        if let Some((_, ref mut h_inv_dlc)) = dlc_state {
+            if restart.inverse_hessian.len() == h_inv_dlc.data.len() {
+                h_inv_dlc.data = restart.inverse_hessian;
+            } else {
+                h_inv.data = restart.inverse_hessian;
+            }
+        } else {
+            h_inv.data = restart.inverse_hessian;
+        }
     }
-    let mut dlc_state: Option<(DlcSubspace, Matrix2D)> = if opts.use_dlc && n_atoms >= 3 && !is_resume {
-        DlcSubspace::build(mol)
-            .ok()
-            .and_then(|sub| sub.initial_inv_hessian().ok().map(|h0| (sub, h0)))
-    } else {
-        None
-    };
 
     for step in first_step..=opts.max_steps {
         let cur_mol = mol_with_coords(mol, &x);
@@ -675,7 +686,8 @@ pub fn optimize_geometry_observed(
             step_alpha: last_alpha,
         });
 
-        observer.step(&cur_mol, &h_inv, &history, &current_g_3d, final_scf.as_ref())?;
+        let obs_h = dlc_state.as_ref().map(|(_, hd)| hd).unwrap_or(&h_inv);
+        observer.step(&cur_mol, obs_h, &history, &current_g_3d, final_scf.as_ref())?;
         if max_force < opts.max_force && rms_force < opts.rms_force
             && (step == 0 || last_displacement < opts.max_displacement) {
             return Ok(OptResult {
