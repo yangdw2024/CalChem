@@ -40,6 +40,7 @@ struct CliArgs {
     cosx_grid: calchem_model::CosxGridLevel,
     jfit_basis: calchem_model::JFitBasis,
     spherical: bool,
+    lindep_thresh: f64,
     direct: Option<bool>,
     gpu: bool,
     charge_override: Option<i32>,
@@ -76,9 +77,10 @@ fn print_usage() {
          Electronic Structure Options:\n\
          \t--method <rks|uks|rhf|uhf>           (default: rks)\n\
          \t--xc <functional>                    (default: b3lyp)\n\
-         \t--basis <basis>                      (default: sto-3g; supports 6-31G(d,p), 6-311G(d,p), def2-SVP, def2-TZVP, LANL2DZ)\n\
+         \t--basis <basis>                      (default: sto-3g; supports 6-31G(d,p), 6-31+G(d,p), 6-311G(d,p), 6-311+G(d,p), def2-SVP, def2-SVPD, def2-TZVP, LANL2DZ)\n\
          \t--spherical                          Use pure spherical harmonic 5D/7F AO basis\n\
-         \t--cartesian                          Use Cartesian 6D/10F AO basis (default)\n\\
+         \t--cartesian                          Use Cartesian 6D/10F AO basis (default)\n\
+         \t--lindep <float>                     Canonical orthogonalization overlap cutoff (default: 1e-6)\n\
          \t--grid <coarse|medium|fine|ultrafine> (default: fine)\n\
          \t--rij                                Enable RI-J density fitting\n\
          \t--cosx                               Enable COSX semi-numerical exchange (RIJCOSX with --rij)\n\
@@ -133,9 +135,11 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut jfit_basis = calchem_model::JFitBasis::Auto;
     let mut rij = false;
     let mut cosx = false;
+    let default_scf = ScfOptions::default();
     let mut cosx_grid = calchem_model::CosxGridLevel::Medium;
     let mut cosx_grid_set = false;
     let mut spherical = false;
+    let mut lindep_thresh = default_scf.lindep_thresh;
     let mut spherical_flag = false;
     let mut cartesian_flag = false;
     let mut direct: Option<bool> = None;
@@ -149,7 +153,6 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut gpu = false;
     let mut charge_override = None;
     let mut mult_override = None;
-    let default_scf = ScfOptions::default();
     let mut max_iter = default_scf.max_iter;
     let mut conv_energy = default_scf.conv_energy;
     let mut conv_density = default_scf.conv_density;
@@ -257,6 +260,16 @@ fn parse_args() -> Result<CliArgs, String> {
                 }
                 cartesian_flag = true;
                 spherical = false;
+            }
+            "--lindep" => {
+                let v = next_val(&mut i, "--lindep")?;
+                let parsed = v
+                    .parse::<f64>()
+                    .map_err(|e| format!("Invalid --lindep '{v}': {e}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!("--lindep must be finite and >= 0, got '{v}'"));
+                }
+                lindep_thresh = parsed;
             }
             "--charge" => {
                 let v = next_val(&mut i, "--charge")?;
@@ -393,7 +406,7 @@ fn parse_args() -> Result<CliArgs, String> {
         xc,
         basis,
         grid,
-        rij, cosx, cosx_grid, jfit_basis, spherical,
+        rij, cosx, cosx_grid, jfit_basis, spherical, lindep_thresh,
         direct,
         gpu,
         charge_override,
@@ -570,6 +583,8 @@ struct JsonReport {
     basis: String,
     n_atoms: usize,
     n_ao: usize,
+    n_mo: usize,
+    lindep_dropped_modes: usize,
     threads: usize,
     initial_geometry_sha256: String,
     final_geometry_sha256: String,
@@ -768,6 +783,7 @@ fn run() -> Result<(), String> {
         spherical: cli.spherical,
         use_cosx: cli.cosx,
         cosx_grid: cli.cosx_grid,
+        lindep_thresh: cli.lindep_thresh,
     };
 
     let threads = rayon::current_num_threads();
@@ -1131,6 +1147,19 @@ fn run() -> Result<(), String> {
         total_gpu_kernels_override.unwrap_or(scf.diagnostics.gpu_kernel_invocations + extra_gpu_kernels);
     let total_gpu_fallbacks =
         total_gpu_fallbacks_override.unwrap_or(scf.diagnostics.gpu_fallback_invocations + extra_gpu_fallbacks);
+    let lindep_dropped_modes = scf.diagnostics.lindep_dropped_modes;
+    let n_subspace = if opts.spherical {
+        basis.n_ao_spherical()
+    } else {
+        basis.n_ao
+    };
+    let n_mo = n_subspace.saturating_sub(lindep_dropped_modes);
+    if lindep_dropped_modes > 0 {
+        eprintln!(
+            "Canonical orthogonalization dropped {lindep_dropped_modes} linearly dependent AO mode(s) (n_ao={n_subspace}, n_mo={n_mo}, thresh={:.2e})",
+            opts.lindep_thresh
+        );
+    }
 
     let report = JsonReport {
         status: if all_converged { "converged" } else { "not_converged" },
@@ -1141,6 +1170,8 @@ fn run() -> Result<(), String> {
         basis: cli.basis.clone(),
         n_atoms: mol.atoms.len(),
         n_ao: basis.n_ao,
+        n_mo,
+        lindep_dropped_modes,
         threads,
         initial_geometry_sha256: initial_geom_hash,
         final_geometry_sha256: final_geom_hash,

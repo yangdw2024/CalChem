@@ -115,14 +115,26 @@ fn energy_weighted_density_with_occupations(
     occ: f64,
 ) -> Matrix2D {
     let mut w = Matrix2D::zeros(n, n);
-    if mo_occupations.len() == n && eps.len() >= n && c.len() >= n * n {
+    let stride = if c.len() == n * n {
+        n
+    } else if !mo_occupations.is_empty() && c.len() == n * mo_occupations.len() {
+        mo_occupations.len()
+    } else if !eps.is_empty() && c.len() == n * eps.len() {
+        eps.len()
+    } else {
+        n
+    };
+    if !mo_occupations.is_empty()
+        && eps.len() >= mo_occupations.len()
+        && c.len() >= n * stride
+    {
         for mu in 0..n {
             for nu in 0..n {
                 let mut s = 0.0;
-                for i in 0..n {
+                for i in 0..mo_occupations.len() {
                     let o = mo_occupations[i];
                     if o.abs() > 1e-15 {
-                        s += o * eps[i] * c[mu * n + i] * c[nu * n + i];
+                        s += o * eps[i] * c[mu * stride + i] * c[nu * stride + i];
                     }
                 }
                 w.set(mu, nu, s);
@@ -133,7 +145,7 @@ fn energy_weighted_density_with_occupations(
             for nu in 0..n {
                 let mut s = 0.0;
                 for i in 0..n_occ {
-                    s += eps[i] * c[mu * n + i] * c[nu * n + i];
+                    s += eps[i] * c[mu * stride + i] * c[nu * stride + i];
                 }
                 w.set(mu, nu, occ * s);
             }
@@ -708,10 +720,14 @@ pub fn rhf_gradient_with_gpu(
         ));
     }
     let n = basis.n_ao;
-    if wf.n_ao != n || wf.n_mo != n {
+    if wf.n_ao != n
+        || wf.mo_row_stride().is_none()
+        || wf.mo_energies.len() != wf.n_mo
+        || wf.mo_occupations.len() != wf.n_mo
+    {
         return Err(CalcError::InvalidMolecule(format!(
-            "Basis AO count ({}) does not match wavefunction AO count ({})",
-            n, wf.n_ao
+            "Wavefunction MO/AO dimensions (n_ao={}, n_mo={}) inconsistent with basis n_ao={n}",
+            wf.n_ao, wf.n_mo
         )));
     }
     check_geometry(mol, basis)?;
@@ -786,9 +802,14 @@ pub fn uhf_gradient_with_gpu(
         });
     }
     let n = basis.n_ao;
-    if wf.n_ao != n {
+    if wf.n_ao != n
+        || wf.mo_energies_alpha.len() < wf.n_alpha
+        || wf.mo_energies_beta.len() < wf.n_beta
+        || wf.mo_coefficients_alpha.len() < n * wf.mo_energies_alpha.len()
+        || wf.mo_coefficients_beta.len() < n * wf.mo_energies_beta.len()
+    {
         return Err(CalcError::InvalidMolecule(format!(
-            "Basis AO count ({}) does not match wavefunction AO count ({})",
+            "Basis AO count ({}) does not match UHF wavefunction dimensions (n_ao={})",
             n, wf.n_ao
         )));
     }
@@ -907,10 +928,14 @@ pub fn rks_gradient_with_grid_and_gpu(
         ));
     }
     let n = basis.n_ao;
-    if wf.n_ao != n || wf.n_mo != n {
+    if wf.n_ao != n
+        || wf.mo_row_stride().is_none()
+        || wf.mo_energies.len() != wf.n_mo
+        || wf.mo_occupations.len() != wf.n_mo
+    {
         return Err(CalcError::InvalidMolecule(format!(
-            "Basis AO count ({n}) does not match wavefunction AO count ({})",
-            wf.n_ao
+            "Wavefunction MO/AO dimensions (n_ao={}, n_mo={}) inconsistent with basis n_ao={n}",
+            wf.n_ao, wf.n_mo
         )));
     }
     check_geometry(mol, basis)?;
@@ -1030,9 +1055,14 @@ pub fn uks_gradient_with_grid_and_gpu(
         });
     }
     let n = basis.n_ao;
-    if wf.n_ao != n {
+    if wf.n_ao != n
+        || wf.mo_energies_alpha.len() < wf.n_alpha
+        || wf.mo_energies_beta.len() < wf.n_beta
+        || wf.mo_coefficients_alpha.len() < n * wf.mo_energies_alpha.len()
+        || wf.mo_coefficients_beta.len() < n * wf.mo_energies_beta.len()
+    {
         return Err(CalcError::InvalidMolecule(format!(
-            "Basis AO count ({n}) does not match wavefunction AO count ({})",
+            "Basis AO count ({n}) does not match UKS wavefunction dimensions (n_ao={})",
             wf.n_ao
         )));
     }

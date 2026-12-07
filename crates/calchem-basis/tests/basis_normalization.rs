@@ -254,3 +254,74 @@ fn test_valence_ecp_and_geometry_validation_errors() {
         Err(CalcError::InvalidMolecule(_))
     ));
 }
+
+#[test]
+fn test_diffuse_basis_sets_h_ca_br_integrity_and_counts() {
+    assert_eq!(BasisSet::canonical_name("6-31+G**"), Some("6-31+g(d,p)"));
+    assert_eq!(BasisSet::canonical_name("6-311+g(d,p)"), Some("6-311+g(d,p)"));
+    assert_eq!(BasisSet::canonical_name("def2-SVPD"), Some("def2-svpd"));
+
+    let hbr = Molecule::new(
+        vec![
+            Atom::from_bohr("H", [0.0, 0.0, 0.0]).unwrap(),
+            Atom::from_bohr("Br", [0.0, 0.0, 2.67]).unwrap(),
+        ],
+        0,
+        1,
+    );
+    for bname in ["6-31+g(d,p)", "6-311+g(d,p)", "def2-svpd"] {
+        let bs = BasisSet::from_name(bname, &hbr).unwrap();
+        assert!(bs.n_ao >= bs.n_ao_spherical());
+        assert!(!bs.shells.is_empty());
+        for sh in &bs.shells {
+            assert!(!sh.primitives.is_empty());
+            for p in &sh.primitives {
+                assert!(p.exponent.is_finite() && p.exponent > 0.0);
+                assert!(p.coeff.is_finite());
+            }
+        }
+    }
+
+    // Check 21-element coverage H..=Ca + Br across all three diffuse basis sets
+    let elems = [
+        "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
+        "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca", "Br",
+    ];
+    for sym in elems {
+        let single = Molecule::new(vec![Atom::from_bohr(sym, [0.0, 0.0, 0.0]).unwrap()], 0, 1);
+        for bname in ["6-31+g(d,p)", "6-311+g(d,p)", "def2-svpd"] {
+            let bs = BasisSet::from_name(bname, &single).unwrap();
+            assert!(bs.n_ao >= 1, "{sym} in {bname} should have AOs");
+        }
+    }
+
+    // C4H4S (thiophene) expected spherical/cartesian counts
+    let thiophene = Molecule::new(
+        vec![
+            Atom::from_angstrom("S", [0.0, 0.0, 0.0]).unwrap(),
+            Atom::from_angstrom("C", [1.2, 1.2, 0.0]).unwrap(),
+            Atom::from_angstrom("C", [-1.2, 1.2, 0.0]).unwrap(),
+            Atom::from_angstrom("C", [0.7, 2.5, 0.0]).unwrap(),
+            Atom::from_angstrom("C", [-0.7, 2.5, 0.0]).unwrap(),
+            Atom::from_angstrom("H", [2.1, 1.1, 0.0]).unwrap(),
+            Atom::from_angstrom("H", [-2.1, 1.1, 0.0]).unwrap(),
+            Atom::from_angstrom("H", [1.2, 3.4, 0.0]).unwrap(),
+            Atom::from_angstrom("H", [-1.2, 3.4, 0.0]).unwrap(),
+        ],
+        0,
+        1,
+    );
+    let bs_631p = BasisSet::from_name("6-31+g(d,p)", &thiophene).unwrap();
+    // S(23) + 4*C(19) + 4*H(5) = 119 cart; 5D S(22) + 4*C(18) + 4*H(5) = 114 sph
+    assert_eq!(bs_631p.n_ao, 119);
+    assert_eq!(bs_631p.n_ao_spherical(), 114);
+
+    let bs_6311p = BasisSet::from_name("6-311+g(d,p)", &thiophene).unwrap();
+    // S(31) + 4*C(23) + 4*H(6) = 147 cart; 5D S(30) + 4*C(22) + 4*H(6) = 142 sph
+    assert_eq!(bs_6311p.n_ao, 147);
+    assert_eq!(bs_6311p.n_ao_spherical(), 142);
+
+    let bs_svpd = BasisSet::from_name("def2-svpd", &thiophene).unwrap();
+    // 5D: S(5s+4p+2d=27) + 4*C(4s+2p+2d=20) + 4*H(2s+2p=8) = 139 sph
+    assert_eq!(bs_svpd.n_ao_spherical(), 139);
+}

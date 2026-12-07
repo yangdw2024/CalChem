@@ -282,24 +282,28 @@ pub fn compute_orbital_grid(
     let total_pts = validate_grid_args(origin, spacing, counts)?;
     let [nx, ny, _nz] = counts;
 
-    if mo_idx >= n_mo {
+    if n_mo == 0 || mo_idx >= n_mo {
         return Err(CalcError::InvalidMolecule(format!(
             "Orbital index {mo_idx} out of range (n_mo = {n_mo})"
         )));
     }
-    if mo_coefficients.len() < basis.n_ao * n_mo {
+    let stride = if mo_coefficients.len() == basis.n_ao * basis.n_ao {
+        basis.n_ao
+    } else if mo_coefficients.len() >= basis.n_ao * n_mo {
+        n_mo
+    } else {
         return Err(CalcError::InvalidMolecule(format!(
             "MO coefficient matrix length {} smaller than n_ao * n_mo ({} * {})",
             mo_coefficients.len(),
             basis.n_ao,
             n_mo
         )));
-    }
+    };
 
     // Extract active MO coefficients and precompute per-shell radial evaluators.
     let mut mo_col = vec![0.0f64; basis.n_ao];
     for mu in 0..basis.n_ao {
-        mo_col[mu] = mo_coefficients[mu * n_mo + mo_idx];
+        mo_col[mu] = mo_coefficients[mu * stride + mo_idx];
     }
 
     let shells: Vec<(PrecomputedShell, bool)> = basis

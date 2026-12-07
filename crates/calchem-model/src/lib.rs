@@ -292,6 +292,10 @@ impl CosxGridLevel {
     }
 }
 
+fn default_lindep_thresh() -> f64 {
+    1e-6
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScfOptions {
     pub max_iter: usize,
@@ -322,6 +326,9 @@ pub struct ScfOptions {
     /// Quadrature grid density for COSX exchange evaluation.
     #[serde(default)]
     pub cosx_grid: CosxGridLevel,
+    /// Canonical orthogonalization overlap eigenvalue cutoff (`S` eigenvalues below this are dropped).
+    #[serde(default = "default_lindep_thresh")]
+    pub lindep_thresh: f64,
 }
 
 impl Default for ScfOptions {
@@ -343,6 +350,7 @@ impl Default for ScfOptions {
             spherical: false,
             use_cosx: false,
             cosx_grid: CosxGridLevel::Medium,
+            lindep_thresh: default_lindep_thresh(),
         }
     }
 }
@@ -363,6 +371,9 @@ pub struct ScfDiagnostics {
     pub rij_metric_truncated_modes: usize,
     #[serde(default)]
     pub jfit_basis: JFitBasis,
+    /// Number of linearly dependent overlap eigenmodes dropped via canonical orthogonalization.
+    #[serde(default)]
+    pub lindep_dropped_modes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,7 +396,8 @@ pub struct ScfWavefunction {
     pub n_mo: usize,
     pub mo_energies: Vec<f64>,
     pub mo_occupations: Vec<f64>,
-    /// Molecular orbital coefficient matrix (flattened row-major, index `mu * n_mo + i`).
+    /// Molecular orbital coefficient matrix (flattened row-major, stride `mo_row_stride()`,
+    /// column `0..n_mo`; padded with trailing zero columns to `n_ao x n_ao` when `n_mo < n_ao`).
     pub mo_coefficients: Vec<f64>,
     /// Alpha spin density matrix (flattened row-major).
     /// NOTE: In RHF (closed-shell), this field stores the *spin-summed* total density matrix:
@@ -397,6 +409,23 @@ pub struct ScfWavefunction {
     pub overlap_matrix: Vec<f64>,
     pub h_core_matrix: Vec<f64>,
     pub diagnostics: ScfDiagnostics,
+}
+
+impl ScfWavefunction {
+    /// Returns the row stride of `mo_coefficients` (`n_ao` for padded `n_ao x n_ao` storage,
+    /// `n_mo` for compact `n_ao x n_mo` storage), or `None` if dimensions are inconsistent.
+    pub fn mo_row_stride(&self) -> Option<usize> {
+        if self.n_ao == 0 || self.n_mo == 0 || self.n_mo > self.n_ao {
+            return None;
+        }
+        if self.mo_coefficients.len() == self.n_ao * self.n_ao {
+            Some(self.n_ao)
+        } else if self.mo_coefficients.len() == self.n_ao * self.n_mo {
+            Some(self.n_mo)
+        } else {
+            None
+        }
+    }
 }
 
 /// Unrestricted Hartree-Fock wavefunction (separate alpha / beta spin orbitals).

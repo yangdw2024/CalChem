@@ -565,17 +565,20 @@ pub fn run_tddft_from_scf_with_grid(
     if let Some((func, _)) = xc_and_grid {
         func.validate_native()?;
     }
-    if !wfn.converged
+    let mo_stride = if !wfn.converged
         || wfn.n_ao != basis.n_ao
-        || wfn.n_mo != basis.n_ao
-        || wfn.mo_coefficients.len() != basis.n_ao * wfn.n_mo
         || wfn.mo_energies.len() != wfn.n_mo
         || wfn.density_alpha.len() != basis.n_ao * basis.n_ao
     {
+        None
+    } else {
+        wfn.mo_row_stride()
+    };
+    let Some(mo_stride) = mo_stride else {
         return Err(CalcError::InvalidMolecule(
             "TD-DFT requires a converged, dimensionally consistent SCF wavefunction".into(),
         ));
-    }
+    };
     let use_direct = calchem_scf::should_use_direct(basis, &opts.scf_options);
     calchem_scf::validate_resources_and_options(
         basis,
@@ -601,11 +604,11 @@ pub fn run_tddft_from_scf_with_grid(
     let n_virt = n_mo - n_occ;
     let n_ov = n_occ * n_virt;
 
-    // Extract C_occ (n_ao x n_occ) and C_virt (n_ao x n_virt)
+    // Extract C_occ (n_ao x n_occ) and C_virt (n_ao x n_virt) using actual MO row stride
     let mut c_occ = Matrix2D::zeros(n_ao, n_occ);
     let mut c_virt = Matrix2D::zeros(n_ao, n_virt);
     for mu in 0..n_ao {
-        let row = &wfn.mo_coefficients[mu * n_mo..(mu + 1) * n_mo];
+        let row = &wfn.mo_coefficients[mu * mo_stride..mu * mo_stride + n_mo];
         for i in 0..n_occ {
             c_occ.set(mu, i, row[i]);
         }
@@ -1163,10 +1166,15 @@ pub fn orbital_hessian_apb_quad(
         )));
     }
 
+    let mo_stride = wfn.mo_row_stride().ok_or_else(|| {
+        CalcError::InvalidMolecule(
+            "Orbital Hessian requires a dimensionally consistent SCF wavefunction".into(),
+        )
+    })?;
     let mut c_occ = Matrix2D::zeros(n_ao, n_occ);
     let mut c_virt = Matrix2D::zeros(n_ao, n_virt);
     for mu in 0..n_ao {
-        let row = &wfn.mo_coefficients[mu * n_mo..(mu + 1) * n_mo];
+        let row = &wfn.mo_coefficients[mu * mo_stride..mu * mo_stride + n_mo];
         for i in 0..n_occ {
             c_occ.set(mu, i, row[i]);
         }

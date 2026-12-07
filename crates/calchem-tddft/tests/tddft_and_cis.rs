@@ -757,3 +757,47 @@ fn test_davidson_edge_cases_nstates_ge_dim_zero_bad_opts_and_rpa_instability() {
     let bad_tol = TddftOptions { conv_tol: 0.0, ..Default::default() };
     assert!(calchem_tddft::run_tddft_from_scf(&mol, &bs, &wfn, None, &bad_tol).is_err());
 }
+
+#[test]
+fn test_tddft_spherical_and_canonical_orth_n_mo_lt_n_ao() {
+    let mol = water_mol([0.0, 0.0, 0.0]);
+    let bs = BasisSet::from_name("6-311+g(d,p)", &mol).unwrap();
+
+    let scf_5d = ScfOptions {
+        spherical: true,
+        conv_energy: 1e-10,
+        conv_density: 1e-9,
+        ..Default::default()
+    };
+    let td_opts_5d = TddftOptions {
+        n_states: 2,
+        tda: true,
+        manifold: SpinManifold::Singlet,
+        scf_options: scf_5d,
+        ..Default::default()
+    };
+    let res_5d = run_tddft(&mol, &bs, Some(XcFunctional::B3lyp), &td_opts_5d).unwrap();
+    assert!(res_5d.scf_wavefunction.n_mo < res_5d.scf_wavefunction.n_ao);
+    assert_eq!(res_5d.states.len(), 2);
+    assert!(res_5d.states[0].excitation_energy_ev > 5.0);
+
+    // Canonical orthogonalization dropping diffuse linear-dependent modes (n_mo < n_sph < n_ao)
+    let scf_ld = ScfOptions {
+        spherical: true,
+        lindep_thresh: 1e-2,
+        conv_energy: 1e-10,
+        conv_density: 1e-9,
+        ..Default::default()
+    };
+    let td_opts_ld = TddftOptions {
+        n_states: 2,
+        tda: false,
+        manifold: SpinManifold::Both,
+        scf_options: scf_ld,
+        ..Default::default()
+    };
+    let res_ld = run_tddft(&mol, &bs, Some(XcFunctional::B3lyp), &td_opts_ld).unwrap();
+    assert!(res_ld.scf_wavefunction.diagnostics.lindep_dropped_modes > 0);
+    assert!(res_ld.scf_wavefunction.n_mo < bs.n_ao_spherical());
+    assert_eq!(res_ld.states.len(), 4);
+}

@@ -833,3 +833,35 @@ fn test_analytic_pcm_and_smd_gradient_matches_fd_to_1e6() {
         );
     }
 }
+
+#[test]
+fn test_scrf_spherical_and_canonical_orth_n_mo_lt_n_ao() {
+    let water = Molecule::new(
+        vec![
+            Atom::from_bohr("O", [0.0, 0.0, 0.0]).unwrap(),
+            Atom::from_bohr("H", [0.0, 1.4304, -1.1072]).unwrap(),
+            Atom::from_bohr("H", [0.0, -1.4304, -1.1072]).unwrap(),
+        ],
+        0,
+        1,
+    );
+    let bs = BasisSet::from_name("6-311+g(d,p)", &water).unwrap();
+    let solv_opts = SolvationOptions {
+        solvent: Solvent::water(),
+        model: SolventModel::IefPcm,
+        ..Default::default()
+    };
+    let scf_opts = ScfOptions {
+        spherical: true,
+        lindep_thresh: 1e-2,
+        conv_energy: 1e-9,
+        conv_density: 1e-8,
+        ..Default::default()
+    };
+    let res = run_scrf_rks(&water, &bs, &scf_opts, &solv_opts, XcFunctional::B3lyp).unwrap();
+    assert!(res.converged);
+    assert!(res.wavefunction.diagnostics.lindep_dropped_modes > 0);
+    assert!(res.wavefunction.n_mo < bs.n_ao_spherical());
+    assert!(res.wavefunction.mo_row_stride().is_some());
+    assert!(res.delta_g_solv_kcal_mol < 0.0);
+}

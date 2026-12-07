@@ -97,9 +97,15 @@ pub fn rhf_with_guess(
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 
-    // Symmetric (Cartesian 6D/10F) or pure spherical (5D/7F) orthogonalizer
-    let (x, xt) = crate::build_orthogonalizer(basis, &s, opts.spherical)?;
+    // Symmetric / spherical / canonical orthogonalizer
+    let (x, xt, lindep_dropped_modes) =
+        crate::build_orthogonalizer(basis, &s, opts.spherical, opts.lindep_thresh)?;
     let n_mo = x.cols;
+    if n_mo < n_occ {
+        return Err(CalcError::LinearAlgebra(format!(
+            "Canonical orthogonalization left {n_mo} MOs, fewer than {n_occ} occupied orbitals"
+        )));
+    }
 
     // Projected adjacent-geometry orbital guess (falls back to SAD, then H_core)
     let projected = match guess {
@@ -381,6 +387,7 @@ pub fn rhf_with_guess(
             diis_disk_backed,
             rij_metric_truncated_modes,
             jfit_basis: opts.jfit_basis,
+            lindep_dropped_modes,
         },
     })
 }

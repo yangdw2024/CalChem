@@ -1050,7 +1050,7 @@ fn resolve_effective_gpu_fp32_thresh(threshold: f64) -> f64 {
     if let Some(pinned) = resolve_gpu_fp32_thresh() {
         return pinned;
     }
-    if threshold <= 0.0 || threshold <= 1e-12 {
+    if threshold <= 0.0 {
         0.0
     } else {
         (threshold * 1e7).min(1e-3)

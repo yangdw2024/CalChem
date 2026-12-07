@@ -1169,6 +1169,11 @@ impl RksFockAccumulator {
             self.inc_steps = 0;
             self.pending_tight_rebuild = false;
         } else if dp_max > 0.0 {
+            let inc_thresh = if self.pass == 1 {
+                (base_thresh * dp_max.min(1.0)).max(1e-15)
+            } else {
+                (base_thresh * dp_max.min(1.0).max(1e-2)).max(1e-12)
+            };
             match builder {
                 RksFockBuilder::DensityFitting(rij, _, _) => {
                     let j_cur = if rij.has_cached_tensor() {
@@ -1185,7 +1190,7 @@ impl RksFockAccumulator {
                         &delta_p,
                         exx,
                         range_sep,
-                        base_thresh,
+                        inc_thresh,
                         use_coarse_cosx,
                     ) {
                         for idx in 0..n * n {
@@ -1202,7 +1207,7 @@ impl RksFockAccumulator {
                         &delta_p,
                         exx,
                         range_sep,
-                        base_thresh,
+                        inc_thresh,
                         use_coarse_cosx,
                     );
                     for idx in 0..n * n {
@@ -1382,6 +1387,11 @@ impl UksFockAccumulator {
             self.inc_steps = 0;
             self.pending_tight_rebuild = false;
         } else if dp_max > 0.0 {
+            let inc_thresh = if self.pass == 1 {
+                (base_thresh * dp_max.min(1.0)).max(1e-15)
+            } else {
+                (base_thresh * dp_max.min(1.0).max(1e-2)).max(1e-12)
+            };
             match builder {
                 UksFockBuilder::DensityFitting(rij, _, _) => {
                     let j_cur = if rij.has_cached_tensor() {
@@ -1407,7 +1417,7 @@ impl UksFockAccumulator {
                         &dpb,
                         exx_fraction,
                         range_sep,
-                        base_thresh,
+                        inc_thresh,
                         use_coarse_cosx,
                     ) {
                         for idx in 0..n * n {
@@ -1429,7 +1439,7 @@ impl UksFockAccumulator {
                         &dpb,
                         exx_fraction,
                         range_sep,
-                        base_thresh,
+                        inc_thresh,
                         use_coarse_cosx,
                     );
                     for idx in 0..n * n {

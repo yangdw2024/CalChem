@@ -201,8 +201,14 @@ pub fn rks_with_grid_and_guess(
     };
 
     let t_o0 = Instant::now();
-    let (x, xt) = crate::build_orthogonalizer(basis, &s, opts.spherical)?;
+    let (x, xt, lindep_dropped_modes) =
+        crate::build_orthogonalizer(basis, &s, opts.spherical, opts.lindep_thresh)?;
     let n_mo = x.cols;
+    if n_mo < n_occ {
+        return Err(CalcError::LinearAlgebra(format!(
+            "Canonical orthogonalization left {n_mo} MOs, fewer than {n_occ} occupied orbitals"
+        )));
+    }
 
     let projected = match guess {
         Some(crate::guess::InitialGuess::Restricted {
@@ -608,6 +614,7 @@ pub fn rks_with_grid_and_guess(
             diis_disk_backed,
             rij_metric_truncated_modes,
             jfit_basis: opts.jfit_basis,
+            lindep_dropped_modes,
         },
     })
 }

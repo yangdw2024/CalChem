@@ -12,7 +12,7 @@ use calchem_scf::{
     validate_open_shell_stored_resources, validate_resources_and_options, RksFockAccumulator,
     RksFockBuilder, UksFockAccumulator, UksFockBuilder,
 };
-use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, transpose, Matrix2D};
+use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, Matrix2D};
 use serde::{Deserialize, Serialize};
 
 use crate::cavity::{bondi_vdw_radius, CavityOptions, CavityRadiiMode, MolecularCavity};
@@ -415,19 +415,15 @@ pub fn run_scrf_rhf(
     // 2. Reaction field solver setup (C-PCM / COSMO / IEF-PCM / SMD / Onsager)
     let rf = ReactionFieldSolver::build(mol, basis, opts)?;
 
-    // 3. Symmetric orthogonalizer X = S^{-1/2}
-    let (s_vals, s_vecs) = eigh_sym(&s, 100, 1e-14)?;
-    let mut s_inv_sqrt = Matrix2D::zeros(n, n);
-    for (i, &val) in s_vals.iter().enumerate() {
-        if val <= 1e-10 {
-            return Err(CalcError::LinearAlgebra(format!(
-                "Overlap matrix is singular or too ill-conditioned for SCRF (eigenvalue {val:.3e})"
-            )));
-        }
-        s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
+    // 3. Orthogonalizer (Cartesian symmetric, spherical 5D/7F, or canonical with lindep removal)
+    let (x, xt, lindep_dropped_modes) =
+        calchem_scf::build_orthogonalizer(basis, &s, scf_opts.spherical, scf_opts.lindep_thresh)?;
+    let n_mo = x.cols;
+    if n_mo < n_occ {
+        return Err(CalcError::LinearAlgebra(format!(
+            "Canonical orthogonalization left {n_mo} MOs, fewer than {n_occ} occupied orbitals"
+        )));
     }
-    let x = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
-    let xt = transpose(&x);
 
     // Initial guess from atomic-block SAD (fallback to core Hamiltonian)
     let (mut p, used_sad_guess) = match sad_guess(mol, basis, &s, n_occ) {
@@ -478,13 +474,8 @@ pub fn run_scrf_rhf(
         let e_tot = e_gas_like + e_nuc + e_solv_elec;
         energy_history.push(e_tot);
 
-        // Pulay commutator error: e = F P S - S P F
-        let fps = matmul(&matmul(&f, &p), &s);
-        let spf = matmul(&matmul(&s, &p), &f);
-        let mut err = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            err.data[i] = fps.data[i] - spf.data[i];
-        }
+        // Pulay commutator error: e = F P S - S P F (or X^T (F P S - S P F) X when n_mo < n)
+        let err = calchem_scf::scf_commutator(&f, &p, &s, &x, &xt);
         let diis_err = frobenius_norm(&err);
         diis_err_history.push(diis_err);
 
@@ -581,13 +572,7 @@ pub fn run_scrf_rhf(
         Ok((q, f, e_tot))
     };
     let comm_mat = |f_cur: &Matrix2D, p_cur: &Matrix2D| -> Matrix2D {
-        let fps = matmul(&matmul(f_cur, p_cur), &s);
-        let spf = matmul(&matmul(&s, p_cur), f_cur);
-        let mut err = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            err.data[i] = fps.data[i] - spf.data[i];
-        }
-        err
+        calchem_scf::scf_commutator(f_cur, p_cur, &s, &x, &xt)
     };
 
     let (mut q_converged, mut final_fock, mut e_final) = build_rhf_scrf_fock(&p)?;
@@ -686,9 +671,10 @@ pub fn run_scrf_rhf(
         diis_disk_backed: diis.is_disk_backed(),
         rij_metric_truncated_modes: rij_trunc,
         jfit_basis: scf_opts.jfit_basis,
+        lindep_dropped_modes,
     };
 
-    let mut mo_occupations = vec![0.0f64; n];
+    let mut mo_occupations = vec![0.0f64; n_mo];
     for occ in mo_occupations.iter_mut().take(n_occ) {
         *occ = 2.0;
     }
@@ -703,10 +689,10 @@ pub fn run_scrf_rhf(
         electronic_energy_hartree: e_prev - e_nuc,
         nuclear_repulsion_hartree: e_nuc,
         n_ao: n,
-        n_mo: n,
+        n_mo,
         mo_energies: final_evals,
         mo_occupations,
-        mo_coefficients: final_coeffs.data,
+        mo_coefficients: calchem_scf::pad_mo_to_cart(&final_coeffs, n),
         density_alpha: p.data,
         density_beta: None,
         fock_alpha: final_fock.data,
@@ -793,18 +779,14 @@ pub fn run_scrf_rks_with_grid(
 
     let rf = ReactionFieldSolver::build(mol, basis, opts)?;
 
-    let (s_vals, s_vecs) = eigh_sym(&s, 100, 1e-14)?;
-    let mut s_inv_sqrt = Matrix2D::zeros(n, n);
-    for (i, &val) in s_vals.iter().enumerate() {
-        if val <= 1e-10 {
-            return Err(CalcError::LinearAlgebra(format!(
-                "Overlap matrix is singular or too ill-conditioned for SCRF (eigenvalue {val:.3e})"
-            )));
-        }
-        s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
+    let (x, xt, lindep_dropped_modes) =
+        calchem_scf::build_orthogonalizer(basis, &s, scf_opts.spherical, scf_opts.lindep_thresh)?;
+    let n_mo = x.cols;
+    if n_mo < n_occ {
+        return Err(CalcError::LinearAlgebra(format!(
+            "Canonical orthogonalization left {n_mo} MOs, fewer than {n_occ} occupied orbitals"
+        )));
     }
-    let x = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
-    let xt = transpose(&x);
 
     let (mut p, used_sad_guess) = match sad_guess(mol, basis, &s, n_occ) {
         Ok(p_sad) => (p_sad, true),
@@ -860,12 +842,7 @@ pub fn run_scrf_rks_with_grid(
         let e_tot = e_1e + e_2e + e_xc + e_nuc + e_disp + e_solv_elec;
         energy_history.push(e_tot);
 
-        let fps = matmul(&matmul(&f, &p), &s);
-        let spf = matmul(&matmul(&s, &p), &f);
-        let mut err = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            err.data[i] = fps.data[i] - spf.data[i];
-        }
+        let err = calchem_scf::scf_commutator(&f, &p, &s, &x, &xt);
         let diis_err = frobenius_norm(&err);
         diis_err_history.push(diis_err);
 
@@ -968,13 +945,7 @@ pub fn run_scrf_rks_with_grid(
         Ok((q, f, e_tot))
     };
     let comm_mat = |f_cur: &Matrix2D, p_cur: &Matrix2D| -> Matrix2D {
-        let fps = matmul(&matmul(f_cur, p_cur), &s);
-        let spf = matmul(&matmul(&s, p_cur), f_cur);
-        let mut err = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            err.data[i] = fps.data[i] - spf.data[i];
-        }
-        err
+        calchem_scf::scf_commutator(f_cur, p_cur, &s, &x, &xt)
     };
 
     let (mut q_converged, mut final_fock, mut e_final) = build_rks_scrf_fock(&p)?;
@@ -1077,9 +1048,10 @@ pub fn run_scrf_rks_with_grid(
         diis_disk_backed: diis.is_disk_backed(),
         rij_metric_truncated_modes: rij_trunc,
         jfit_basis: scf_opts.jfit_basis,
+        lindep_dropped_modes,
     };
 
-    let mut mo_occupations = vec![0.0f64; n];
+    let mut mo_occupations = vec![0.0f64; n_mo];
     for occ in mo_occupations.iter_mut().take(n_occ) {
         *occ = 2.0;
     }
@@ -1094,10 +1066,10 @@ pub fn run_scrf_rks_with_grid(
         electronic_energy_hartree: e_prev - e_nuc,
         nuclear_repulsion_hartree: e_nuc,
         n_ao: n,
-        n_mo: n,
+        n_mo,
         mo_energies: final_evals,
         mo_occupations,
-        mo_coefficients: final_coeffs.data,
+        mo_coefficients: calchem_scf::pad_mo_to_cart(&final_coeffs, n),
         density_alpha: p.data,
         density_beta: None,
         fock_alpha: final_fock.data,
@@ -1206,18 +1178,15 @@ pub fn run_scrf_unrestricted_with_grid(
         _ => None,
     };
 
-    let (s_vals, s_vecs) = eigh_sym(&s, 100, 1e-14)?;
-    let mut s_inv_sqrt = Matrix2D::zeros(n, n);
-    for (i, &val) in s_vals.iter().enumerate() {
-        if val <= 1e-10 {
-            return Err(CalcError::LinearAlgebra(format!(
-                "Overlap matrix is singular or too ill-conditioned for SCRF (eigenvalue {val:.3e})"
-            )));
-        }
-        s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
+    let (x, xt, lindep_dropped_modes) =
+        calchem_scf::build_orthogonalizer(basis, &s, scf_opts.spherical, scf_opts.lindep_thresh)?;
+    let n_mo = x.cols;
+    if n_mo < n_alpha.max(n_beta) {
+        return Err(CalcError::LinearAlgebra(format!(
+            "Canonical orthogonalization left {n_mo} MOs, fewer than {} occupied spin orbitals",
+            n_alpha.max(n_beta)
+        )));
     }
-    let x = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
-    let xt = transpose(&x);
 
     let (mut pa, mut pb, used_sad_guess) = match sad_guess_uhf(mol, basis, &s, n_alpha, n_beta) {
         Ok((pa_sad, pb_sad)) => (pa_sad, pb_sad, true),
@@ -1295,24 +1264,8 @@ pub fn run_scrf_unrestricted_with_grid(
         let e_tot = e_1e_2e + e_xc + e_nuc + e_disp + e_solv_elec;
         energy_history.push(e_tot);
 
-        let err_a = {
-            let fps = matmul(&matmul(&fa, &pa), &s);
-            let spf = matmul(&matmul(&s, &pa), &fa);
-            let mut err = Matrix2D::zeros(n, n);
-            for i in 0..n * n {
-                err.data[i] = fps.data[i] - spf.data[i];
-            }
-            err
-        };
-        let err_b = {
-            let fps = matmul(&matmul(&fb, &pb), &s);
-            let spf = matmul(&matmul(&s, &pb), &fb);
-            let mut err = Matrix2D::zeros(n, n);
-            for i in 0..n * n {
-                err.data[i] = fps.data[i] - spf.data[i];
-            }
-            err
-        };
+        let err_a = calchem_scf::scf_commutator(&fa, &pa, &s, &x, &xt);
+        let err_b = calchem_scf::scf_commutator(&fb, &pb, &s, &x, &xt);
         let err_stacked = stack_mat(&err_a, &err_b);
         let diis_err = frobenius_norm(&err_stacked);
         diis_err_history.push(diis_err);
@@ -1429,13 +1382,7 @@ pub fn run_scrf_unrestricted_with_grid(
         Ok((q, fa, fb, e_tot))
     };
     let comm_spin = |f_cur: &Matrix2D, p_cur: &Matrix2D| -> Matrix2D {
-        let fps = matmul(&matmul(f_cur, p_cur), &s);
-        let spf = matmul(&matmul(&s, p_cur), f_cur);
-        let mut err = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            err.data[i] = fps.data[i] - spf.data[i];
-        }
-        err
+        calchem_scf::scf_commutator(f_cur, p_cur, &s, &x, &xt)
     };
 
     let (mut q_converged, mut final_fa, mut final_fb, mut e_final) = build_uks_scrf_fock(&pa, &pb)?;
@@ -1549,9 +1496,10 @@ pub fn run_scrf_unrestricted_with_grid(
         diis_disk_backed: diis.is_disk_backed(),
         rij_metric_truncated_modes: rij_trunc,
         jfit_basis: scf_opts.jfit_basis,
+        lindep_dropped_modes,
     };
 
-    let mut mo_occupations = vec![0.0f64; n];
+    let mut mo_occupations = vec![0.0f64; n_mo];
     for occ in mo_occupations.iter_mut().take(n_alpha) {
         *occ = 1.0;
     }
@@ -1566,10 +1514,10 @@ pub fn run_scrf_unrestricted_with_grid(
         electronic_energy_hartree: e_prev - e_nuc,
         nuclear_repulsion_hartree: e_nuc,
         n_ao: n,
-        n_mo: n,
+        n_mo,
         mo_energies: final_evals,
         mo_occupations,
-        mo_coefficients: final_coeffs.data,
+        mo_coefficients: calchem_scf::pad_mo_to_cart(&final_coeffs, n),
         density_alpha: pa.data,
         density_beta: Some(pb.data),
         fock_alpha: final_fa.data,

@@ -13,6 +13,7 @@ pub struct DiskDiisStore {
     file: File,
     rows: usize,
     cols: usize,
+    err_elems: Option<usize>,
     max_vecs: usize,
     slots: Vec<usize>,
     dots: Vec<Vec<f64>>,
@@ -69,6 +70,7 @@ impl DiskDiisStore {
             file,
             rows,
             cols,
+            err_elems: None,
             max_vecs: max_vecs.max(2),
             slots: Vec::new(),
             dots: Vec::new(),
@@ -110,6 +112,38 @@ impl DiskDiisStore {
 
     fn push_and_extrapolate(&mut self, fock: &Matrix2D, err: &Matrix2D) -> std::io::Result<Matrix2D> {
         let n_elems = self.n_elems();
+        if fock.data.len() != n_elems {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "DIIS fock matrix length {} does not match expected {}",
+                    fock.data.len(),
+                    n_elems
+                ),
+            ));
+        }
+        if err.data.len() > n_elems {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "DIIS error matrix length {} exceeds slot capacity {}",
+                    err.data.len(),
+                    n_elems
+                ),
+            ));
+        }
+        let err_len = *self.err_elems.get_or_insert(err.data.len());
+        if err.data.len() != err_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "DIIS error matrix length {} does not match expected {}",
+                    err.data.len(),
+                    err_len
+                ),
+            ));
+        }
+
         let slot = if self.slots.len() >= self.max_vecs {
             let evicted = self.slots.remove(0);
             self.dots.remove(0);
@@ -123,11 +157,11 @@ impl DiskDiisStore {
 
         let m_prev = self.slots.len();
         let mut new_dots = Vec::with_capacity(m_prev + 1);
-        let mut scratch = vec![0.0f64; n_elems];
+        let mut err_scratch = vec![0.0f64; err_len];
         for i in 0..m_prev {
             let s_i = self.slots[i];
-            self.read_vec(s_i, true, &mut scratch)?;
-            let dot: f64 = scratch
+            self.read_vec(s_i, true, &mut err_scratch)?;
+            let dot: f64 = err_scratch
                 .iter()
                 .zip(err.data.iter())
                 .map(|(a, b)| a * b)
@@ -148,14 +182,15 @@ impl DiskDiisStore {
             return Ok(fock.clone());
         }
 
+        let mut fock_scratch = vec![0.0f64; n_elems];
         for start in 0..(total - 1) {
             if let Some(coeffs) = DiisState::solve_pulay_coeffs(&self.dots, start, total) {
                 let mut out = Matrix2D::zeros(self.rows, self.cols);
                 for (k, &ck) in coeffs.iter().take(total - start).enumerate() {
                     let s_k = self.slots[start + k];
-                    self.read_vec(s_k, false, &mut scratch)?;
+                    self.read_vec(s_k, false, &mut fock_scratch)?;
                     for idx in 0..n_elems {
-                        out.data[idx] += ck * scratch[idx];
+                        out.data[idx] += ck * fock_scratch[idx];
                     }
                 }
                 return Ok(out);
@@ -510,5 +545,42 @@ mod tests {
         // 3. Verify Drop cleans up the temporary file on disk
         drop(disk_diis);
         assert!(!backing_path.exists(), "DiskDiisStore Drop must remove spill file");
+    }
+
+    #[test]
+    fn test_disk_diis_compact_error_matrix_smaller_than_fock() {
+        let max_vecs = 4;
+        let mut ram_diis = DiisState::new(max_vecs);
+        let mut disk_diis = DiisState::new_disk(max_vecs);
+
+        for step in 0..6 {
+            let mut f = Matrix2D::zeros(4, 4);
+            let mut e = Matrix2D::zeros(3, 3);
+            for i in 0..4 {
+                for j in 0..4 {
+                    f.set(i, j, ((i * 5 + j * 3 + step * 7 + 1) as f64 * 0.19).cos());
+                }
+            }
+            for i in 0..3 {
+                for j in 0..3 {
+                    e.set(
+                        i,
+                        j,
+                        ((i * 7 + j * 11 + step * 5 + 2) as f64 * 0.37).sin()
+                            * 0.1_f64.powi(step as i32),
+                    );
+                }
+            }
+            let out_ram = ram_diis.push_and_extrapolate(&f, &e);
+            let out_disk = disk_diis.push_and_extrapolate(&f, &e);
+            for idx in 0..16 {
+                assert!(
+                    (out_ram.data[idx] - out_disk.data[idx]).abs() < 1e-14,
+                    "step {step} idx {idx}: ram={} vs disk={}",
+                    out_ram.data[idx],
+                    out_disk.data[idx]
+                );
+            }
+        }
     }
 }

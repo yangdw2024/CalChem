@@ -12,8 +12,11 @@ const STO_3G_JSON: &str = include_str!("../data/sto-3g.json");
 const BASIS_631G_JSON: &str = include_str!("../data/6-31g.json");
 const BASIS_631GD_JSON: &str = include_str!("../data/6-31gd.json");
 const BASIS_631GDP_JSON: &str = include_str!("../data/6-31gdp.json");
+const BASIS_631PGDP_JSON: &str = include_str!("../data/6-31+gdp.json");
 const BASIS_6311GDP_JSON: &str = include_str!("../data/6-311gdp.json");
+const BASIS_6311PGDP_JSON: &str = include_str!("../data/6-311+gdp.json");
 const DEF2_SVP_JSON: &str = include_str!("../data/def2-svp.json");
+const DEF2_SVPD_JSON: &str = include_str!("../data/def2-svpd.json");
 const DEF2_TZVP_JSON: &str = include_str!("../data/def2-tzvp.json");
 const LANL2DZ_JSON: &str = include_str!("../data/lanl2dz.json");
 const LANL2DZDP_JSON: &str = include_str!("../data/lanl2dzdp.json");
@@ -275,8 +278,11 @@ impl BasisSet {
         "6-31g",
         "6-31g(d)",
         "6-31g(d,p)",
+        "6-31+g(d,p)",
         "6-311g(d,p)",
+        "6-311+g(d,p)",
         "def2-svp",
+        "def2-svpd",
         "def2-tzvp",
         "lanl2dz",
         "lanl2dzdp",
@@ -288,8 +294,17 @@ impl BasisSet {
             "6-31g" | "631g" => Some("6-31g"),
             "6-31g(d)" | "6-31g*" | "631gd" | "631g*" | "6-31gd" => Some("6-31g(d)"),
             "6-31g(d,p)" | "6-31g**" | "631gdp" | "631g**" | "6-31gdp" => Some("6-31g(d,p)"),
-            "6-311g(d,p)" | "6-311g**" | "6311gdp" | "6311g**" | "6-311gdp" => Some("6-311g(d,p)"),
+            "6-31+g(d,p)" | "6-31+g**" | "631+gdp" | "631+g**" | "6-31+gdp" => {
+                Some("6-31+g(d,p)")
+            }
+            "6-311g(d,p)" | "6-311g**" | "6311gdp" | "6311g**" | "6-311gdp" => {
+                Some("6-311g(d,p)")
+            }
+            "6-311+g(d,p)" | "6-311+g**" | "6311+gdp" | "6311+g**" | "6-311+gdp" => {
+                Some("6-311+g(d,p)")
+            }
             "def2-svp" | "def2svp" => Some("def2-svp"),
+            "def2-svpd" | "def2svpd" => Some("def2-svpd"),
             "def2-tzvp" | "def2tzvp" => Some("def2-tzvp"),
             "lanl2dz" | "lanl-2dz" => Some("lanl2dz"),
             "lanl2dzdp" | "lanl2dz(d,p)" | "lanl2dz*" => Some("lanl2dzdp"),
@@ -303,8 +318,11 @@ impl BasisSet {
             Some("6-31g") => Self::basis_6_31g(mol),
             Some("6-31g(d)") => Self::basis_6_31gd(mol),
             Some("6-31g(d,p)") => Self::basis_6_31gdp(mol),
+            Some("6-31+g(d,p)") => Self::basis_6_31pgdp(mol),
             Some("6-311g(d,p)") => Self::basis_6_311gdp(mol),
+            Some("6-311+g(d,p)") => Self::basis_6_311pgdp(mol),
             Some("def2-svp") => Self::def2_svp(mol),
+            Some("def2-svpd") => Self::def2_svpd(mol),
             Some("def2-tzvp") => Self::def2_tzvp(mol),
             Some("lanl2dz") => Self::lanl2dz(mol),
             Some("lanl2dzdp") => Self::lanl2dzdp(mol),
@@ -340,12 +358,24 @@ impl BasisSet {
         Self::from_json_str(BASIS_631GDP_JSON, mol)
     }
 
+    pub fn basis_6_31pgdp(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(BASIS_631PGDP_JSON, mol)
+    }
+
     pub fn basis_6_311gdp(mol: &Molecule) -> Result<Self, CalcError> {
         Self::from_json_str(BASIS_6311GDP_JSON, mol)
     }
 
+    pub fn basis_6_311pgdp(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(BASIS_6311PGDP_JSON, mol)
+    }
+
     pub fn def2_svp(mol: &Molecule) -> Result<Self, CalcError> {
         Self::from_json_str(DEF2_SVP_JSON, mol)
+    }
+
+    pub fn def2_svpd(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(DEF2_SVPD_JSON, mol)
     }
 
     pub fn def2_tzvp(mol: &Molecule) -> Result<Self, CalcError> {
