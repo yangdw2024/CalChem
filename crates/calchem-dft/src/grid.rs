@@ -889,6 +889,161 @@ impl MolecularGrid {
             streaming: None,
         }
     }
+
+    /// Constructs a compact non-streaming quadrature grid tailored for semi-numerical
+    /// Chain-of-Spheres Exchange (COSX), using ORCA GridX-class radial/Lebedev pruning.
+    pub fn build_cosx(
+        mol: &Molecule,
+        _basis: &calchem_basis::BasisSet,
+        level: calchem_model::CosxGridLevel,
+    ) -> Self {
+        use calchem_model::CosxGridLevel;
+
+        let table = BeckeAtomTable::new(mol);
+        let per_atom: Vec<Vec<GridPoint>> = (0..mol.atoms.len())
+            .into_par_iter()
+            .map_init(
+                || BeckeScratch::new(table.n_atoms),
+                |scratch, atom_idx| {
+                    let atom = &mol.atoms[atom_idx];
+                    let r_bs = bragg_slater_radius_bohr(atom.z);
+                    let n_rad = match level {
+                        CosxGridLevel::Coarse => {
+                            if atom.z <= 2 {
+                                20
+                            } else if atom.z <= 10 {
+                                28
+                            } else {
+                                36
+                            }
+                        }
+                        CosxGridLevel::Medium => {
+                            if atom.z <= 2 {
+                                28
+                            } else if atom.z <= 10 {
+                                42
+                            } else {
+                                52
+                            }
+                        }
+                        CosxGridLevel::Tight => {
+                            if atom.z <= 2 {
+                                36
+                            } else if atom.z <= 10 {
+                                52
+                            } else {
+                                64
+                            }
+                        }
+                    };
+                    let m = (n_rad + 1) as f64;
+                    let r_max_cut = 16.0 * r_bs.max(0.6);
+                    let mut local_pts = Vec::with_capacity(n_rad * 72);
+                    for i in 1..=n_rad {
+                        let t = i as f64;
+                        let mt = m - t;
+                        let r = r_bs * (t * t) / (mt * mt);
+                        if r > r_max_cut {
+                            continue;
+                        }
+                        let w_rad = 2.0 * r_bs.powi(3) * m * t.powi(5) / mt.powi(7);
+                        let ratio = r / r_bs.max(0.3);
+                        let deg = match level {
+                            CosxGridLevel::Coarse => {
+                                if atom.z <= 2 {
+                                    LebedevDegree::N26
+                                } else if ratio < 0.40 {
+                                    LebedevDegree::N26
+                                } else if ratio < 3.00 {
+                                    LebedevDegree::N50
+                                } else {
+                                    LebedevDegree::N26
+                                }
+                            }
+                            CosxGridLevel::Medium => {
+                                if atom.z <= 2 {
+                                    if ratio < 0.45 {
+                                        LebedevDegree::N26
+                                    } else if ratio < 2.50 {
+                                        LebedevDegree::N50
+                                    } else {
+                                        LebedevDegree::N26
+                                    }
+                                } else if ratio < 0.35 {
+                                    LebedevDegree::N26
+                                } else if ratio < 0.85 {
+                                    LebedevDegree::N50
+                                } else if ratio < 1.15 {
+                                    LebedevDegree::N110
+                                } else if ratio < 2.80 {
+                                    LebedevDegree::N194
+                                } else if ratio < 4.50 {
+                                    LebedevDegree::N110
+                                } else {
+                                    LebedevDegree::N50
+                                }
+                            }
+                            CosxGridLevel::Tight => {
+                                if atom.z <= 2 {
+                                    if ratio < 0.40 {
+                                        LebedevDegree::N26
+                                    } else if ratio < 2.80 {
+                                        LebedevDegree::N110
+                                    } else {
+                                        LebedevDegree::N50
+                                    }
+                                } else if ratio < 0.30 {
+                                    LebedevDegree::N26
+                                } else if ratio < 0.70 {
+                                    LebedevDegree::N110
+                                } else if ratio < 3.80 {
+                                    LebedevDegree::N194
+                                } else {
+                                    LebedevDegree::N110
+                                }
+                            }
+                        };
+                        for &(u, w_ang) in deg.points() {
+                            let raw_w = w_rad * w_ang;
+                            let coords = [
+                                atom.position_bohr[0] + r * u[0],
+                                atom.position_bohr[1] + r * u[1],
+                                atom.position_bohr[2] + r * u[2],
+                            ];
+                            let bw = becke_partition_weight_fast(&table, scratch, atom_idx, coords);
+                            let w_tot = raw_w * bw;
+                            if w_tot > 1e-18 {
+                                local_pts.push(GridPoint {
+                                    coords,
+                                    weight: w_tot,
+                                    raw_weight: raw_w,
+                                    host_atom: atom_idx,
+                                });
+                            }
+                        }
+                    }
+                    local_pts
+                },
+            )
+            .collect();
+
+        let total_len: usize = per_atom.iter().map(|v| v.len()).sum();
+        let mut points = Vec::with_capacity(total_len);
+        for mut sub in per_atom {
+            points.append(&mut sub);
+        }
+
+        let mapped_level = match level {
+            CosxGridLevel::Coarse => GridLevel::Coarse,
+            CosxGridLevel::Medium => GridLevel::Medium,
+            CosxGridLevel::Tight => GridLevel::Fine,
+        };
+        Self {
+            points,
+            level: mapped_level,
+            streaming: None,
+        }
+    }
 }
 
 #[cfg(test)]

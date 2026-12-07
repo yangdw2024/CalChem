@@ -695,6 +695,8 @@ pub fn run_scrf_rhf(
 
     let wf = ScfWavefunction {
         density_fitting: scf_opts.density_fitting,
+        use_cosx: false,
+        cosx_grid: Default::default(),
         converged,
         iterations: used_iter,
         total_energy_hartree: solvated_energy,
@@ -1084,6 +1086,8 @@ pub fn run_scrf_rks_with_grid(
 
     let wf = ScfWavefunction {
         density_fitting: scf_opts.density_fitting,
+        use_cosx: false,
+        cosx_grid: Default::default(),
         converged,
         iterations: used_iter,
         total_energy_hartree: solvated_energy,
@@ -1554,6 +1558,8 @@ pub fn run_scrf_unrestricted_with_grid(
 
     let wf = ScfWavefunction {
         density_fitting: scf_opts.density_fitting,
+        use_cosx: false,
+        cosx_grid: Default::default(),
         converged,
         iterations: used_iter,
         total_energy_hartree: solvated_energy,

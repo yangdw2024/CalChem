@@ -84,7 +84,8 @@ pub fn rhf_with_guess(
         h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
     }
 
-    let fock_builder = RksFockBuilder::with_jfit_basis(
+    let cosx_engine = crate::build_cosx_stages_if_needed(mol, basis, opts, true)?;
+    let fock_builder = RksFockBuilder::with_jfit_and_cosx_stages(
         mol,
         basis,
         use_direct,
@@ -92,6 +93,7 @@ pub fn rhf_with_guess(
         opts.use_gpu,
         None,
         opts.jfit_basis,
+        cosx_engine,
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 
@@ -135,21 +137,28 @@ pub fn rhf_with_guess(
     for iter in 1..=opts.max_iter {
         used_iter = iter;
 
-        let g_2e = acc.update(
-            &fock_builder,
-            basis,
-            &p,
-            1.0,
-            None,
-            iter,
-            use_direct,
-            last_rms_d,
-            prev_diis_err,
-        );
-
+        let was_coarse = !acc.in_tight_pass();
         f = Matrix2D::zeros(n, n);
-        for idx in 0..n * n {
-            f.data[idx] = h_core.data[idx] + g_2e.data[idx];
+        {
+            let g_2e = acc.update(
+                &fock_builder,
+                basis,
+                &p,
+                1.0,
+                None,
+                iter,
+                use_direct,
+                last_rms_d,
+                prev_diis_err,
+            );
+
+            for idx in 0..n * n {
+                f.data[idx] = h_core.data[idx] + g_2e.data[idx];
+            }
+        }
+        if was_coarse && acc.in_tight_pass() && opts.use_cosx {
+            diis = DiisState::from_scf_options(opts);
+            diis_pushed = 0;
         }
 
         let e_elec = compute_electronic_energy(&p, &h_core, &f);
@@ -345,6 +354,8 @@ pub fn rhf_with_guess(
 
     Ok(ScfWavefunction {
         density_fitting: opts.density_fitting,
+        use_cosx: opts.use_cosx,
+        cosx_grid: opts.cosx_grid,
         converged,
         iterations: used_iter,
         total_energy_hartree: e_tot_final,

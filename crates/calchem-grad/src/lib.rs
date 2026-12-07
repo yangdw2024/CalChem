@@ -325,10 +325,13 @@ fn scf_gradient_core(
     pa: &Matrix2D,
     pb: &Matrix2D,
     w: &Matrix2D,
+    is_closed_shell: bool,
     exx_fraction: f64,
     range_sep: Option<(f64, f64, f64)>,
     density_fitting: bool,
     jfit_basis: calchem_model::JFitBasis,
+    use_cosx: bool,
+    cosx_grid: calchem_model::CosxGridLevel,
     use_gpu: bool,
 ) -> Result<(Vec<[f64; 3]>, usize, usize), CalcError> {
     let n_atoms = mol.atoms.len();
@@ -341,6 +344,96 @@ fn scf_gradient_core(
         None => (exx_fraction, 0.0, None),
     };
 
+    let (cosx_s_bar, g_cosx) = if use_cosx && (std_exx.abs() > 1e-15 || lr_exx.abs() > 1e-15) {
+        let cosx_grid_pts: Vec<calchem_int::CosxGridPoint> =
+            MolecularGrid::build_cosx(mol, basis, cosx_grid)
+                .points
+                .into_iter()
+                .map(|gp| calchem_int::CosxGridPoint {
+                    coords: gp.coords,
+                    weight: gp.weight,
+                    raw_weight: gp.raw_weight,
+                    host_atom: gp.host_atom,
+                })
+                .collect();
+        let cosx = calchem_int::CosxEngine::new(basis, &cosx_grid_pts, use_gpu);
+        let terms = if is_closed_shell {
+            cosx.compute_exchange_gradient(
+                basis,
+                n_atoms,
+                &[&pa.data],
+                &[-std_exx],
+                &[-lr_exx],
+                lr_omega,
+                1e-13,
+            )
+        } else {
+            cosx.compute_exchange_gradient(
+                basis,
+                n_atoms,
+                &[&pa.data, &pb.data],
+                &[-0.5 * std_exx, -0.5 * std_exx],
+                &[-0.5 * lr_exx, -0.5 * lr_exx],
+                lr_omega,
+                1e-13,
+            )
+        };
+        gpu_kernel_invocations += cosx.gpu_kernel_invocations();
+        gpu_fallback_invocations += cosx.gpu_fallback_invocations();
+        let mut g_total = terms.grad_atoms;
+        if !terms.becke_terms.is_empty() {
+            let chunk_sz = terms
+                .becke_terms
+                .len()
+                .div_ceil(rayon::current_num_threads().max(1))
+                .max(512);
+            let g_becke = terms
+                .becke_terms
+                .par_chunks(chunk_sz)
+                .fold(
+                    || vec![[0.0; 3]; n_atoms],
+                    |mut local_g, ch| {
+                        for &(host, coords, raw_w, f_tot) in ch {
+                            calchem_dft::grid::becke_weight_nuclear_gradient(
+                                mol,
+                                host,
+                                coords,
+                                raw_w,
+                                &mut local_g,
+                                f_tot,
+                            );
+                        }
+                        local_g
+                    },
+                )
+                .reduce(
+                    || vec![[0.0; 3]; n_atoms],
+                    |mut a, b| {
+                        for i in 0..n_atoms {
+                            for q in 0..3 {
+                                a[i][q] += b[i][q];
+                            }
+                        }
+                        a
+                    },
+                );
+            for i in 0..n_atoms {
+                for q in 0..3 {
+                    g_total[i][q] += g_becke[i][q];
+                }
+            }
+        }
+        (Some(terms.s_bar), Some(g_total))
+    } else {
+        (None, None)
+    };
+
+    let (eff_std_exx, eff_lr_exx, eff_lr_omega) = if use_cosx {
+        (0.0, 0.0, None)
+    } else {
+        (std_exx, lr_exx, lr_omega)
+    };
+
     let g_j_ri = if density_fitting {
         let rij = calchem_int::RiJEngine::with_basis_for_gradient(mol, basis, use_gpu, jfit_basis)?;
         let (g_ri, k_ri, fb_ri) = rij.compute_coulomb_gradient_with_telemetry(n_atoms, basis, pt)?;
@@ -351,7 +444,7 @@ fn scf_gradient_core(
         None
     };
 
-    let need_4c = !density_fitting || std_exx.abs() > 1e-15 || lr_exx.abs() > 1e-15;
+    let need_4c = !density_fitting || eff_std_exx.abs() > 1e-15 || eff_lr_exx.abs() > 1e-15;
 
     let g_2e_total = if need_4c {
         let n_shells = basis.shells.len();
@@ -391,7 +484,7 @@ fn scf_gradient_core(
             }
         }
         sig_pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let exx_abs = std_exx.abs() + lr_exx.abs();
+        let exx_abs = eff_std_exx.abs() + eff_lr_exx.abs();
 
         let gpu_4c_res = if use_gpu {
             match try_gpu_grad4c(
@@ -404,9 +497,9 @@ fn scf_gradient_core(
                 &d_spin_max,
                 &sig_pairs,
                 !density_fitting,
-                std_exx,
-                lr_exx,
-                lr_omega,
+                eff_std_exx,
+                eff_lr_exx,
+                eff_lr_omega,
                 grad_thresh,
             ) {
                 Some((g_gpu, k_4c)) => {
@@ -474,7 +567,7 @@ fn scf_gradient_core(
                                 * sd.n_functions();
                             let mut full_weights = Vec::with_capacity(size);
                             let mut long_weights =
-                                Vec::with_capacity(if lr_omega.is_some() { size } else { 0 });
+                                Vec::with_capacity(if eff_lr_omega.is_some() { size } else { 0 });
                             let mut max_full_w = 0.0f64;
                             let mut max_long_w = 0.0f64;
 
@@ -492,11 +585,11 @@ fn scf_gradient_core(
                                                     + pb.get(a, c) * pb.get(b, d)
                                                     + pa.get(a, d) * pa.get(b, c)
                                                     + pb.get(a, d) * pb.get(b, c));
-                                            let fw = weight * (coul - std_exx * exch);
+                                            let fw = weight * (coul - eff_std_exx * exch);
                                             max_full_w = max_full_w.max(fw.abs());
                                             full_weights.push(fw);
-                                            if lr_omega.is_some() {
-                                                let lw = -weight * lr_exx * exch;
+                                            if eff_lr_omega.is_some() {
+                                                let lw = -weight * eff_lr_exx * exch;
                                                 max_long_w = max_long_w.max(lw.abs());
                                                 long_weights.push(lw);
                                             }
@@ -519,7 +612,7 @@ fn scf_gradient_core(
                                     }
                                 }
                             }
-                            if let Some(omega) = lr_omega {
+                            if let Some(omega) = eff_lr_omega {
                                 if q_ijkl * max_long_w >= grad_thresh {
                                     let dg_lr =
                                         derivatives::contract_eri_derivative_quartet_all_centers(
@@ -566,11 +659,14 @@ fn scf_gradient_core(
             for mu in 0..n {
                 for nu in 0..n {
                     let h_val = dt.get(mu, nu) + dv.get(mu, nu);
-                    g_1e += pt.get(mu, nu) * h_val - w.get(mu, nu) * ds.get(mu, nu);
+                    let w_eff = w.get(mu, nu)
+                        - cosx_s_bar.as_ref().map_or(0.0, |sb| sb[mu * n + nu]);
+                    g_1e += pt.get(mu, nu) * h_val - w_eff * ds.get(mu, nu);
                 }
             }
             let g_ri = g_j_ri.as_ref().map_or(0.0, |g| g[a][q]);
-            g_nuc + g_1e + g_2e_total[a][q] + g_ri
+            let g_cx = g_cosx.as_ref().map_or(0.0, |g| g[a][q]);
+            g_nuc + g_1e + g_2e_total[a][q] + g_ri + g_cx
         })
         .collect();
     let mut grad = vec![[0.0; 3]; n_atoms];
@@ -650,10 +746,13 @@ pub fn rhf_gradient_with_gpu(
         &half,
         &half,
         &w,
+        true,
         1.0,
         None,
         wf.density_fitting,
         wf.diagnostics.jfit_basis,
+        wf.use_cosx,
+        wf.cosx_grid,
         use_gpu,
     )?;
     Ok(GradientResult {
@@ -734,10 +833,13 @@ pub fn uhf_gradient_with_gpu(
         &pa,
         &pb,
         &w,
+        false,
         1.0,
         None,
         wf.density_fitting,
         wf.diagnostics.jfit_basis,
+        wf.use_cosx,
+        wf.cosx_grid,
         use_gpu,
     )?;
     Ok(GradientResult {
@@ -842,10 +944,13 @@ pub fn rks_gradient_with_grid_and_gpu(
         &half,
         &half,
         &w,
+        true,
         xc.exact_exchange_fraction(),
         xc.range_separated_params(),
         wf.density_fitting,
         wf.diagnostics.jfit_basis,
+        wf.use_cosx,
+        wf.cosx_grid,
         use_gpu,
     )?;
     let (g_xc, xc_k, xc_fb) =
@@ -972,10 +1077,13 @@ pub fn uks_gradient_with_grid_and_gpu(
         &pa,
         &pb,
         &w,
+        false,
         xc.exact_exchange_fraction(),
         xc.range_separated_params(),
         wf.density_fitting,
         wf.diagnostics.jfit_basis,
+        wf.use_cosx,
+        wf.cosx_grid,
         use_gpu,
     )?;
     let (g_xc, xc_k, xc_fb) =

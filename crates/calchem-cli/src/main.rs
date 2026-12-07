@@ -36,6 +36,8 @@ struct CliArgs {
     basis: String,
     grid: String,
     rij: bool,
+    cosx: bool,
+    cosx_grid: calchem_model::CosxGridLevel,
     jfit_basis: calchem_model::JFitBasis,
     spherical: bool,
     direct: Option<bool>,
@@ -79,6 +81,8 @@ fn print_usage() {
          \t--cartesian                          Use Cartesian 6D/10F AO basis (default)\n\\
          \t--grid <coarse|medium|fine|ultrafine> (default: fine)\n\
          \t--rij                                Enable RI-J density fitting\n\
+         \t--cosx                               Enable COSX semi-numerical exchange (RIJCOSX with --rij)\n\
+         \t--cosx-grid <coarse|medium|tight>    COSX quadrature grid level (default: medium)\n\
          \t--gpu                                Enable native CUDA GPU acceleration\n\
          \t--direct                             Enable Direct SCF (on-the-fly ERIs)\n\
          \t--stored                             Disable Direct SCF (use stored ERIs)\n\
@@ -128,6 +132,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut grid = "fine".to_string();
     let mut jfit_basis = calchem_model::JFitBasis::Auto;
     let mut rij = false;
+    let mut cosx = false;
+    let mut cosx_grid = calchem_model::CosxGridLevel::Medium;
+    let mut cosx_grid_set = false;
     let mut spherical = false;
     let mut spherical_flag = false;
     let mut cartesian_flag = false;
@@ -207,6 +214,12 @@ fn parse_args() -> Result<CliArgs, String> {
                 grid_set = true;
             }
             "--rij" => rij = true,
+            "--cosx" => cosx = true,
+            "--cosx-grid" => {
+                cosx_grid_set = true;
+                cosx_grid = calchem_model::CosxGridLevel::from_name(&next_val(&mut i, arg)?)
+                    .map_err(|e| e.to_string())?;
+            }
             "--aux-basis" => {
                 rij = true;
                 let v = next_val(&mut i, arg)?.to_ascii_lowercase();
@@ -348,6 +361,18 @@ fn parse_args() -> Result<CliArgs, String> {
     if stored_flag && rij {
         return Err("--stored cannot be combined with --rij or --aux-basis".into());
     }
+    if cosx_grid_set && !cosx {
+        return Err("--cosx-grid requires --cosx".into());
+    }
+    if cosx && stored_flag {
+        return Err("--cosx cannot be combined with --stored; use --rij --cosx or --direct --cosx".into());
+    }
+    if cosx && matches!(task, Task::TdDft | Task::Freq) {
+        return Err("--cosx is not supported for --task tddft or --task freq".into());
+    }
+    if cosx && solv_model.is_some() {
+        return Err("--cosx cannot be combined with --solv continuum solvation yet".into());
+    }
     if matches!(method, Method::Rhf | Method::Uhf) && (xc_set || grid_set) {
         return Err("--xc/--grid cannot be used with Hartree-Fock methods (rhf/uhf)".into());
     }
@@ -368,7 +393,7 @@ fn parse_args() -> Result<CliArgs, String> {
         xc,
         basis,
         grid,
-        rij, jfit_basis, spherical,
+        rij, cosx, cosx_grid, jfit_basis, spherical,
         direct,
         gpu,
         charge_override,
@@ -555,6 +580,8 @@ struct JsonReport {
     grid: Option<GridLevel>,
     direct_scf: bool,
     density_fitting: bool,
+    cosx: bool,
+    cosx_grid: &'static str,
     gpu_requested: bool,
     gpu_kernel_invocations: usize,
     gpu_fallback_invocations: usize,
@@ -739,6 +766,8 @@ fn run() -> Result<(), String> {
         diis_dir: None,
         jfit_basis: cli.jfit_basis,
         spherical: cli.spherical,
+        use_cosx: cli.cosx,
+        cosx_grid: cli.cosx_grid,
     };
 
     let threads = rayon::current_num_threads();
@@ -1140,6 +1169,8 @@ fn run() -> Result<(), String> {
         grid: is_dft.then_some(grid_level),
         direct_scf: calchem_scf::should_use_direct(&basis, &opts),
         density_fitting: opts.density_fitting,
+        cosx: opts.use_cosx,
+        cosx_grid: opts.cosx_grid.as_str(),
         gpu_requested: opts.use_gpu,
         gpu_kernel_invocations: total_gpu_kernels,
         gpu_fallback_invocations: total_gpu_fallbacks,

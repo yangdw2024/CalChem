@@ -158,7 +158,7 @@ impl AuxiliaryBasisSet {
             let ratio_s = if compact_large {
                 2.45_f64.max((s_hi / s_lo).powf(1.0 / 9.0))
             } else {
-                2.08_f64
+                2.00_f64
             };
             push_ladder(atom_idx, center, ShellType::S, s_lo, s_hi, ratio_s);
 
@@ -176,16 +176,16 @@ impl AuxiliaryBasisSet {
                     let p_hi = if compact_large {
                         p_hi_raw.min(45.0)
                     } else {
-                        p_hi_raw.min(160.0)
+                        p_hi_raw.min(450.0)
                     }
                     .max(p_lo);
-                    let ratio_p = if compact_large { 2.80 } else { 2.35 };
+                    let ratio_p = if compact_large { 2.80 } else { 2.15 };
                     push_ladder(atom_idx, center, ShellType::P, p_lo, p_hi, ratio_p);
                 }
             }
 
-            // L = 2 (Cartesian D): fits p*p and s*d products. Geometric ratio 2.55, floor >= 0.42,
-            // and cap <= 120.0 prevent Cartesian r^2 S-trace linear dependence against the S ladder
+            // L = 2 (Cartesian D): fits p*p and s*d products. Geometric ratio 2.50, floor >= 0.42,
+            // and cap <= 450.0 prevent Cartesian r^2 S-trace linear dependence against the S ladder
             // (keeping trunc == 0 on 3rd-row elements like S and on 48-atom pi-stacked dimers).
             if max_l >= 1 && aux_max_l_cap >= 2 && l_min[1].is_finite() {
                 let d_lo = (l_min[1] * 1.90).max(0.42);
@@ -197,10 +197,10 @@ impl AuxiliaryBasisSet {
                 let d_hi = if compact_large {
                     d_hi_raw.min(12.0)
                 } else {
-                    d_hi_raw.min(120.0)
+                    d_hi_raw.min(450.0)
                 }
                 .max(d_lo);
-                let ratio_d = if compact_large { 2.90 } else { 2.55 };
+                let ratio_d = if compact_large { 2.90 } else { 2.50 };
                 push_ladder(atom_idx, center, ShellType::D, d_lo, d_hi, ratio_d);
             }
 
@@ -209,9 +209,10 @@ impl AuxiliaryBasisSet {
             if max_l >= 2 && aux_max_l_cap >= 3 && l_min[2].is_finite() {
                 let p_min_eff = if l_min[1].is_finite() { l_min[1] } else { min_exp };
                 let p_max_eff = if l_max[1] > 0.0 { l_max[1].min(12.0) } else { 4.0 };
-                let f_lo = (p_min_eff + l_min[2]).max(0.75);
+                let f_lo = (p_min_eff + l_min[2]).max(if compact_large { 0.75 } else { 0.65 });
                 let f_hi = ((p_max_eff + l_max[2]) * 1.20).max(f_lo * 2.50);
-                push_ladder(atom_idx, center, ShellType::F, f_lo, f_hi, 2.60);
+                let ratio_f = if compact_large { 2.60 } else { 2.20 };
+                push_ladder(atom_idx, center, ShellType::F, f_lo, f_hi, ratio_f);
             }
         }
 

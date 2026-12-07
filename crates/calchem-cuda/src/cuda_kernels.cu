@@ -195,6 +195,25 @@ struct VxcTileItem {
     int j0;
 };
 
+struct CosxShellPairGpu {
+    double pair_bound;
+    int ao_off_a;
+    int ao_off_b;
+    int na;
+    int nb;
+    int l_sum;
+    int prim_start;
+    int n_prims;
+    int n_herm;
+};
+
+struct CosxPrimPairGpu {
+    double gamma;
+    double p[3];
+    double prefac;
+    uint64_t h_offset;
+};
+
 struct Comp6 {
     signed char x, y, z, L;
     signed char axis, n_k, idx1, idx2;
@@ -240,6 +259,643 @@ __device__ __forceinline__ void pow_d0_d1_d2_dev(double x, int l, double& p, dou
 extern "C" __global__ void zero_doubles_kernel(double* __restrict__ buf, size_t len) {
     size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
     if (idx < len) buf[idx] = 0.0;
+}
+
+__device__ __forceinline__ int cosx_tuv_idx_dev(int t, int u, int v) {
+    int s = u + v;
+    int d = t + s;
+    return (d * (d + 1) * (d + 2)) / 6 + (s * (s + 1)) / 2 + v;
+}
+
+__device__ __forceinline__ void cosx_boys_batch_dev(
+    int max_m,
+    double gamma,
+    double pc2,
+    double omega,
+    int has_omega,
+    const double* __restrict__ boys_table_f64,
+    double* out
+) {
+    double t;
+    double theta = 1.0;
+    if (has_omega) {
+        theta = omega / hypot(omega, sqrt(gamma));
+        t = gamma * theta * theta * pc2;
+    } else {
+        t = gamma * pc2;
+    }
+    if (boys_table_f64 != nullptr && max_m <= 16 && t >= 1e-14 && t <= 50.0) {
+        int i = (int)llrint(8.0 * t);
+        double h = (double)i * 0.125 - t;
+        const double* row = boys_table_f64 + i * 26;
+        double weights[10];
+        weights[0] = 1.0;
+        for (int k = 1; k < 10; ++k) {
+            weights[k] = weights[k - 1] * h / (double)k;
+        }
+        for (int m = 0; m <= max_m; ++m) {
+            double v = 0.0;
+            for (int k = 9; k >= 0; --k) {
+                v += weights[k] * __ldg(&row[m + k]);
+            }
+            out[m] = v;
+        }
+    } else {
+        if (t < 1e-10) {
+            for (int m = 0; m <= max_m; ++m) {
+                double dm = (double)(2 * m);
+                out[m] = 1.0 / (dm + 1.0) - t / (dm + 3.0) + 0.5 * t * t / (dm + 5.0);
+            }
+        } else if (t >= 35.0) {
+            const double inv_2t = 0.5 / t;
+            out[0] = 0.5 * sqrt(3.14159265358979323846 / t);
+            for (int m = 1; m <= max_m; ++m) {
+                out[m] = (double)(2 * m - 1) * out[m - 1] * inv_2t;
+            }
+        } else if (t >= 4.0) {
+            const double inv_2t = 0.5 / t;
+            const double exp_mt = exp(-t);
+            out[0] = 0.5 * sqrt(3.14159265358979323846 / t) * erf(sqrt(t));
+            for (int m = 1; m <= max_m; ++m) {
+                out[m] = ((double)(2 * m - 1) * out[m - 1] - exp_mt) * inv_2t;
+            }
+        } else {
+            const double exp_mt = exp(-t);
+            const double two_t = 2.0 * t;
+            const int m_top = max_m + 34;
+            double fm = 0.0;
+            for (int m = m_top; m > max_m; --m) {
+                fm = (two_t * fm + exp_mt) / (double)(2 * m - 1);
+            }
+            out[max_m] = fm;
+            for (int m = max_m; m >= 1; --m) {
+                fm = (two_t * fm + exp_mt) / (double)(2 * m - 1);
+                out[m - 1] = fm;
+            }
+        }
+    }
+    if (has_omega) {
+        double curr = theta;
+        double theta2 = theta * theta;
+        for (int m = 0; m <= max_m; ++m) {
+            out[m] *= curr;
+            curr *= theta2;
+        }
+    }
+}
+
+__device__ __forceinline__ void cosx_boys_batch_f32_dev(
+    int max_m,
+    float gamma,
+    float pc2,
+    float omega,
+    int has_omega,
+    const float* __restrict__ boys_table_f32,
+    float* out
+) {
+    float t;
+    float theta = 1.0f;
+    if (has_omega) {
+        theta = omega / hypotf(omega, sqrtf(gamma));
+        t = gamma * theta * theta * pc2;
+    } else {
+        t = gamma * pc2;
+    }
+    if (t < 1e-6f) {
+        for (int m = 0; m <= max_m; ++m) {
+            float dm = (float)(2 * m);
+            out[m] = 1.0f / (dm + 1.0f) - t / (dm + 3.0f);
+        }
+    } else if (boys_table_f32 != nullptr && max_m <= 16 && t <= 50.0f) {
+        int i = __float2int_rn(8.0f * t);
+        if (i < 0) i = 0;
+        if (i > 400) i = 400;
+        float h = (float)i * 0.125f - t;
+        const float* row = boys_table_f32 + i * 26;
+        float weights[7];
+        weights[0] = 1.0f;
+        for (int k = 1; k < 7; ++k) {
+            weights[k] = weights[k - 1] * h / (float)k;
+        }
+        for (int m = 0; m <= max_m; ++m) {
+            float v = 0.0f;
+            for (int k = 6; k >= 0; --k) {
+                v += weights[k] * __ldg(&row[m + k]);
+            }
+            out[m] = v;
+        }
+    } else {
+        const float inv_2t = 0.5f / t;
+        out[0] = 0.5f * sqrtf(3.14159265358979323846f / t);
+        for (int m = 1; m <= max_m; ++m) {
+            out[m] = (float)(2 * m - 1) * out[m - 1] * inv_2t;
+        }
+    }
+    if (has_omega) {
+        float curr = theta;
+        float theta2 = theta * theta;
+        for (int m = 0; m <= max_m; ++m) {
+            out[m] *= curr;
+            curr *= theta2;
+        }
+    }
+}
+
+__device__ __forceinline__ void cosx_eval_md_r0_dev(
+    int l_sum,
+    double gamma,
+    double prefac,
+    double pcx,
+    double pcy,
+    double pcz,
+    const double* __restrict__ boys,
+    double* r
+) {
+    const double scale = -2.0 * gamma;
+    double pwr = prefac;
+    double r_base[7];
+    for (int m = 0; m <= l_sum; ++m) {
+        r_base[m] = pwr * boys[m];
+        pwr *= scale;
+    }
+    r[0] = r_base[l_sum];
+    for (int step = 1; step <= l_sum; ++step) {
+        int m = l_sum - step;
+        for (int d = step; d >= 1; --d) {
+            int d_off = (d * (d + 1) * (d + 2)) / 6;
+            for (int s = 0; s <= d; ++s) {
+                int t = d - s;
+                int s_off = d_off + (s * (s + 1)) / 2;
+                for (int v = 0; v <= s; ++v) {
+                    int u = s - v;
+                    double val;
+                    if (t > 0) {
+                        val = pcx * r[cosx_tuv_idx_dev(t - 1, u, v)];
+                        if (t > 1) val += (double)(t - 1) * r[cosx_tuv_idx_dev(t - 2, u, v)];
+                    } else if (u > 0) {
+                        val = pcy * r[cosx_tuv_idx_dev(0, u - 1, v)];
+                        if (u > 1) val += (double)(u - 1) * r[cosx_tuv_idx_dev(0, u - 2, v)];
+                    } else {
+                        val = pcz * r[cosx_tuv_idx_dev(0, 0, v - 1)];
+                        if (v > 1) val += (double)(v - 1) * r[cosx_tuv_idx_dev(0, 0, v - 2)];
+                    }
+                    r[s_off + v] = val;
+                }
+            }
+        }
+        r[0] = r_base[m];
+    }
+}
+
+__device__ __forceinline__ void cosx_eval_md_r0_f32_dev(
+    int l_sum,
+    float gamma,
+    float prefac,
+    float pcx,
+    float pcy,
+    float pcz,
+    const float* __restrict__ boys,
+    float* r
+) {
+    const float scale = -2.0f * gamma;
+    float pwr = prefac;
+    float r_base[7];
+    for (int m = 0; m <= l_sum; ++m) {
+        r_base[m] = pwr * boys[m];
+        pwr *= scale;
+    }
+    r[0] = r_base[l_sum];
+    for (int step = 1; step <= l_sum; ++step) {
+        int m = l_sum - step;
+        for (int d = step; d >= 1; --d) {
+            int d_off = (d * (d + 1) * (d + 2)) / 6;
+            for (int s = 0; s <= d; ++s) {
+                int t = d - s;
+                int s_off = d_off + (s * (s + 1)) / 2;
+                for (int v = 0; v <= s; ++v) {
+                    int u = s - v;
+                    float val;
+                    if (t > 0) {
+                        val = pcx * r[cosx_tuv_idx_dev(t - 1, u, v)];
+                        if (t > 1) val += (float)(t - 1) * r[cosx_tuv_idx_dev(t - 2, u, v)];
+                    } else if (u > 0) {
+                        val = pcy * r[cosx_tuv_idx_dev(0, u - 1, v)];
+                        if (u > 1) val += (float)(u - 1) * r[cosx_tuv_idx_dev(0, u - 2, v)];
+                    } else {
+                        val = pcz * r[cosx_tuv_idx_dev(0, 0, v - 1)];
+                        if (v > 1) val += (float)(v - 1) * r[cosx_tuv_idx_dev(0, 0, v - 2)];
+                    }
+                    r[s_off + v] = val;
+                }
+            }
+        }
+        r[0] = r_base[m];
+    }
+}
+
+template <int MAX_L, int MAX_NF, int MAX_HERM, bool USE_SMEM, int SMEM_LEN, int N_SPIN>
+__device__ __forceinline__ void cosx_contract_impl(
+    const CosxShellPairGpu* __restrict__ pairs,
+    const CosxPrimPairGpu* __restrict__ prims,
+    const double* __restrict__ h_coeff,
+    const float* __restrict__ h_coeff_f32,
+    const double* __restrict__ pts_coords,
+    const double* __restrict__ f_in,
+    const double* __restrict__ ao_max,
+    double* __restrict__ g_out,
+    const double* __restrict__ boys_table_f64,
+    const float* __restrict__ boys_table_f32,
+    int pair_offset,
+    int bucket_count,
+    int n_pts,
+    int n_ao,
+    double omega,
+    int has_omega,
+    double thresh
+) {
+    const int local_pid = (int)blockIdx.x;
+    if (local_pid >= bucket_count) return;
+    const CosxShellPairGpu sp = pairs[pair_offset + local_pid];
+    const int off_a = sp.ao_off_a;
+    const int off_b = sp.ao_off_b;
+    const int na = sp.na;
+    const int nb = sp.nb;
+    const int l_sum = sp.l_sum;
+    const int prim_start = sp.prim_start;
+    const int n_prims = sp.n_prims;
+    const int n_herm = sp.n_herm;
+    const bool off_diag = (off_a != off_b);
+
+    double blk_fmax = 0.0;
+    for (int ia = 0; ia < na; ++ia) {
+        blk_fmax = fmax(blk_fmax, ao_max[off_a + ia]);
+    }
+    if (off_diag) {
+        for (int ib = 0; ib < nb; ++ib) {
+            blk_fmax = fmax(blk_fmax, ao_max[off_b + ib]);
+        }
+    }
+    if (sp.pair_bound * blk_fmax < thresh) return;
+
+    __shared__ double sh_hc[USE_SMEM ? SMEM_LEN : 1];
+    __shared__ float sh_hc_f32[USE_SMEM ? SMEM_LEN : 1];
+
+    const size_t spin_stride = (size_t)n_ao * (size_t)n_pts;
+    const double f32_cut = fmin(thresh * 1e6, 5e-3);
+    const int n_tiles = (n_pts + (int)blockDim.x - 1) / (int)blockDim.x;
+
+    for (int t_step = 0; t_step < n_tiles; ++t_step) {
+        const int tile_idx = (t_step + local_pid) % n_tiles;
+        const int g_base = tile_idx * (int)blockDim.x;
+        const int g = g_base + (int)threadIdx.x;
+
+        double fa[MAX_NF];
+        double fb[MAX_NF];
+        double ga[MAX_NF];
+        double gb[MAX_NF];
+        double fa1[N_SPIN == 2 ? MAX_NF : 1];
+        double fb1[N_SPIN == 2 ? MAX_NF : 1];
+        double ga1[N_SPIN == 2 ? MAX_NF : 1];
+        double gb1[N_SPIN == 2 ? MAX_NF : 1];
+        bool active_g = false;
+        bool need_f64_pt = false;
+        if (g < n_pts) {
+            double f_max = 0.0;
+            for (int ia = 0; ia < na; ++ia) {
+                const size_t base_row = (size_t)(off_a + ia) * (size_t)n_pts + (size_t)g;
+                const double v0 = f_in[base_row];
+                fa[ia] = v0;
+                f_max = fmax(f_max, fabs(v0));
+                if constexpr (N_SPIN == 2) {
+                    const double v1 = f_in[spin_stride + base_row];
+                    fa1[ia] = v1;
+                    f_max = fmax(f_max, fabs(v1));
+                }
+            }
+            if (off_diag) {
+                for (int ib = 0; ib < nb; ++ib) {
+                    const size_t base_row = (size_t)(off_b + ib) * (size_t)n_pts + (size_t)g;
+                    const double v0 = f_in[base_row];
+                    fb[ib] = v0;
+                    f_max = fmax(f_max, fabs(v0));
+                    if constexpr (N_SPIN == 2) {
+                        const double v1 = f_in[spin_stride + base_row];
+                        fb1[ib] = v1;
+                        f_max = fmax(f_max, fabs(v1));
+                    }
+                }
+            }
+            const double contrib_est = sp.pair_bound * f_max;
+            active_g = (contrib_est >= thresh);
+            need_f64_pt = active_g && (MAX_L > 4 || contrib_est >= f32_cut);
+        }
+        if (__syncthreads_or(active_g) == 0) continue;
+        const bool tile_need_f64 = (MAX_L > 4) || (__syncthreads_or(need_f64_pt) != 0);
+        const bool warp_need_f64 = (MAX_L > 4) || (__any_sync(0xffffffffu, need_f64_pt) != 0);
+
+        for (int i = 0; i < na; ++i) {
+            ga[i] = 0.0;
+            if constexpr (N_SPIN == 2) ga1[i] = 0.0;
+        }
+        for (int i = 0; i < nb; ++i) {
+            gb[i] = 0.0;
+            if constexpr (N_SPIN == 2) gb1[i] = 0.0;
+        }
+
+        double px = 0.0, py = 0.0, pz = 0.0;
+        if (active_g) {
+            px = pts_coords[(size_t)g * 3];
+            py = pts_coords[(size_t)g * 3 + 1];
+            pz = pts_coords[(size_t)g * 3 + 2];
+        }
+
+        if (l_sum == 0) {
+            if (active_g) {
+                const bool use_f32_warp = (MAX_L <= 4) && !warp_need_f64;
+                for (int pp = 0; pp < n_prims; ++pp) {
+                    const CosxPrimPairGpu& pr = prims[prim_start + pp];
+                    if (use_f32_warp && pr.gamma < 500.0) {
+                        const float pcx = (float)(pr.p[0] - px);
+                        const float pcy = (float)(pr.p[1] - py);
+                        const float pcz = (float)(pr.p[2] - pz);
+                        const float pc2 = pcx * pcx + pcy * pcy + pcz * pcz;
+                        float b0[1];
+                        cosx_boys_batch_f32_dev(0, (float)pr.gamma, pc2, (float)omega, has_omega, boys_table_f32, b0);
+                        const double val = (double)((float)pr.prefac * b0[0] * __ldg(&h_coeff_f32[pr.h_offset]));
+                        ga[0] += val * (off_diag ? fb[0] : fa[0]);
+                        if (off_diag) gb[0] += val * fa[0];
+                        if constexpr (N_SPIN == 2) {
+                            ga1[0] += val * (off_diag ? fb1[0] : fa1[0]);
+                            if (off_diag) gb1[0] += val * fa1[0];
+                        }
+                    } else {
+                        const double pcx = pr.p[0] - px;
+                        const double pcy = pr.p[1] - py;
+                        const double pcz = pr.p[2] - pz;
+                        const double pc2 = pcx * pcx + pcy * pcy + pcz * pcz;
+                        double b0[1];
+                        cosx_boys_batch_dev(0, pr.gamma, pc2, omega, has_omega, boys_table_f64, b0);
+                        const double val = pr.prefac * b0[0] * __ldg(&h_coeff[pr.h_offset]);
+                        ga[0] += val * (off_diag ? fb[0] : fa[0]);
+                        if (off_diag) gb[0] += val * fa[0];
+                        if constexpr (N_SPIN == 2) {
+                            ga1[0] += val * (off_diag ? fb1[0] : fa1[0]);
+                            if (off_diag) gb1[0] += val * fa1[0];
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int pp = 0; pp < n_prims; ++pp) {
+                const CosxPrimPairGpu& pr = prims[prim_start + pp];
+                const double* hc_src = h_coeff + pr.h_offset;
+                const float* hc_src_f32 = h_coeff_f32 + pr.h_offset;
+                const double* hc_ptr = hc_src;
+                const float* hc_ptr_f32 = hc_src_f32;
+                const bool need_f64_prim = tile_need_f64 || (pr.gamma >= 500.0);
+                if constexpr (USE_SMEM) {
+                    const int hc_len = na * nb * n_herm;
+                    for (int idx = (int)threadIdx.x; idx < hc_len; idx += (int)blockDim.x) {
+                        sh_hc_f32[idx] = hc_src_f32[idx];
+                        if (need_f64_prim) {
+                            sh_hc[idx] = hc_src[idx];
+                        }
+                    }
+                    __syncthreads();
+                    hc_ptr = sh_hc;
+                    hc_ptr_f32 = sh_hc_f32;
+                } else {
+                    (void)sh_hc;
+                    (void)sh_hc_f32;
+                    (void)need_f64_prim;
+                }
+                if (active_g) {
+                    if (MAX_L <= 4 && !warp_need_f64 && pr.gamma < 500.0) {
+                        const float pcx = (float)(pr.p[0] - px);
+                        const float pcy = (float)(pr.p[1] - py);
+                        const float pcz = (float)(pr.p[2] - pz);
+                        const float pc2 = pcx * pcx + pcy * pcy + pcz * pcz;
+                        float boys[MAX_L + 1];
+                        cosx_boys_batch_f32_dev(l_sum, (float)pr.gamma, pc2, (float)omega, has_omega, boys_table_f32, boys);
+                        float r_md[MAX_HERM];
+                        cosx_eval_md_r0_f32_dev(l_sum, (float)pr.gamma, (float)pr.prefac, pcx, pcy, pcz, boys, r_md);
+                        for (int ia = 0; ia < na; ++ia) {
+                            double acc_a0 = 0.0;
+                            const double fai0 = fa[ia];
+                            double acc_a1 = 0.0;
+                            const double fai1 = (N_SPIN == 2) ? fa1[ia] : 0.0;
+                            for (int ib = 0; ib < nb; ++ib) {
+                                const float* hc = hc_ptr_f32 + (size_t)(ia * nb + ib) * (size_t)n_herm;
+                                float vf = 0.0f;
+                                for (int u = 0; u < n_herm; ++u) {
+                                    vf = fmaf(hc[u], r_md[u], vf);
+                                }
+                                const double v = (double)vf;
+                                acc_a0 += v * (off_diag ? fb[ib] : fa[ib]);
+                                if (off_diag) gb[ib] += v * fai0;
+                                if constexpr (N_SPIN == 2) {
+                                    acc_a1 += v * (off_diag ? fb1[ib] : fa1[ib]);
+                                    if (off_diag) gb1[ib] += v * fai1;
+                                }
+                            }
+                            ga[ia] += acc_a0;
+                            if constexpr (N_SPIN == 2) ga1[ia] += acc_a1;
+                        }
+                    } else {
+                        const double pcx = pr.p[0] - px;
+                        const double pcy = pr.p[1] - py;
+                        const double pcz = pr.p[2] - pz;
+                        const double pc2 = pcx * pcx + pcy * pcy + pcz * pcz;
+                        double boys[MAX_L + 1];
+                        cosx_boys_batch_dev(l_sum, pr.gamma, pc2, omega, has_omega, boys_table_f64, boys);
+                        double r_md[MAX_HERM];
+                        cosx_eval_md_r0_dev(l_sum, pr.gamma, pr.prefac, pcx, pcy, pcz, boys, r_md);
+                        for (int ia = 0; ia < na; ++ia) {
+                            double acc_a0 = 0.0;
+                            const double fai0 = fa[ia];
+                            double acc_a1 = 0.0;
+                            const double fai1 = (N_SPIN == 2) ? fa1[ia] : 0.0;
+                            for (int ib = 0; ib < nb; ++ib) {
+                                const double* hc = hc_ptr + (size_t)(ia * nb + ib) * (size_t)n_herm;
+                                double v = 0.0;
+                                for (int u = 0; u < n_herm; ++u) {
+                                    v += hc[u] * r_md[u];
+                                }
+                                acc_a0 += v * (off_diag ? fb[ib] : fa[ib]);
+                                if (off_diag) gb[ib] += v * fai0;
+                                if constexpr (N_SPIN == 2) {
+                                    acc_a1 += v * (off_diag ? fb1[ib] : fa1[ib]);
+                                    if (off_diag) gb1[ib] += v * fai1;
+                                }
+                            }
+                            ga[ia] += acc_a0;
+                            if constexpr (N_SPIN == 2) ga1[ia] += acc_a1;
+                        }
+                    }
+                }
+                if constexpr (USE_SMEM) {
+                    __syncthreads();
+                }
+            }
+        }
+
+        if (active_g) {
+            for (int ia = 0; ia < na; ++ia) {
+                const size_t base_row = (size_t)(off_a + ia) * (size_t)n_pts + (size_t)g;
+                if (ga[ia] != 0.0) {
+                    atomicAdd(&g_out[base_row], ga[ia]);
+                }
+                if constexpr (N_SPIN == 2) {
+                    if (ga1[ia] != 0.0) {
+                        atomicAdd(&g_out[spin_stride + base_row], ga1[ia]);
+                    }
+                }
+            }
+            if (off_diag) {
+                for (int ib = 0; ib < nb; ++ib) {
+                    const size_t base_row = (size_t)(off_b + ib) * (size_t)n_pts + (size_t)g;
+                    if (gb[ib] != 0.0) {
+                        atomicAdd(&g_out[base_row], gb[ib]);
+                    }
+                    if constexpr (N_SPIN == 2) {
+                        if (gb1[ib] != 0.0) {
+                            atomicAdd(&g_out[spin_stride + base_row], gb1[ib]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void cosx_contract_sp_kernel(
+    const CosxShellPairGpu* __restrict__ pairs,
+    const CosxPrimPairGpu* __restrict__ prims,
+    const double* __restrict__ h_coeff,
+    const float* __restrict__ h_coeff_f32,
+    const double* __restrict__ pts_coords,
+    const double* __restrict__ f_in,
+    const double* __restrict__ ao_max,
+    double* __restrict__ g_out,
+    const double* __restrict__ boys_table_f64,
+    const float* __restrict__ boys_table_f32,
+    int pair_offset,
+    int bucket_count,
+    int n_pts,
+    int n_ao,
+    double omega,
+    int has_omega,
+    double thresh
+) {
+    cosx_contract_impl<2, 3, 10, true, 128, 1>(
+        pairs, prims, h_coeff, h_coeff_f32, pts_coords, f_in, ao_max, g_out,
+        boys_table_f64, boys_table_f32, pair_offset, bucket_count, n_pts, n_ao,
+        omega, has_omega, thresh
+    );
+}
+
+extern "C" __global__ void cosx_contract_d_kernel(
+    const CosxShellPairGpu* __restrict__ pairs,
+    const CosxPrimPairGpu* __restrict__ prims,
+    const double* __restrict__ h_coeff,
+    const float* __restrict__ h_coeff_f32,
+    const double* __restrict__ pts_coords,
+    const double* __restrict__ f_in,
+    const double* __restrict__ ao_max,
+    double* __restrict__ g_out,
+    const double* __restrict__ boys_table_f64,
+    const float* __restrict__ boys_table_f32,
+    int pair_offset,
+    int bucket_count,
+    int n_pts,
+    int n_ao,
+    double omega,
+    int has_omega,
+    double thresh
+) {
+    cosx_contract_impl<4, 6, 35, true, 1280, 1>(
+        pairs, prims, h_coeff, h_coeff_f32, pts_coords, f_in, ao_max, g_out,
+        boys_table_f64, boys_table_f32, pair_offset, bucket_count, n_pts, n_ao,
+        omega, has_omega, thresh
+    );
+}
+
+extern "C" __global__ void cosx_contract_f_kernel(
+    const CosxShellPairGpu* __restrict__ pairs,
+    const CosxPrimPairGpu* __restrict__ prims,
+    const double* __restrict__ h_coeff,
+    const float* __restrict__ h_coeff_f32,
+    const double* __restrict__ pts_coords,
+    const double* __restrict__ f_in,
+    const double* __restrict__ ao_max,
+    double* __restrict__ g_out,
+    const double* __restrict__ boys_table_f64,
+    const float* __restrict__ boys_table_f32,
+    int pair_offset,
+    int bucket_count,
+    int n_pts,
+    int n_ao,
+    double omega,
+    int has_omega,
+    double thresh
+) {
+    cosx_contract_impl<6, 10, 84, false, 1, 1>(
+        pairs, prims, h_coeff, h_coeff_f32, pts_coords, f_in, ao_max, g_out,
+        boys_table_f64, boys_table_f32, pair_offset, bucket_count, n_pts, n_ao,
+        omega, has_omega, thresh
+    );
+}
+
+extern "C" __global__ void cosx_contract_sp_pair_kernel(
+    const CosxShellPairGpu* __restrict__ pairs,
+    const CosxPrimPairGpu* __restrict__ prims,
+    const double* __restrict__ h_coeff,
+    const float* __restrict__ h_coeff_f32,
+    const double* __restrict__ pts_coords,
+    const double* __restrict__ f_in,
+    const double* __restrict__ ao_max,
+    double* __restrict__ g_out,
+    const double* __restrict__ boys_table_f64,
+    const float* __restrict__ boys_table_f32,
+    int pair_offset,
+    int bucket_count,
+    int n_pts,
+    int n_ao,
+    double omega,
+    int has_omega,
+    double thresh
+) {
+    cosx_contract_impl<2, 3, 10, true, 128, 2>(
+        pairs, prims, h_coeff, h_coeff_f32, pts_coords, f_in, ao_max, g_out,
+        boys_table_f64, boys_table_f32, pair_offset, bucket_count, n_pts, n_ao,
+        omega, has_omega, thresh
+    );
+}
+
+extern "C" __global__ void cosx_contract_d_pair_kernel(
+    const CosxShellPairGpu* __restrict__ pairs,
+    const CosxPrimPairGpu* __restrict__ prims,
+    const double* __restrict__ h_coeff,
+    const float* __restrict__ h_coeff_f32,
+    const double* __restrict__ pts_coords,
+    const double* __restrict__ f_in,
+    const double* __restrict__ ao_max,
+    double* __restrict__ g_out,
+    const double* __restrict__ boys_table_f64,
+    const float* __restrict__ boys_table_f32,
+    int pair_offset,
+    int bucket_count,
+    int n_pts,
+    int n_ao,
+    double omega,
+    int has_omega,
+    double thresh
+) {
+    cosx_contract_impl<4, 6, 35, true, 1280, 2>(
+        pairs, prims, h_coeff, h_coeff_f32, pts_coords, f_in, ao_max, g_out,
+        boys_table_f64, boys_table_f32, pair_offset, bucket_count, n_pts, n_ao,
+        omega, has_omega, thresh
+    );
 }
 
 #define VXC_MAX_ACTIVE_AO 512
@@ -8433,6 +9089,58 @@ struct DirectContext {
     }
 };
 
+struct CosxContextEntry {
+    int n_ao = 0;
+    int n_pairs = 0;
+    int n_sp = 0;
+    int n_d = 0;
+    int n_f = 0;
+    size_t bytes = 0;
+    size_t ws_bytes = 0;
+    int ws_pts_cap = 0;
+    size_t ws_fg_cap_elems = 0;
+    size_t memory_limit_bytes = 0;
+    uint64_t d_pairs = 0;
+    uint64_t d_prims = 0;
+    uint64_t d_hcoeff = 0;
+    uint64_t d_hcoeff_f32 = 0;
+    uint64_t d_coords = 0;
+    uint64_t d_f = 0;
+    uint64_t d_g = 0;
+    uint64_t d_ao_max = 0;
+
+    size_t total_entry_bytes() const {
+        return bytes + ws_bytes;
+    }
+
+    void free_ws(PFN_cuMemFree_v2 cuMemFree) {
+        if (cuMemFree) {
+            if (d_coords) cuMemFree(d_coords);
+            if (d_f) cuMemFree(d_f);
+            if (d_g) cuMemFree(d_g);
+            if (d_ao_max) cuMemFree(d_ao_max);
+        }
+        d_coords = d_f = d_g = d_ao_max = 0;
+        ws_pts_cap = 0;
+        ws_fg_cap_elems = 0;
+        ws_bytes = 0;
+    }
+
+    void free_all(PFN_cuMemFree_v2 cuMemFree) {
+        free_ws(cuMemFree);
+        if (cuMemFree) {
+            if (d_pairs) cuMemFree(d_pairs);
+            if (d_prims) cuMemFree(d_prims);
+            if (d_hcoeff) cuMemFree(d_hcoeff);
+            if (d_hcoeff_f32) cuMemFree(d_hcoeff_f32);
+        }
+        d_pairs = d_prims = d_hcoeff = d_hcoeff_f32 = 0;
+        n_ao = n_pairs = n_sp = n_d = n_f = 0;
+        bytes = 0;
+        memory_limit_bytes = 0;
+    }
+};
+
 struct CudaDriverApi {
     HMODULE hMod = nullptr;
     PFN_cuInit cuInit = nullptr;
@@ -8503,6 +9211,11 @@ struct CudaDriverApi {
     void* fn_grad4c_sp = nullptr;
     void* fn_grad4c_d = nullptr;
     void* fn_grad4c_f = nullptr;
+    void* fn_cosx_contract_sp = nullptr;
+    void* fn_cosx_contract_d = nullptr;
+    void* fn_cosx_contract_f = nullptr;
+    void* fn_cosx_contract_sp_pair = nullptr;
+    void* fn_cosx_contract_d_pair = nullptr;
 
     // L2-cached static tables
     uint64_t d_boys_f64 = 0;
@@ -8515,6 +9228,7 @@ struct CudaDriverApi {
     std::unordered_map<uint64_t, RijTensorEntry> rij_tensors;
     std::unordered_map<uint64_t, RijStreamEntry> rij_streams;
     std::unordered_map<uint64_t, DirectContext> direct_contexts;
+    std::unordered_map<uint64_t, CosxContextEntry> cosx_contexts;
 
     // Shared transient RI-J contraction scratch (serialized by rij_mutex)
     uint64_t scratch_p_ptr = 0;
@@ -8527,17 +9241,20 @@ struct CudaDriverApi {
     size_t dir_f_scratch_bytes = 0;
     size_t transient_grad_bytes = 0;
     size_t transient_vxc_bytes = 0;
+    size_t transient_cosx_bytes = 0;
 
     size_t scratch_bytes() const {
         return (scratch_p_cap + scratch_ao_cap) * sizeof(double);
     }
 
     size_t total_allocated_bytes() const {
-        size_t total = static_table_bytes + scratch_bytes() + dir_f_scratch_bytes + transient_grad_bytes + transient_vxc_bytes;
+        size_t total = static_table_bytes + scratch_bytes() + dir_f_scratch_bytes
+                     + transient_grad_bytes + transient_vxc_bytes + transient_cosx_bytes;
         for (const auto& kv : vxc_grids) total += kv.second.bytes;
         for (const auto& kv : rij_tensors) total += kv.second.b_bytes;
         for (const auto& kv : rij_streams) total += kv.second.bytes;
         for (const auto& kv : direct_contexts) total += kv.second.total_entry_bytes();
+        for (const auto& kv : cosx_contexts) total += kv.second.total_entry_bytes();
         return total;
     }
 
@@ -8576,6 +9293,11 @@ struct CudaDriverApi {
         dir_f_scratch_bytes = 0;
     }
 
+    void release_cosx_resources() {
+        for (auto& kv : cosx_contexts) kv.second.free_all(cuMemFree);
+        cosx_contexts.clear();
+    }
+
     void release_cached_resources() {
         release_rij_cache();
         if (scratch_p_ptr && cuMemFree) cuMemFree(scratch_p_ptr);
@@ -8587,6 +9309,7 @@ struct CudaDriverApi {
         release_stream_resources();
         release_vxc_resources();
         release_direct_resources();
+        release_cosx_resources();
         if (cuMemFree) {
             if (d_boys_f64) cuMemFree(d_boys_f64);
             if (d_boys_f32) cuMemFree(d_boys_f32);
@@ -8613,6 +9336,8 @@ struct CudaDriverApi {
         fn_direct_d_td_64 = fn_direct_d_td_32 = fn_direct_f_td_64 = fn_direct_f_low_td_64 = fn_direct_f_low_td_32 = nullptr;
         fn_vxc_grad_force = fn_rij_grad_v = fn_rij_grad_3c = nullptr;
         fn_grad4c_filter = fn_grad4c_ssss = fn_grad4c_sp = fn_grad4c_d = fn_grad4c_f = nullptr;
+        fn_cosx_contract_sp = fn_cosx_contract_d = fn_cosx_contract_f = nullptr;
+        fn_cosx_contract_sp_pair = fn_cosx_contract_d_pair = nullptr;
     }
 
     ~CudaDriverApi() {
@@ -8819,6 +9544,11 @@ struct CudaDriverApi {
         cuModuleGetFunction(&fn_grad4c_sp, rij_mod, "grad4c_eval_sp_f64_kernel");
         cuModuleGetFunction(&fn_grad4c_d, rij_mod, "grad4c_eval_d_f64_kernel");
         cuModuleGetFunction(&fn_grad4c_f, rij_mod, "grad4c_eval_f_f64_kernel");
+        cuModuleGetFunction(&fn_cosx_contract_sp, rij_mod, "cosx_contract_sp_kernel");
+        cuModuleGetFunction(&fn_cosx_contract_d, rij_mod, "cosx_contract_d_kernel");
+        cuModuleGetFunction(&fn_cosx_contract_f, rij_mod, "cosx_contract_f_kernel");
+        cuModuleGetFunction(&fn_cosx_contract_sp_pair, rij_mod, "cosx_contract_sp_pair_kernel");
+        cuModuleGetFunction(&fn_cosx_contract_d_pair, rij_mod, "cosx_contract_d_pair_kernel");
 
         if (cuFuncSetAttribute) {
             // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES == 8
@@ -11605,6 +12335,246 @@ int calchem_cuda_grad4c_contract(
     return (g_drv.cuMemcpyDtoH(h_grad_out, g.d_grad, grad_b) == 0) ? 0 : -5;
 #else
     return -5;
+#endif
+}
+
+int calchem_cuda_cosx_upload(
+    const CosxShellPairGpu* h_pairs,
+    int n_pairs,
+    const CosxPrimPairGpu* h_prims,
+    int n_prims,
+    const double* h_hcoeff,
+    size_t n_hcoeff,
+    int n_ao,
+    uint64_t cosx_id,
+    size_t memory_limit_bytes
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!h_pairs || !h_prims || !h_hcoeff || n_pairs <= 0 || n_prims <= 0 || n_hcoeff == 0 || n_ao <= 0 || cosx_id == 0) {
+        return -1;
+    }
+    int n_sp = 0, n_d = 0, n_f = 0;
+    int prev_bkt = 0;
+    for (int i = 0; i < n_pairs; ++i) {
+        const int ls = h_pairs[i].l_sum;
+        const int max_nf = (h_pairs[i].na > h_pairs[i].nb) ? h_pairs[i].na : h_pairs[i].nb;
+        if (ls < 0 || ls > 6 || h_pairs[i].na > 10 || h_pairs[i].nb > 10 || h_pairs[i].n_herm > 84) {
+            return -1;
+        }
+        int bkt = (ls <= 2 && max_nf <= 3) ? 0 : ((ls <= 4 && max_nf <= 6) ? 1 : 2);
+        if (bkt < prev_bkt) return -1;
+        prev_bkt = bkt;
+        if (bkt == 0) n_sp++;
+        else if (bkt == 1) n_d++;
+        else n_f++;
+    }
+#ifdef _WIN32
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_cosx_contract_sp || !g_drv.fn_cosx_contract_d || !g_drv.fn_cosx_contract_f
+        || !g_drv.fn_cosx_contract_sp_pair || !g_drv.fn_cosx_contract_d_pair || !g_drv.fn_zero_doubles) return -5;
+    auto old_it = g_drv.cosx_contexts.find(cosx_id);
+    if (old_it != g_drv.cosx_contexts.end()) {
+        old_it->second.free_all(g_drv.cuMemFree);
+        g_drv.cosx_contexts.erase(old_it);
+    }
+
+    size_t pairs_b = (size_t)n_pairs * sizeof(CosxShellPairGpu);
+    size_t prims_b = (size_t)n_prims * sizeof(CosxPrimPairGpu);
+    size_t hc_b = n_hcoeff * sizeof(double);
+    size_t hc_f32_b = n_hcoeff * sizeof(float);
+    size_t total_b = pairs_b + prims_b + hc_b + hc_f32_b;
+
+    int budget_err = -3;
+    if (!g_drv.check_budget_and_free(total_b, memory_limit_bytes, &budget_err)) {
+        return budget_err;
+    }
+
+    float* h_hcoeff_f32 = (float*)malloc(hc_f32_b);
+    if (!h_hcoeff_f32) {
+        return -4;
+    }
+    for (size_t i = 0; i < n_hcoeff; ++i) {
+        h_hcoeff_f32[i] = (float)h_hcoeff[i];
+    }
+
+    CosxContextEntry entry;
+    entry.n_ao = n_ao;
+    entry.n_pairs = n_pairs;
+    entry.n_sp = n_sp;
+    entry.n_d = n_d;
+    entry.n_f = n_f;
+    entry.bytes = total_b;
+    entry.memory_limit_bytes = memory_limit_bytes;
+    if (g_drv.cuMemAlloc(&entry.d_pairs, pairs_b) != 0
+        || g_drv.cuMemAlloc(&entry.d_prims, prims_b) != 0
+        || g_drv.cuMemAlloc(&entry.d_hcoeff, hc_b) != 0
+        || g_drv.cuMemAlloc(&entry.d_hcoeff_f32, hc_f32_b) != 0) {
+        free(h_hcoeff_f32);
+        entry.free_all(g_drv.cuMemFree);
+        return -3;
+    }
+    if (g_drv.cuMemcpyHtoD(entry.d_pairs, h_pairs, pairs_b) != 0
+        || g_drv.cuMemcpyHtoD(entry.d_prims, h_prims, prims_b) != 0
+        || g_drv.cuMemcpyHtoD(entry.d_hcoeff, h_hcoeff, hc_b) != 0
+        || g_drv.cuMemcpyHtoD(entry.d_hcoeff_f32, h_hcoeff_f32, hc_f32_b) != 0) {
+        free(h_hcoeff_f32);
+        entry.free_all(g_drv.cuMemFree);
+        return -5;
+    }
+    free(h_hcoeff_f32);
+    g_drv.cosx_contexts.emplace(cosx_id, entry);
+    return 0;
+#else
+    (void)memory_limit_bytes;
+    return -5;
+#endif
+}
+
+int calchem_cuda_cosx_contract(
+    uint64_t cosx_id,
+    const double* h_coords,
+    const double* h_f_in,
+    const double* h_ao_max,
+    double* h_g_out,
+    int n_pts,
+    int n_ao,
+    int n_spin,
+    double omega,
+    int has_omega,
+    double thresh
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!h_coords || !h_f_in || !h_ao_max || !h_g_out || n_pts <= 0 || n_ao <= 0 || (n_spin != 1 && n_spin != 2) || cosx_id == 0) return -1;
+#ifdef _WIN32
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.fn_cosx_contract_sp || !g_drv.fn_cosx_contract_d || !g_drv.fn_cosx_contract_f
+        || !g_drv.fn_cosx_contract_sp_pair || !g_drv.fn_cosx_contract_d_pair || !g_drv.fn_zero_doubles) return -5;
+    auto it = g_drv.cosx_contexts.find(cosx_id);
+    if (it == g_drv.cosx_contexts.end() || it->second.n_ao != n_ao) return -2;
+    CosxContextEntry& entry = it->second;
+
+    size_t coords_b = (size_t)n_pts * 3 * sizeof(double);
+    size_t spin_elems = (size_t)n_ao * (size_t)n_pts;
+    size_t fg_len = (size_t)n_spin * spin_elems;
+    size_t fg_b = fg_len * sizeof(double);
+    size_t ao_max_b = (size_t)n_ao * sizeof(double);
+
+    if (n_pts > entry.ws_pts_cap || fg_len > entry.ws_fg_cap_elems) {
+        int new_pts_cap = (n_pts > entry.ws_pts_cap) ? n_pts : entry.ws_pts_cap;
+        size_t new_fg_cap = (fg_len > entry.ws_fg_cap_elems) ? fg_len : entry.ws_fg_cap_elems;
+        size_t alloc_coords_b = (size_t)new_pts_cap * 3 * sizeof(double);
+        size_t alloc_fg_b = new_fg_cap * sizeof(double);
+        size_t new_ws_b = alloc_coords_b + 2 * alloc_fg_b + ao_max_b;
+        int budget_err = -3;
+        if (!g_drv.check_budget_for_replace(new_ws_b, entry.ws_bytes, entry.memory_limit_bytes, &budget_err)) {
+            return budget_err;
+        }
+        entry.free_ws(g_drv.cuMemFree);
+        if (g_drv.cuMemAlloc(&entry.d_coords, alloc_coords_b) != 0
+            || g_drv.cuMemAlloc(&entry.d_f, alloc_fg_b) != 0
+            || g_drv.cuMemAlloc(&entry.d_g, alloc_fg_b) != 0
+            || g_drv.cuMemAlloc(&entry.d_ao_max, ao_max_b) != 0) {
+            entry.free_ws(g_drv.cuMemFree);
+            return -3;
+        }
+        entry.ws_pts_cap = new_pts_cap;
+        entry.ws_fg_cap_elems = new_fg_cap;
+        entry.ws_bytes = new_ws_b;
+    }
+
+    if (g_drv.cuMemcpyHtoD(entry.d_coords, h_coords, coords_b) != 0
+        || g_drv.cuMemcpyHtoD(entry.d_f, h_f_in, fg_b) != 0
+        || g_drv.cuMemcpyHtoD(entry.d_ao_max, h_ao_max, ao_max_b) != 0) {
+        return -5;
+    }
+
+    const unsigned int z_block = 256;
+    unsigned int z_grid = (unsigned int)((fg_len + z_block - 1) / z_block);
+    void* z_params[2] = { &entry.d_g, &fg_len };
+    if (g_drv.cuLaunchKernel(g_drv.fn_zero_doubles, z_grid, 1, 1, z_block, 1, 1, 0, nullptr, z_params, nullptr) != 0) {
+        return -5;
+    }
+
+    struct CosxBucketSpec { void* fn; int offset; int count; };
+    if (n_spin == 1) {
+        CosxBucketSpec specs[3] = {
+            { g_drv.fn_cosx_contract_sp, 0, entry.n_sp },
+            { g_drv.fn_cosx_contract_d,  entry.n_sp, entry.n_d },
+            { g_drv.fn_cosx_contract_f,  entry.n_sp + entry.n_d, entry.n_f }
+        };
+        for (int bi = 0; bi < 3; ++bi) {
+            if (specs[bi].count <= 0) continue;
+            int pair_off = specs[bi].offset;
+            int bkt_cnt = specs[bi].count;
+            void* params[17] = {
+                (void*)&entry.d_pairs, (void*)&entry.d_prims, (void*)&entry.d_hcoeff, (void*)&entry.d_hcoeff_f32,
+                &entry.d_coords, &entry.d_f, &entry.d_ao_max, &entry.d_g, &g_drv.d_boys_f64, &g_drv.d_boys_f32,
+                &pair_off, &bkt_cnt, &n_pts, &n_ao, &omega, &has_omega, &thresh
+            };
+            if (g_drv.cuLaunchKernel(specs[bi].fn, (unsigned int)bkt_cnt, 1, 1, 256, 1, 1, 0, nullptr, params, nullptr) != 0) {
+                return -5;
+            }
+        }
+    } else {
+        CosxBucketSpec specs[2] = {
+            { g_drv.fn_cosx_contract_sp_pair, 0, entry.n_sp },
+            { g_drv.fn_cosx_contract_d_pair,  entry.n_sp, entry.n_d }
+        };
+        for (int bi = 0; bi < 2; ++bi) {
+            if (specs[bi].count <= 0) continue;
+            int pair_off = specs[bi].offset;
+            int bkt_cnt = specs[bi].count;
+            void* params[17] = {
+                (void*)&entry.d_pairs, (void*)&entry.d_prims, (void*)&entry.d_hcoeff, (void*)&entry.d_hcoeff_f32,
+                &entry.d_coords, &entry.d_f, &entry.d_ao_max, &entry.d_g, &g_drv.d_boys_f64, &g_drv.d_boys_f32,
+                &pair_off, &bkt_cnt, &n_pts, &n_ao, &omega, &has_omega, &thresh
+            };
+            if (g_drv.cuLaunchKernel(specs[bi].fn, (unsigned int)bkt_cnt, 1, 1, 256, 1, 1, 0, nullptr, params, nullptr) != 0) {
+                return -5;
+            }
+        }
+        if (entry.n_f > 0) {
+            int pair_off = entry.n_sp + entry.n_d;
+            int bkt_cnt = entry.n_f;
+            size_t spin_bytes = spin_elems * sizeof(double);
+            for (int sp_idx = 0; sp_idx < 2; ++sp_idx) {
+                uint64_t f_ptr = entry.d_f + (size_t)sp_idx * spin_bytes;
+                uint64_t g_ptr = entry.d_g + (size_t)sp_idx * spin_bytes;
+                void* params[17] = {
+                    (void*)&entry.d_pairs, (void*)&entry.d_prims, (void*)&entry.d_hcoeff, (void*)&entry.d_hcoeff_f32,
+                    &entry.d_coords, &f_ptr, &entry.d_ao_max, &g_ptr, &g_drv.d_boys_f64, &g_drv.d_boys_f32,
+                    &pair_off, &bkt_cnt, &n_pts, &n_ao, &omega, &has_omega, &thresh
+                };
+                if (g_drv.cuLaunchKernel(g_drv.fn_cosx_contract_f, (unsigned int)bkt_cnt, 1, 1, 256, 1, 1, 0, nullptr, params, nullptr) != 0) {
+                    return -5;
+                }
+            }
+        }
+    }
+    if (g_drv.cuCtxSynchronize() != 0) {
+        return -5;
+    }
+    return (g_drv.cuMemcpyDtoH(h_g_out, entry.d_g, fg_b) == 0) ? 0 : -5;
+#else
+    (void)omega; (void)has_omega; (void)thresh;
+    return -5;
+#endif
+}
+
+int calchem_cuda_cosx_release(uint64_t cosx_id) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+#ifdef _WIN32
+    if (cosx_id != 0) {
+        auto it = g_drv.cosx_contexts.find(cosx_id);
+        if (it != g_drv.cosx_contexts.end()) {
+            it->second.free_all(g_drv.cuMemFree);
+            g_drv.cosx_contexts.erase(it);
+        }
+    }
+    return 0;
+#else
+    (void)cosx_id;
+    return 0;
 #endif
 }
 

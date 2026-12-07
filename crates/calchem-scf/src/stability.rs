@@ -500,6 +500,8 @@ mod tests {
         let half_p: Vec<f64> = rhf_wf.density_alpha.iter().map(|&v| 0.5 * v).collect();
         let rhf_as_uhf = UhfWavefunction {
             density_fitting: false,
+            use_cosx: false,
+            cosx_grid: Default::default(),
             converged: true,
             iterations: rhf_wf.iterations,
             total_energy_hartree: rhf_wf.total_energy_hartree,

@@ -172,7 +172,9 @@ pub fn rks_with_grid_and_guess(
     let d_1e = t_start.elapsed();
 
     let t_b0 = Instant::now();
-    let fock_builder = RksFockBuilder::with_jfit_basis(
+    let need_exx = xc.exact_exchange_fraction().abs() >= 1e-15 || xc.range_separated_params().is_some();
+    let cosx_engine = crate::build_cosx_stages_if_needed(mol, basis, opts, need_exx)?;
+    let fock_builder = RksFockBuilder::with_jfit_and_cosx_stages(
         mol,
         basis,
         use_direct,
@@ -180,6 +182,7 @@ pub fn rks_with_grid_and_guess(
         opts.use_gpu,
         xc.range_separated_params(),
         opts.jfit_basis,
+        cosx_engine,
     )?;
     let d_builder = t_b0.elapsed();
     let t_vxc_init = Instant::now();
@@ -281,7 +284,7 @@ pub fn rks_with_grid_and_guess(
         d_2e += t_2e0.elapsed();
 
         let in_tight_now = acc.in_tight_pass();
-        if was_coarse && in_tight_now && coarse_mg.is_some() {
+        if was_coarse && in_tight_now && (coarse_mg.is_some() || opts.use_cosx) {
             diis = DiisState::from_scf_options(opts);
             diis_pushed = 0;
         }
@@ -371,7 +374,8 @@ pub fn rks_with_grid_and_guess(
         p = p_new;
         e_prev = e_tot;
 
-        let grad_tol = (opts.conv_density * 100.0).max(1e-6);
+        let comm_scale = ((n as f64) / 25.0).sqrt().max(1.0);
+        let grad_tol = (opts.conv_density * 100.0).max(1e-6) * comm_scale;
         let e_plateau = (1e-11 * (e_tot.abs() / 100.0).max(1.0)).max(opts.conv_energy * 0.1);
         let d_plateau = (opts.conv_density * 0.5)
             .max(1e-10)
@@ -415,7 +419,8 @@ pub fn rks_with_grid_and_guess(
     );
     let mut final_p = p.clone();
     let fp_density_tol = opts.conv_density;
-    let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6);
+    let comm_scale = ((n as f64) / 25.0).sqrt().max(1.0);
+    let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6) * comm_scale;
 
     let comm_0 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
     let comm_norm_0 = frobenius_norm(&comm_0);
@@ -576,6 +581,8 @@ pub fn rks_with_grid_and_guess(
 
     Ok(ScfWavefunction {
         density_fitting: opts.density_fitting,
+        use_cosx: opts.use_cosx,
+        cosx_grid: opts.cosx_grid,
         converged,
         iterations: used_iter,
         total_energy_hartree: e_tot_final,

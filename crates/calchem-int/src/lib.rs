@@ -1,4 +1,5 @@
 pub mod boys;
+pub mod cosx;
 pub mod density_fitting;
 pub mod direct_fock;
 pub mod ecp;
@@ -14,6 +15,7 @@ use rayon::prelude::*;
 
 pub use boys::{boys, boys_batch, erf_approx};
 pub use calchem_cuda::is_cuda_available;
+pub use cosx::{eval_3c1e_shell_pair, eval_md_r0, hermite_tuv_idx, n_hermite_terms, CosxEngine, CosxGridPoint};
 pub use density_fitting::{
     compute_2center_coulomb_metric, eri_2center_primitive, eri_3center_primitive,
     invert_coulomb_metric, shell_2center_block, shell_3center_block, AuxiliaryBasisSet,

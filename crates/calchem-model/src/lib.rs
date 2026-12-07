@@ -262,6 +262,36 @@ pub enum JFitBasis {
     Def2UpToF,
 }
 
+/// Quadrature grid density for semi-numerical Chain-of-Spheres Exchange (COSX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CosxGridLevel {
+    Coarse,
+    #[default]
+    Medium,
+    Tight,
+}
+
+impl CosxGridLevel {
+    pub fn from_name(name: &str) -> Result<Self, CalcError> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "coarse" | "1" => Ok(Self::Coarse),
+            "medium" | "2" => Ok(Self::Medium),
+            "tight" | "fine" | "3" => Ok(Self::Tight),
+            other => Err(CalcError::UnsupportedMethod(format!(
+                "Unknown COSX grid level '{other}'; expected coarse, medium, or tight"
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Coarse => "coarse",
+            Self::Medium => "medium",
+            Self::Tight => "tight",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScfOptions {
     pub max_iter: usize,
@@ -286,6 +316,12 @@ pub struct ScfOptions {
     /// Use pure spherical harmonic (5D / 7F) AO subspace instead of Cartesian (6D / 10F).
     #[serde(default)]
     pub spherical: bool,
+    /// Opt-in semi-numerical Chain-of-Spheres Exchange (COSX); combines with `--rij` for RIJCOSX.
+    #[serde(default)]
+    pub use_cosx: bool,
+    /// Quadrature grid density for COSX exchange evaluation.
+    #[serde(default)]
+    pub cosx_grid: CosxGridLevel,
 }
 
 impl Default for ScfOptions {
@@ -305,6 +341,8 @@ impl Default for ScfOptions {
             diis_dir: None,
             jfit_basis: JFitBasis::Auto,
             spherical: false,
+            use_cosx: false,
+            cosx_grid: CosxGridLevel::Medium,
         }
     }
 }
@@ -332,6 +370,12 @@ pub struct ScfWavefunction {
     /// Coulomb approximation provenance: required by downstream energy derivatives/response.
     #[serde(default)]
     pub density_fitting: bool,
+    /// Exchange approximation provenance: whether COSX was used during SCF.
+    #[serde(default)]
+    pub use_cosx: bool,
+    /// COSX quadrature grid density used during SCF (meaningful when `use_cosx` is true).
+    #[serde(default)]
+    pub cosx_grid: CosxGridLevel,
     pub converged: bool,
     pub iterations: usize,
     pub total_energy_hartree: f64,
@@ -363,6 +407,10 @@ pub struct ScfWavefunction {
 pub struct UhfWavefunction {
     #[serde(default)]
     pub density_fitting: bool,
+    #[serde(default)]
+    pub use_cosx: bool,
+    #[serde(default)]
+    pub cosx_grid: CosxGridLevel,
     pub converged: bool,
     pub iterations: usize,
     pub total_energy_hartree: f64,

@@ -1,7 +1,7 @@
 use calchem_basis::BasisSet;
 use calchem_int::{
     compute_eri, compute_eri_with_omega, compute_sparse_eri, compute_sparse_eri_with_omega,
-    DirectFockEngine, IntegralOptions, RiJEngine, SparseSymmetricEri,
+    CosxEngine, DirectFockEngine, IntegralOptions, RiJEngine, SparseSymmetricEri,
 };
 use calchem_model::{CalcError, Molecule};
 use calchem_tensor::{rms_diff, Matrix2D, Tensor4D};
@@ -16,7 +16,7 @@ pub fn resolve_tight_base(conv_density: f64) -> f64 {
     {
         return val;
     }
-    (conv_density * 1e-3).clamp(1e-12, 1e-11)
+    (conv_density * 1e-3).clamp(1e-13, 1e-11)
 }
 
 /// Resolves the coarse Stage-0 Direct ERI screening base threshold.
@@ -38,21 +38,39 @@ fn direct_k_thresh_with_base(base: f64, scale: f64) -> f64 {
     base / scale.abs().max(0.05)
 }
 
+/// Holds the target COSX engine alongside an optional coarse Stage-0 engine for multi-grid SCF.
+#[derive(Clone)]
+pub struct CosxStageEngines {
+    pub target: Arc<CosxEngine>,
+    pub coarse: Option<Arc<CosxEngine>>,
+}
+
+impl CosxStageEngines {
+    #[inline]
+    fn select(&self, use_coarse: bool) -> &Arc<CosxEngine> {
+        if use_coarse {
+            self.coarse.as_ref().unwrap_or(&self.target)
+        } else {
+            &self.target
+        }
+    }
+}
+
 /// Fock matrix builder supporting Stored-ERI (for small molecules), Direct SCF (for large molecules),
 /// and Density Fitting (RI-J) for accelerated O(N^3) Coulomb evaluation, with full native support
 /// for range-separated hybrid exchange (CAM-B3LYP, wB97X-D).
 #[derive(Clone)]
 pub enum RksFockBuilder {
     Stored(SparseSymmetricEri, Option<SparseSymmetricEri>),
-    Direct(DirectFockEngine),
-    DensityFitting(Arc<RiJEngine>, Arc<OnceLock<DirectFockEngine>>),
+    Direct(DirectFockEngine, Option<CosxStageEngines>),
+    DensityFitting(Arc<RiJEngine>, Arc<OnceLock<DirectFockEngine>>, Option<CosxStageEngines>),
 }
 
 impl RksFockBuilder {
     #[allow(dead_code)]
     pub(crate) fn new(basis: &BasisSet, use_direct: bool) -> Self {
         if use_direct {
-            Self::Direct(DirectFockEngine::new(basis, 1e-11))
+            Self::Direct(DirectFockEngine::new(basis, 1e-11), None)
         } else {
             Self::Stored(compute_sparse_eri(basis), None)
         }
@@ -66,18 +84,72 @@ impl RksFockBuilder {
         use_gpu: bool,
         range_sep: Option<(f64, f64, f64)>,
     ) -> Result<Self, CalcError> {
-        Self::with_jfit_basis(mol,basis,use_direct,use_df,use_gpu,range_sep,calchem_model::JFitBasis::Auto)
+        Self::with_jfit_and_cosx(
+            mol,
+            basis,
+            use_direct,
+            use_df,
+            use_gpu,
+            range_sep,
+            calchem_model::JFitBasis::Auto,
+            None,
+        )
     }
 
     pub fn with_jfit_basis(mol: &Molecule, basis: &BasisSet, use_direct: bool, use_df: bool, use_gpu: bool, range_sep: Option<(f64,f64,f64)>, jfit: calchem_model::JFitBasis) -> Result<Self, CalcError> {
+        Self::with_jfit_and_cosx(mol, basis, use_direct, use_df, use_gpu, range_sep, jfit, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_jfit_and_cosx(
+        mol: &Molecule,
+        basis: &BasisSet,
+        use_direct: bool,
+        use_df: bool,
+        use_gpu: bool,
+        range_sep: Option<(f64, f64, f64)>,
+        jfit: calchem_model::JFitBasis,
+        cosx: Option<Arc<CosxEngine>>,
+    ) -> Result<Self, CalcError> {
+        Self::with_jfit_and_cosx_stages(
+            mol,
+            basis,
+            use_direct,
+            use_df,
+            use_gpu,
+            range_sep,
+            jfit,
+            cosx.map(|target| CosxStageEngines { target, coarse: None }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_jfit_and_cosx_stages(
+        mol: &Molecule,
+        basis: &BasisSet,
+        use_direct: bool,
+        use_df: bool,
+        use_gpu: bool,
+        range_sep: Option<(f64, f64, f64)>,
+        jfit: calchem_model::JFitBasis,
+        cosx: Option<CosxStageEngines>,
+    ) -> Result<Self, CalcError> {
         if use_df {
-            let rij = RiJEngine::with_basis(mol,basis,use_gpu,jfit)?;
+            let rij = RiJEngine::with_basis(mol, basis, use_gpu, jfit)?;
             let rij = Arc::new(rij);
             let engine = Arc::new(OnceLock::new());
-            Ok(Self::DensityFitting(rij, engine))
+            Ok(Self::DensityFitting(rij, engine, cosx))
         } else if use_direct {
-            Ok(Self::Direct(DirectFockEngine::new_with_gpu(basis, 1e-12, use_gpu)))
+            Ok(Self::Direct(
+                DirectFockEngine::new_with_gpu(basis, 1e-12, use_gpu),
+                cosx,
+            ))
         } else {
+            if cosx.is_some() {
+                return Err(CalcError::UnsupportedMethod(
+                    "COSX cannot be used with stored ERIs".into(),
+                ));
+            }
             let eri = compute_sparse_eri(basis);
             let lr_eri = if let Some((_, _, omega)) = range_sep {
                 Some(compute_sparse_eri_with_omega(
@@ -110,6 +182,18 @@ impl RksFockBuilder {
         range_sep: Option<(f64, f64, f64)>,
         base_thresh: f64,
     ) -> Matrix2D {
+        self.build_2e_with_thresh_stage(basis, p, exx, range_sep, base_thresh, false)
+    }
+
+    pub(crate) fn build_2e_with_thresh_stage(
+        &self,
+        basis: &BasisSet,
+        p: &Matrix2D,
+        exx: f64,
+        range_sep: Option<(f64, f64, f64)>,
+        base_thresh: f64,
+        use_coarse_cosx: bool,
+    ) -> Matrix2D {
         let n = p.rows;
         match self {
             Self::Stored(eri, ref lr_eri) => {
@@ -136,7 +220,50 @@ impl RksFockBuilder {
                     }
                 }
             }
-            Self::Direct(engine) => {
+            Self::Direct(engine, Some(cosx_stages)) => {
+                let cosx = cosx_stages.select(use_coarse_cosx);
+                let mut data = engine.build_rks(basis, &p.data, 0.0, base_thresh);
+                if let Some((alpha, beta, omega)) = range_sep {
+                    if alpha.abs() >= 1e-15 {
+                        let k_std = cosx.build_k(
+                            &p.data,
+                            None,
+                            direct_k_thresh_with_base(base_thresh, alpha),
+                        );
+                        let half_alpha = 0.5 * alpha;
+                        for i in 0..n * n {
+                            data[i] -= half_alpha * k_std[i];
+                        }
+                    }
+                    if beta.abs() >= 1e-15 {
+                        let k_lr = cosx.build_k(
+                            &p.data,
+                            Some(omega),
+                            direct_k_thresh_with_base(base_thresh, beta),
+                        );
+                        let half_beta = 0.5 * beta;
+                        for i in 0..n * n {
+                            data[i] -= half_beta * k_lr[i];
+                        }
+                    }
+                } else if exx.abs() >= 1e-15 {
+                    let k_std = cosx.build_k(
+                        &p.data,
+                        None,
+                        direct_k_thresh_with_base(base_thresh, exx),
+                    );
+                    let half_exx = 0.5 * exx;
+                    for i in 0..n * n {
+                        data[i] -= half_exx * k_std[i];
+                    }
+                }
+                Matrix2D {
+                    rows: n,
+                    cols: n,
+                    data,
+                }
+            }
+            Self::Direct(engine, None) => {
                 if let Some((alpha, beta, omega)) = range_sep {
                     let mut data = engine.build_rks(basis, &p.data, alpha, base_thresh);
                     let workers = engine.determine_worker_count(false, None);
@@ -165,7 +292,7 @@ impl RksFockBuilder {
                     }
                 }
             }
-            Self::DensityFitting(rij, _) => {
+            Self::DensityFitting(rij, _, _) => {
                 let mut g = rij.build_coulomb(basis, p);
                 if let Some(k_w) = self.build_df_k_weighted(basis, p, exx, range_sep, base_thresh)
                 {
@@ -178,7 +305,7 @@ impl RksFockBuilder {
         }
     }
 
-    /// Computes only the EXX-weighted Direct-K matrix (`0.5 * exx * K[P]`, or
+    /// Computes only the EXX-weighted Direct-K (or COSX-K) matrix (`0.5 * exx * K[P]`, or
     /// `0.5 * alpha * K_std[P] + 0.5 * beta * K_lr[P]`) for `DensityFitting` builders.
     /// Returns `None` for pure DFT (`exx == 0` and `range_sep.is_none()`) or non-DF builders.
     pub fn build_df_k_weighted(
@@ -189,10 +316,72 @@ impl RksFockBuilder {
         range_sep: Option<(f64, f64, f64)>,
         base_thresh: f64,
     ) -> Option<Matrix2D> {
-        let Self::DensityFitting(rij, engine_lock) = self else {
+        self.build_df_k_weighted_stage(basis, p, exx, range_sep, base_thresh, false)
+    }
+
+    pub(crate) fn build_df_k_weighted_stage(
+        &self,
+        basis: &BasisSet,
+        p: &Matrix2D,
+        exx: f64,
+        range_sep: Option<(f64, f64, f64)>,
+        base_thresh: f64,
+        use_coarse_cosx: bool,
+    ) -> Option<Matrix2D> {
+        let Self::DensityFitting(rij, engine_lock, cosx_opt) = self else {
             return None;
         };
         let n = p.rows;
+        if let Some(cosx_stages) = cosx_opt {
+            let cosx = cosx_stages.select(use_coarse_cosx);
+            if let Some((alpha, beta, omega)) = range_sep {
+                let mut k_weighted = vec![0.0f64; n * n];
+                if alpha.abs() >= 1e-15 {
+                    let k_std = cosx.build_k(
+                        &p.data,
+                        None,
+                        direct_k_thresh_with_base(base_thresh, alpha),
+                    );
+                    let half_alpha = 0.5 * alpha;
+                    for i in 0..n * n {
+                        k_weighted[i] += half_alpha * k_std[i];
+                    }
+                }
+                if beta.abs() >= 1e-15 {
+                    let k_lr = cosx.build_k(
+                        &p.data,
+                        Some(omega),
+                        direct_k_thresh_with_base(base_thresh, beta),
+                    );
+                    let half_beta = 0.5 * beta;
+                    for i in 0..n * n {
+                        k_weighted[i] += half_beta * k_lr[i];
+                    }
+                }
+                return Some(Matrix2D {
+                    rows: n,
+                    cols: n,
+                    data: k_weighted,
+                });
+            } else if exx.abs() < 1e-15 {
+                return None;
+            } else {
+                let mut k_std = cosx.build_k(
+                    &p.data,
+                    None,
+                    direct_k_thresh_with_base(base_thresh, exx),
+                );
+                let half_exx = 0.5 * exx;
+                for val in &mut k_std {
+                    *val *= half_exx;
+                }
+                return Some(Matrix2D {
+                    rows: n,
+                    cols: n,
+                    data: k_std,
+                });
+            }
+        }
         if let Some((alpha, beta, omega)) = range_sep {
             let engine = engine_lock
                 .get_or_init(|| DirectFockEngine::new_with_gpu(basis, 1e-11, rij.use_gpu));
@@ -285,17 +474,33 @@ impl RksFockBuilder {
     pub fn telemetry(&self) -> (usize, usize, usize) {
         use std::sync::atomic::Ordering;
         match self {
-            Self::Direct(engine) => (
-                engine.gpu_kernel_invocations.load(Ordering::Relaxed),
-                engine.gpu_fallback_invocations.load(Ordering::Relaxed),
-                0,
-            ),
-            Self::DensityFitting(rij, engine_lock) => {
+            Self::Direct(engine, cosx_opt) => {
+                let mut k = engine.gpu_kernel_invocations.load(Ordering::Relaxed);
+                let mut fb = engine.gpu_fallback_invocations.load(Ordering::Relaxed);
+                if let Some(cosx) = cosx_opt {
+                    k += cosx.target.gpu_kernel_invocations();
+                    fb += cosx.target.gpu_fallback_invocations();
+                    if let Some(ref c) = cosx.coarse {
+                        k += c.gpu_kernel_invocations();
+                        fb += c.gpu_fallback_invocations();
+                    }
+                }
+                (k, fb, 0)
+            }
+            Self::DensityFitting(rij, engine_lock, cosx_opt) => {
                 let mut k = rij.gpu_kernel_invocations.load(Ordering::Relaxed);
                 let mut fb = rij.gpu_fallback_invocations.load(Ordering::Relaxed);
                 if let Some(engine) = engine_lock.get() {
                     k += engine.gpu_kernel_invocations.load(Ordering::Relaxed);
                     fb += engine.gpu_fallback_invocations.load(Ordering::Relaxed);
+                }
+                if let Some(cosx) = cosx_opt {
+                    k += cosx.target.gpu_kernel_invocations();
+                    fb += cosx.target.gpu_fallback_invocations();
+                    if let Some(ref c) = cosx.coarse {
+                        k += c.gpu_kernel_invocations();
+                        fb += c.gpu_fallback_invocations();
+                    }
                 }
                 (k, fb, rij.metric_truncated_modes)
             }
@@ -305,19 +510,19 @@ impl RksFockBuilder {
 }
 
 /// Open-shell Fock matrix builder supporting Stored-ERI (Tensor4D), Direct SCF,
-/// and Density Fitting (RI-J) with range-separated hybrid exchange.
+/// Density Fitting (RI-J), and COSX semi-numerical exchange.
 #[derive(Clone)]
 pub enum UksFockBuilder {
     Stored(Tensor4D, Option<Tensor4D>),
-    Direct(DirectFockEngine),
-    DensityFitting(Arc<RiJEngine>, Arc<OnceLock<DirectFockEngine>>),
+    Direct(DirectFockEngine, Option<CosxStageEngines>),
+    DensityFitting(Arc<RiJEngine>, Arc<OnceLock<DirectFockEngine>>, Option<CosxStageEngines>),
 }
 
 impl UksFockBuilder {
     #[allow(dead_code)]
     pub(crate) fn new(basis: &BasisSet, use_direct: bool) -> Self {
         if use_direct {
-            Self::Direct(DirectFockEngine::new(basis, 1e-11))
+            Self::Direct(DirectFockEngine::new(basis, 1e-11), None)
         } else {
             Self::Stored(compute_eri(basis), None)
         }
@@ -331,18 +536,72 @@ impl UksFockBuilder {
         use_gpu: bool,
         range_sep: Option<(f64, f64, f64)>,
     ) -> Result<Self, CalcError> {
-        Self::with_jfit_basis(mol,basis,use_direct,use_df,use_gpu,range_sep,calchem_model::JFitBasis::Auto)
+        Self::with_jfit_and_cosx(
+            mol,
+            basis,
+            use_direct,
+            use_df,
+            use_gpu,
+            range_sep,
+            calchem_model::JFitBasis::Auto,
+            None,
+        )
     }
 
     pub fn with_jfit_basis(mol: &Molecule, basis: &BasisSet, use_direct: bool, use_df: bool, use_gpu: bool, range_sep: Option<(f64,f64,f64)>, jfit: calchem_model::JFitBasis) -> Result<Self, CalcError> {
+        Self::with_jfit_and_cosx(mol, basis, use_direct, use_df, use_gpu, range_sep, jfit, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_jfit_and_cosx(
+        mol: &Molecule,
+        basis: &BasisSet,
+        use_direct: bool,
+        use_df: bool,
+        use_gpu: bool,
+        range_sep: Option<(f64, f64, f64)>,
+        jfit: calchem_model::JFitBasis,
+        cosx: Option<Arc<CosxEngine>>,
+    ) -> Result<Self, CalcError> {
+        Self::with_jfit_and_cosx_stages(
+            mol,
+            basis,
+            use_direct,
+            use_df,
+            use_gpu,
+            range_sep,
+            jfit,
+            cosx.map(|target| CosxStageEngines { target, coarse: None }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_jfit_and_cosx_stages(
+        mol: &Molecule,
+        basis: &BasisSet,
+        use_direct: bool,
+        use_df: bool,
+        use_gpu: bool,
+        range_sep: Option<(f64, f64, f64)>,
+        jfit: calchem_model::JFitBasis,
+        cosx: Option<CosxStageEngines>,
+    ) -> Result<Self, CalcError> {
         if use_df {
-            let rij = RiJEngine::with_basis(mol,basis,use_gpu,jfit)?;
+            let rij = RiJEngine::with_basis(mol, basis, use_gpu, jfit)?;
             let rij = Arc::new(rij);
             let engine = Arc::new(OnceLock::new());
-            Ok(Self::DensityFitting(rij, engine))
+            Ok(Self::DensityFitting(rij, engine, cosx))
         } else if use_direct {
-            Ok(Self::Direct(DirectFockEngine::new_with_gpu(basis, 1e-12, use_gpu)))
+            Ok(Self::Direct(
+                DirectFockEngine::new_with_gpu(basis, 1e-12, use_gpu),
+                cosx,
+            ))
         } else {
+            if cosx.is_some() {
+                return Err(CalcError::UnsupportedMethod(
+                    "COSX cannot be used with stored ERIs".into(),
+                ));
+            }
             let eri = compute_eri(basis);
             let lr_eri = if let Some((_, _, omega)) = range_sep {
                 Some(compute_eri_with_omega(
@@ -383,6 +642,20 @@ impl UksFockBuilder {
         exx_fraction: f64,
         range_sep: Option<(f64, f64, f64)>,
         base_thresh: f64,
+    ) -> (Matrix2D, Matrix2D) {
+        self.build_2e_with_thresh_stage(basis, pa, pb, exx_fraction, range_sep, base_thresh, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_2e_with_thresh_stage(
+        &self,
+        basis: &BasisSet,
+        pa: &Matrix2D,
+        pb: &Matrix2D,
+        exx_fraction: f64,
+        range_sep: Option<(f64, f64, f64)>,
+        base_thresh: f64,
+        use_coarse_cosx: bool,
     ) -> (Matrix2D, Matrix2D) {
         let n = pa.rows;
         match self {
@@ -458,7 +731,43 @@ impl UksFockBuilder {
                 }
                 (ga, gb)
             }
-            Self::Direct(engine) => {
+            Self::Direct(engine, Some(cosx_stages)) => {
+                let cosx = cosx_stages.select(use_coarse_cosx);
+                let (mut da, mut db) = engine.build_uks(basis, &pa.data, &pb.data, 0.0, base_thresh);
+                if let Some((alpha, beta, omega)) = range_sep {
+                    if alpha.abs() >= 1e-15 {
+                        let t_a = direct_k_thresh_with_base(base_thresh, alpha);
+                        let ka = cosx.build_k(&pa.data, None, t_a);
+                        let kb = cosx.build_k(&pb.data, None, t_a);
+                        for i in 0..n * n {
+                            da[i] -= alpha * ka[i];
+                            db[i] -= alpha * kb[i];
+                        }
+                    }
+                    if beta.abs() >= 1e-15 {
+                        let t_b = direct_k_thresh_with_base(base_thresh, beta);
+                        let ka = cosx.build_k(&pa.data, Some(omega), t_b);
+                        let kb = cosx.build_k(&pb.data, Some(omega), t_b);
+                        for i in 0..n * n {
+                            da[i] -= beta * ka[i];
+                            db[i] -= beta * kb[i];
+                        }
+                    }
+                } else if exx_fraction.abs() >= 1e-15 {
+                    let t_e = direct_k_thresh_with_base(base_thresh, exx_fraction);
+                    let ka = cosx.build_k(&pa.data, None, t_e);
+                    let kb = cosx.build_k(&pb.data, None, t_e);
+                    for i in 0..n * n {
+                        da[i] -= exx_fraction * ka[i];
+                        db[i] -= exx_fraction * kb[i];
+                    }
+                }
+                (
+                    Matrix2D { rows: n, cols: n, data: da },
+                    Matrix2D { rows: n, cols: n, data: db },
+                )
+            }
+            Self::Direct(engine, None) => {
                 if let Some((alpha, beta, omega)) = range_sep {
                     let (mut da, mut db) =
                         engine.build_uks(basis, &pa.data, &pb.data, alpha, base_thresh);
@@ -505,7 +814,7 @@ impl UksFockBuilder {
                     )
                 }
             }
-            Self::DensityFitting(rij, _) => {
+            Self::DensityFitting(rij, _, _) => {
                 let mut p_tot = Matrix2D::zeros(n, n);
                 for i in 0..n * n {
                     p_tot.data[i] = pa.data[i] + pb.data[i];
@@ -540,10 +849,64 @@ impl UksFockBuilder {
         range_sep: Option<(f64, f64, f64)>,
         base_thresh: f64,
     ) -> Option<(Matrix2D, Matrix2D)> {
-        let Self::DensityFitting(rij, engine_lock) = self else {
+        self.build_df_k_weighted_stage(basis, pa, pb, exx_fraction, range_sep, base_thresh, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_df_k_weighted_stage(
+        &self,
+        basis: &BasisSet,
+        pa: &Matrix2D,
+        pb: &Matrix2D,
+        exx_fraction: f64,
+        range_sep: Option<(f64, f64, f64)>,
+        base_thresh: f64,
+        use_coarse_cosx: bool,
+    ) -> Option<(Matrix2D, Matrix2D)> {
+        let Self::DensityFitting(rij, engine_lock, cosx_opt) = self else {
             return None;
         };
         let n = pa.rows;
+        if let Some(cosx_stages) = cosx_opt {
+            let cosx = cosx_stages.select(use_coarse_cosx);
+            if let Some((alpha, beta, omega)) = range_sep {
+                let mut ka_w = vec![0.0f64; n * n];
+                let mut kb_w = vec![0.0f64; n * n];
+                if alpha.abs() >= 1e-15 {
+                    let t_a = direct_k_thresh_with_base(base_thresh, alpha);
+                    let (ka, kb) = cosx.build_k_pair(&pa.data, &pb.data, None, t_a);
+                    for i in 0..n * n {
+                        ka_w[i] += alpha * ka[i];
+                        kb_w[i] += alpha * kb[i];
+                    }
+                }
+                if beta.abs() >= 1e-15 {
+                    let t_b = direct_k_thresh_with_base(base_thresh, beta);
+                    let (ka, kb) = cosx.build_k_pair(&pa.data, &pb.data, Some(omega), t_b);
+                    for i in 0..n * n {
+                        ka_w[i] += beta * ka[i];
+                        kb_w[i] += beta * kb[i];
+                    }
+                }
+                return Some((
+                    Matrix2D { rows: n, cols: n, data: ka_w },
+                    Matrix2D { rows: n, cols: n, data: kb_w },
+                ));
+            } else if exx_fraction.abs() < 1e-15 {
+                return None;
+            } else {
+                let t_exx = direct_k_thresh_with_base(base_thresh, exx_fraction);
+                let (mut ka, mut kb) = cosx.build_k_pair(&pa.data, &pb.data, None, t_exx);
+                for i in 0..n * n {
+                    ka[i] *= exx_fraction;
+                    kb[i] *= exx_fraction;
+                }
+                return Some((
+                    Matrix2D { rows: n, cols: n, data: ka },
+                    Matrix2D { rows: n, cols: n, data: kb },
+                ));
+            }
+        }
         if let Some((alpha, beta, omega)) = range_sep {
             let engine = engine_lock
                 .get_or_init(|| DirectFockEngine::new_with_gpu(basis, 1e-11, rij.use_gpu));
@@ -629,17 +992,33 @@ impl UksFockBuilder {
     pub fn telemetry(&self) -> (usize, usize, usize) {
         use std::sync::atomic::Ordering;
         match self {
-            Self::Direct(engine) => (
-                engine.gpu_kernel_invocations.load(Ordering::Relaxed),
-                engine.gpu_fallback_invocations.load(Ordering::Relaxed),
-                0,
-            ),
-            Self::DensityFitting(rij, engine_lock) => {
+            Self::Direct(engine, cosx_opt) => {
+                let mut k = engine.gpu_kernel_invocations.load(Ordering::Relaxed);
+                let mut fb = engine.gpu_fallback_invocations.load(Ordering::Relaxed);
+                if let Some(cosx) = cosx_opt {
+                    k += cosx.target.gpu_kernel_invocations();
+                    fb += cosx.target.gpu_fallback_invocations();
+                    if let Some(ref c) = cosx.coarse {
+                        k += c.gpu_kernel_invocations();
+                        fb += c.gpu_fallback_invocations();
+                    }
+                }
+                (k, fb, 0)
+            }
+            Self::DensityFitting(rij, engine_lock, cosx_opt) => {
                 let mut k = rij.gpu_kernel_invocations.load(Ordering::Relaxed);
                 let mut fb = rij.gpu_fallback_invocations.load(Ordering::Relaxed);
                 if let Some(engine) = engine_lock.get() {
                     k += engine.gpu_kernel_invocations.load(Ordering::Relaxed);
                     fb += engine.gpu_fallback_invocations.load(Ordering::Relaxed);
+                }
+                if let Some(cosx) = cosx_opt {
+                    k += cosx.target.gpu_kernel_invocations();
+                    fb += cosx.target.gpu_fallback_invocations();
+                    if let Some(ref c) = cosx.coarse {
+                        k += c.gpu_kernel_invocations();
+                        fb += c.gpu_fallback_invocations();
+                    }
                 }
                 (k, fb, rij.metric_truncated_modes)
             }
@@ -713,7 +1092,7 @@ impl RksFockAccumulator {
         last_rms_d: f64,
         prev_diis_err: f64,
     ) -> &Matrix2D {
-        if self.pass == 0 && iter >= 2 && last_rms_d < 1e-4 && prev_diis_err < 1e-3 {
+        if self.pass == 0 && iter >= 2 && last_rms_d < 3e-4 && prev_diis_err < 5e-3 {
             self.pass = 1;
             self.pending_tight_rebuild = true;
         }
@@ -751,13 +1130,19 @@ impl RksFockAccumulator {
             }
         }
 
+        let use_coarse_cosx = self.pass == 0;
         if force_full {
             match builder {
-                RksFockBuilder::DensityFitting(rij, _) => {
+                RksFockBuilder::DensityFitting(rij, _, _) => {
                     self.j_ri_cur = rij.build_coulomb(basis, p);
-                    if let Some(k_w) =
-                        builder.build_df_k_weighted(basis, p, exx, range_sep, base_thresh)
-                    {
+                    if let Some(k_w) = builder.build_df_k_weighted_stage(
+                        basis,
+                        p,
+                        exx,
+                        range_sep,
+                        base_thresh,
+                        use_coarse_cosx,
+                    ) {
                         self.k_df_cur = k_w;
                         for idx in 0..n * n {
                             self.g_2e.data[idx] =
@@ -769,7 +1154,14 @@ impl RksFockAccumulator {
                     }
                 }
                 _ => {
-                    self.g_2e = builder.build_2e_with_thresh(basis, p, exx, range_sep, base_thresh);
+                    self.g_2e = builder.build_2e_with_thresh_stage(
+                        basis,
+                        p,
+                        exx,
+                        range_sep,
+                        base_thresh,
+                        use_coarse_cosx,
+                    );
                 }
             }
             self.cum_dp_rms = 0.0;
@@ -778,7 +1170,7 @@ impl RksFockAccumulator {
             self.pending_tight_rebuild = false;
         } else if dp_max > 0.0 {
             match builder {
-                RksFockBuilder::DensityFitting(rij, _) => {
+                RksFockBuilder::DensityFitting(rij, _, _) => {
                     let j_cur = if rij.has_cached_tensor() {
                         rij.build_coulomb(basis, p)
                     } else {
@@ -788,9 +1180,14 @@ impl RksFockAccumulator {
                         }
                         self.j_ri_cur.clone()
                     };
-                    if let Some(dk) =
-                        builder.build_df_k_weighted(basis, &delta_p, exx, range_sep, base_thresh)
-                    {
+                    if let Some(dk) = builder.build_df_k_weighted_stage(
+                        basis,
+                        &delta_p,
+                        exx,
+                        range_sep,
+                        base_thresh,
+                        use_coarse_cosx,
+                    ) {
                         for idx in 0..n * n {
                             self.k_df_cur.data[idx] += dk.data[idx];
                             self.g_2e.data[idx] = j_cur.data[idx] - self.k_df_cur.data[idx];
@@ -800,8 +1197,14 @@ impl RksFockAccumulator {
                     }
                 }
                 _ => {
-                    let dg =
-                        builder.build_2e_with_thresh(basis, &delta_p, exx, range_sep, base_thresh);
+                    let dg = builder.build_2e_with_thresh_stage(
+                        basis,
+                        &delta_p,
+                        exx,
+                        range_sep,
+                        base_thresh,
+                        use_coarse_cosx,
+                    );
                     for idx in 0..n * n {
                         self.g_2e.data[idx] += dg.data[idx];
                     }
@@ -889,7 +1292,7 @@ impl UksFockAccumulator {
         last_rms_d: f64,
         prev_diis_err: f64,
     ) -> (&Matrix2D, &Matrix2D) {
-        if self.pass == 0 && iter >= 2 && last_rms_d < 1e-4 && prev_diis_err < 1e-3 {
+        if self.pass == 0 && iter >= 2 && last_rms_d < 3e-4 && prev_diis_err < 5e-3 {
             self.pass = 1;
             self.pending_tight_rebuild = true;
         }
@@ -928,21 +1331,23 @@ impl UksFockAccumulator {
             }
         }
 
+        let use_coarse_cosx = self.pass == 0;
         if force_full {
             match builder {
-                UksFockBuilder::DensityFitting(rij, _) => {
+                UksFockBuilder::DensityFitting(rij, _, _) => {
                     let mut p_tot = Matrix2D::zeros(n, n);
                     for idx in 0..n * n {
                         p_tot.data[idx] = pa.data[idx] + pb.data[idx];
                     }
                     self.j_ri_cur = rij.build_coulomb(basis, &p_tot);
-                    if let Some((ka, kb)) = builder.build_df_k_weighted(
+                    if let Some((ka, kb)) = builder.build_df_k_weighted_stage(
                         basis,
                         pa,
                         pb,
                         exx_fraction,
                         range_sep,
                         base_thresh,
+                        use_coarse_cosx,
                     ) {
                         self.ka_df_cur = ka;
                         self.kb_df_cur = kb;
@@ -959,13 +1364,14 @@ impl UksFockAccumulator {
                     }
                 }
                 _ => {
-                    let (ga, gb) = builder.build_2e_with_thresh(
+                    let (ga, gb) = builder.build_2e_with_thresh_stage(
                         basis,
                         pa,
                         pb,
                         exx_fraction,
                         range_sep,
                         base_thresh,
+                        use_coarse_cosx,
                     );
                     self.ga_cur = ga;
                     self.gb_cur = gb;
@@ -977,7 +1383,7 @@ impl UksFockAccumulator {
             self.pending_tight_rebuild = false;
         } else if dp_max > 0.0 {
             match builder {
-                UksFockBuilder::DensityFitting(rij, _) => {
+                UksFockBuilder::DensityFitting(rij, _, _) => {
                     let j_cur = if rij.has_cached_tensor() {
                         let mut p_tot = Matrix2D::zeros(n, n);
                         for idx in 0..n * n {
@@ -995,13 +1401,14 @@ impl UksFockAccumulator {
                         }
                         self.j_ri_cur.clone()
                     };
-                    if let Some((dka, dkb)) = builder.build_df_k_weighted(
+                    if let Some((dka, dkb)) = builder.build_df_k_weighted_stage(
                         basis,
                         &dpa,
                         &dpb,
                         exx_fraction,
                         range_sep,
                         base_thresh,
+                        use_coarse_cosx,
                     ) {
                         for idx in 0..n * n {
                             self.ka_df_cur.data[idx] += dka.data[idx];
@@ -1016,13 +1423,14 @@ impl UksFockAccumulator {
                     }
                 }
                 _ => {
-                    let (dga, dgb) = builder.build_2e_with_thresh(
+                    let (dga, dgb) = builder.build_2e_with_thresh_stage(
                         basis,
                         &dpa,
                         &dpb,
                         exx_fraction,
                         range_sep,
                         base_thresh,
+                        use_coarse_cosx,
                     );
                     for idx in 0..n * n {
                         self.ga_cur.data[idx] += dga.data[idx];

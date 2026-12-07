@@ -120,6 +120,29 @@ pub struct Grad3cAuxPrimGpu {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct CosxShellPairGpu {
+    pub pair_bound: f64,
+    pub ao_off_a: i32,
+    pub ao_off_b: i32,
+    pub na: i32,
+    pub nb: i32,
+    pub l_sum: i32,
+    pub prim_start: i32,
+    pub n_prims: i32,
+    pub n_herm: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CosxPrimPairGpu {
+    pub gamma: f64,
+    pub p: [f64; 3],
+    pub prefac: f64,
+    pub h_offset: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct Grad3cShellPairGpu {
     pub q_ij: f64,
     pub ab_vec: [f64; 3],
@@ -472,6 +495,31 @@ extern "C" {
         h_grad_out: *mut f64,
         memory_limit_bytes: usize,
     ) -> i32;
+    fn calchem_cuda_cosx_upload(
+        h_pairs: *const CosxShellPairGpu,
+        n_pairs: i32,
+        h_prims: *const CosxPrimPairGpu,
+        n_prims: i32,
+        h_hcoeff: *const f64,
+        n_hcoeff: usize,
+        n_ao: i32,
+        cosx_id: u64,
+        memory_limit_bytes: usize,
+    ) -> i32;
+    fn calchem_cuda_cosx_contract(
+        cosx_id: u64,
+        h_coords: *const f64,
+        h_f_in: *const f64,
+        h_ao_max: *const f64,
+        h_g_out: *mut f64,
+        n_pts: i32,
+        n_ao: i32,
+        n_spin: i32,
+        omega: f64,
+        has_omega: i32,
+        thresh: f64,
+    ) -> i32;
+    fn calchem_cuda_cosx_release(cosx_id: u64) -> i32;
 }
 
 /// Hard safety ceiling on device memory allocation (5.0 GiB) to guarantee stability on 8 GB cards.
@@ -1361,6 +1409,147 @@ impl GpuVxcGrid {
         #[cfg(no_cuda)]
         {
             let _ = n_atoms;
+            false
+        }
+    }
+}
+
+/// Persistent GPU 3c1e shell-pair Hermite tables for COSX semi-numerical exchange.
+pub struct GpuCosxContext {
+    cosx_id: u64,
+    n_ao: usize,
+}
+
+impl Drop for GpuCosxContext {
+    fn drop(&mut self) {
+        if self.cosx_id != 0 {
+            #[cfg(not(no_cuda))]
+            unsafe {
+                let _ = calchem_cuda_cosx_release(self.cosx_id);
+            }
+        }
+    }
+}
+
+impl GpuCosxContext {
+    pub fn upload(
+        pairs: &[CosxShellPairGpu],
+        prims: &[CosxPrimPairGpu],
+        hcoeff: &[f64],
+        n_ao: usize,
+    ) -> Option<Self> {
+        if !is_cuda_available()
+            || pairs.is_empty()
+            || prims.is_empty()
+            || hcoeff.is_empty()
+            || n_ao == 0
+            || pairs.len() > i32::MAX as usize
+            || prims.len() > i32::MAX as usize
+            || n_ao > i32::MAX as usize
+        {
+            return None;
+        }
+        static NEXT_COSX_ID: AtomicU64 = AtomicU64::new(1);
+        let cosx_id = NEXT_COSX_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_add(1))
+            .expect("GPU COSX identifier exhausted");
+
+        #[cfg(not(no_cuda))]
+        unsafe {
+            let ret = calchem_cuda_cosx_upload(
+                pairs.as_ptr(),
+                pairs.len() as i32,
+                prims.as_ptr(),
+                prims.len() as i32,
+                hcoeff.as_ptr(),
+                hcoeff.len(),
+                n_ao as i32,
+                cosx_id,
+                resolve_gpu_memory_limit(),
+            );
+            if ret == 0 {
+                return Some(Self { cosx_id, n_ao });
+            }
+        }
+        let _ = cosx_id;
+        None
+    }
+
+    pub fn contract_chunk(
+        &self,
+        coords: &[f64],
+        f_in: &[f64],
+        ao_max: &[f64],
+        g_out: &mut [f64],
+        n_pts: usize,
+        omega: Option<f64>,
+        thresh: f64,
+    ) -> bool {
+        self.contract_chunk_spins(coords, f_in, ao_max, g_out, n_pts, 1, omega, thresh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn contract_chunk_pair(
+        &self,
+        coords: &[f64],
+        f_ab_in: &[f64],
+        ao_max: &[f64],
+        g_ab_out: &mut [f64],
+        n_pts: usize,
+        omega: Option<f64>,
+        thresh: f64,
+    ) -> bool {
+        self.contract_chunk_spins(coords, f_ab_in, ao_max, g_ab_out, n_pts, 2, omega, thresh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn contract_chunk_spins(
+        &self,
+        coords: &[f64],
+        f_in: &[f64],
+        ao_max: &[f64],
+        g_out: &mut [f64],
+        n_pts: usize,
+        n_spin: usize,
+        omega: Option<f64>,
+        thresh: f64,
+    ) -> bool {
+        if n_pts == 0 || n_pts > i32::MAX as usize || (n_spin != 1 && n_spin != 2) {
+            return false;
+        }
+        let Some(fg_len) = self.n_ao.checked_mul(n_pts).and_then(|v| v.checked_mul(n_spin)) else {
+            return false;
+        };
+        if coords.len() != n_pts * 3
+            || f_in.len() != fg_len
+            || ao_max.len() != self.n_ao
+            || g_out.len() != fg_len
+        {
+            return false;
+        }
+        let (has_omega, omega_val) = match omega {
+            Some(w) if w.abs() > 1e-12 => (1i32, w),
+            _ => (0i32, 0.0f64),
+        };
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_cosx_contract(
+                self.cosx_id,
+                coords.as_ptr(),
+                f_in.as_ptr(),
+                ao_max.as_ptr(),
+                g_out.as_mut_ptr(),
+                n_pts as i32,
+                self.n_ao as i32,
+                n_spin as i32,
+                omega_val,
+                has_omega,
+                thresh,
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (omega_val, has_omega, thresh);
             false
         }
     }

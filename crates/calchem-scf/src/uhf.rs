@@ -153,7 +153,8 @@ pub fn uhf_with_guess(
     for i in 0..n * n {
         h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
     }
-    let fock_builder = UksFockBuilder::with_jfit_basis(
+    let cosx_engine = crate::build_cosx_stages_if_needed(mol, basis, opts, true)?;
+    let fock_builder = UksFockBuilder::with_jfit_and_cosx_stages(
         mol,
         basis,
         use_direct,
@@ -161,6 +162,7 @@ pub fn uhf_with_guess(
         opts.use_gpu,
         None,
         opts.jfit_basis,
+        cosx_engine,
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 
@@ -214,24 +216,31 @@ pub fn uhf_with_guess(
     for iter in 1..=opts.max_iter {
         used_iter = iter;
 
-        let (ga_cur, gb_cur) = acc.update(
-            &fock_builder,
-            basis,
-            &pa,
-            &pb,
-            1.0,
-            None,
-            iter,
-            use_direct,
-            last_rms_d,
-            prev_diis_err,
-        );
-
+        let was_coarse = !acc.in_tight_pass();
         let mut fa = Matrix2D::zeros(n, n);
         let mut fb = Matrix2D::zeros(n, n);
-        for idx in 0..n * n {
-            fa.data[idx] = h_core.data[idx] + ga_cur.data[idx];
-            fb.data[idx] = h_core.data[idx] + gb_cur.data[idx];
+        {
+            let (ga_cur, gb_cur) = acc.update(
+                &fock_builder,
+                basis,
+                &pa,
+                &pb,
+                1.0,
+                None,
+                iter,
+                use_direct,
+                last_rms_d,
+                prev_diis_err,
+            );
+
+            for idx in 0..n * n {
+                fa.data[idx] = h_core.data[idx] + ga_cur.data[idx];
+                fb.data[idx] = h_core.data[idx] + gb_cur.data[idx];
+            }
+        }
+        if was_coarse && acc.in_tight_pass() && opts.use_cosx {
+            diis = DiisState::from_scf_options(opts);
+            diis_pushed = 0;
         }
 
         let e_tot = uhf_electronic_energy(&h_core, &pa, &pb, &fa, &fb) + e_nuc;
@@ -452,6 +461,8 @@ pub fn uhf_with_guess(
 
     Ok(UhfWavefunction {
         density_fitting: opts.density_fitting,
+        use_cosx: opts.use_cosx,
+        cosx_grid: opts.cosx_grid,
         converged: true,
         iterations: used_iter,
         total_energy_hartree: e_elec + e_nuc,

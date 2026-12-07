@@ -151,7 +151,9 @@ pub fn uks_with_grid_and_guess(
     for i in 0..n * n {
         h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
     }
-    let fock_builder = UksFockBuilder::with_jfit_basis(
+    let need_exx = xc.exact_exchange_fraction().abs() >= 1e-15 || xc.range_separated_params().is_some();
+    let cosx_engine = crate::build_cosx_stages_if_needed(mol, basis, opts, need_exx)?;
+    let fock_builder = UksFockBuilder::with_jfit_and_cosx_stages(
         mol,
         basis,
         use_direct,
@@ -159,6 +161,7 @@ pub fn uks_with_grid_and_guess(
         opts.use_gpu,
         xc.range_separated_params(),
         opts.jfit_basis,
+        cosx_engine,
     )?;
     let vxc_engine = UksVxcEngine::new_with_gpu(basis, grid, opts.use_gpu);
     let e_nuc = basis.nuclear_repulsion_energy(mol);
@@ -212,33 +215,66 @@ pub fn uks_with_grid_and_guess(
     let mut prev_diis_err = f64::INFINITY;
 
     let mut acc = UksFockAccumulator::new(n, &pa, &pb, opts.conv_density);
+    let coarse_mg = if use_direct
+        && !acc.in_tight_pass()
+        && matches!(grid.level, GridLevel::Fine | GridLevel::UltraFine)
+        && (grid.points.len() > 80_000 || grid.streaming.is_some())
+        && std::env::var_os("CALCHEM_NO_MULTIGRID").is_none()
+    {
+        let cg = MolecularGrid::build_for_basis(mol, basis, GridLevel::Coarse);
+        let cv = UksVxcEngine::new_with_gpu(basis, &cg, opts.use_gpu);
+        Some((cg, cv))
+    } else {
+        None
+    };
 
     for iter in 1..=opts.max_iter {
         used_iter = iter;
 
-        let (ga_cur, gb_cur) = acc.update(
-            &fock_builder,
-            basis,
-            &pa,
-            &pb,
-            xc.exact_exchange_fraction(),
-            xc.range_separated_params(),
-            iter,
-            use_direct,
-            last_rms_d,
-            prev_diis_err,
-        );
-
-        let (e_xc, va, vb) = vxc_engine.evaluate(basis, grid, xc, &pa, &pb);
+        let was_coarse = !acc.in_tight_pass();
         let mut fa = Matrix2D::zeros(n, n);
         let mut fb = Matrix2D::zeros(n, n);
         let mut e_1e_2e = 0.0;
+        {
+            let (ga_cur, gb_cur) = acc.update(
+                &fock_builder,
+                basis,
+                &pa,
+                &pb,
+                xc.exact_exchange_fraction(),
+                xc.range_separated_params(),
+                iter,
+                use_direct,
+                last_rms_d,
+                prev_diis_err,
+            );
+            for i in 0..n * n {
+                fa.data[i] = h_core.data[i] + ga_cur.data[i];
+                fb.data[i] = h_core.data[i] + gb_cur.data[i];
+                let pt_i = pa.data[i] + pb.data[i];
+                e_1e_2e += pt_i * h_core.data[i]
+                    + 0.5 * (pa.data[i] * ga_cur.data[i] + pb.data[i] * gb_cur.data[i]);
+            }
+        }
+
+        let in_tight_now = acc.in_tight_pass();
+        if was_coarse && in_tight_now && (coarse_mg.is_some() || opts.use_cosx) {
+            diis = DiisState::from_scf_options(opts);
+            diis_pushed = 0;
+        }
+
+        let (e_xc, va, vb) = if !in_tight_now {
+            if let Some((ref cg, ref cv)) = coarse_mg {
+                cv.evaluate(basis, cg, xc, &pa, &pb)
+            } else {
+                vxc_engine.evaluate(basis, grid, xc, &pa, &pb)
+            }
+        } else {
+            vxc_engine.evaluate(basis, grid, xc, &pa, &pb)
+        };
         for i in 0..n * n {
-            fa.data[i] = h_core.data[i] + ga_cur.data[i] + va.data[i];
-            fb.data[i] = h_core.data[i] + gb_cur.data[i] + vb.data[i];
-            let pt_i = pa.data[i] + pb.data[i];
-            e_1e_2e += pt_i * h_core.data[i]
-                + 0.5 * (pa.data[i] * ga_cur.data[i] + pb.data[i] * gb_cur.data[i]);
+            fa.data[i] += va.data[i];
+            fb.data[i] += vb.data[i];
         }
         let e_tot = e_1e_2e + e_xc + e_nuc + e_disp;
         energy_history.push(e_tot);
@@ -298,7 +334,8 @@ pub fn uks_with_grid_and_guess(
         pb = pb_new;
         e_prev = e_tot;
 
-        let grad_tol = (opts.conv_density * 100.0).max(1e-6);
+        let comm_scale = ((n as f64) / 25.0).sqrt().max(1.0);
+        let grad_tol = (opts.conv_density * 100.0).max(1e-6) * comm_scale;
         let e_plateau = (1e-11 * (e_tot.abs() / 100.0).max(1.0)).max(opts.conv_energy * 0.1);
         let d_plateau = (opts.conv_density * 0.5)
             .max(1e-10)
@@ -341,7 +378,8 @@ pub fn uks_with_grid_and_guess(
         tight_base,
     );
     let fp_density_tol = opts.conv_density;
-    let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6);
+    let comm_scale = ((n as f64) / 25.0).sqrt().max(1.0);
+    let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6) * comm_scale;
 
     let err_0 = stack(&commutator(&fa, &pa, &s, &x, &xt), &commutator(&fb, &pb, &s, &x, &xt));
     let comm_norm_0 = frobenius_norm(&err_0);
@@ -493,12 +531,18 @@ pub fn uks_with_grid_and_guess(
     let s2 = uhf_s_squared(&pa, &pb, &s, n_alpha, n_beta);
     let (f_gpu_k, f_gpu_fb, rij_metric_truncated_modes) = fock_builder.telemetry();
     let (vxc_gpu_k, vxc_gpu_fb) = vxc_engine.telemetry();
-    let gpu_kernel_invocations = f_gpu_k + vxc_gpu_k;
-    let gpu_fallback_invocations = f_gpu_fb + vxc_gpu_fb;
+    let (cv_k, cv_fb) = coarse_mg
+        .as_ref()
+        .map(|(_, cv)| cv.telemetry())
+        .unwrap_or((0, 0));
+    let gpu_kernel_invocations = f_gpu_k + vxc_gpu_k + cv_k;
+    let gpu_fallback_invocations = f_gpu_fb + vxc_gpu_fb + cv_fb;
     let diis_disk_backed = diis.is_disk_backed();
 
     Ok(UhfWavefunction {
         density_fitting: opts.density_fitting,
+        use_cosx: opts.use_cosx,
+        cosx_grid: opts.cosx_grid,
         converged,
         iterations: used_iter,
         total_energy_hartree: e_elec_final + e_nuc + e_disp,
