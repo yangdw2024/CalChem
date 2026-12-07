@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this software in your research, please cite it as below."
+type: software
+title: "CalChem: Native Rust and CUDA Quantum Chemistry Engine"
+version: "0.4.0"
+date-released: "2026-12-07"
+license: "Apache-2.0"
+repository-code: "https://github.com/yangdw2024/CalChem"
+url: "https://github.com/yangdw2024/CalChem"
+authors:
+  - family-names: "Yang"
+    given-names: "dw"
+    orcid: "https://orcid.org/0009-0006-6247-4924"
+abstract: "Memory-safe native Rust and CUDA electronic structure solver supporting HF, DFT, TD-DFT, analytical gradients, solvation, and delocalized internal coordinate geometry optimization."
+keywords:
+  - "quantum-chemistry"
+  - "dft"
+  - "tddft"
+  - "rust"
+  - "cuda"
+  - "computational-chemistry"
