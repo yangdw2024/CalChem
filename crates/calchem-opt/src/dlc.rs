@@ -278,6 +278,77 @@ impl DlcSubspace {
         Ok(Self { ics, u_active })
     }
 
+    /// Number of active delocalized internal coordinates.
+    pub fn active_dim(&self) -> usize {
+        self.u_active.cols
+    }
+
+    /// Computes wrapped DLC displacement `delta_s = U^T (q_new - q_old)`.
+    pub fn delta_s(&self, coords_old: &[[f64; 3]], coords_new: &[[f64; 3]]) -> Vec<f64> {
+        let (q_old, _) = eval_primitives_and_b(coords_old, &self.ics);
+        let (q_new, _) = eval_primitives_and_b(coords_new, &self.ics);
+        let n_act = self.u_active.cols;
+        let mut ds = vec![0.0; n_act];
+        for (r, &ic) in self.ics.iter().enumerate() {
+            let mut diff = q_new[r] - q_old[r];
+            if matches!(ic, PrimitiveIc::Torsion(..)) {
+                while diff > std::f64::consts::PI {
+                    diff -= 2.0 * std::f64::consts::PI;
+                }
+                while diff < -std::f64::consts::PI {
+                    diff += 2.0 * std::f64::consts::PI;
+                }
+            }
+            for k in 0..n_act {
+                ds[k] += self.u_active.get(r, k) * diff;
+            }
+        }
+        ds
+    }
+
+    /// Physically scaled initial inverse Hessian in DLC space derived from a diagonal
+    /// primitive force-constant model (`Bond = 0.50`, `Angle = 0.20`, `Torsion = 0.10` Eh/au^2).
+    pub fn initial_inv_hessian(&self) -> Result<Matrix2D, CalcError> {
+        let n_act = self.u_active.cols;
+        let mut h_s = Matrix2D::zeros(n_act, n_act);
+        for (r, &ic) in self.ics.iter().enumerate() {
+            let k_prim = match ic {
+                PrimitiveIc::Bond(..) => 0.50,
+                PrimitiveIc::Angle(..) => 0.20,
+                PrimitiveIc::Torsion(..) => 0.025,
+            };
+            for i in 0..n_act {
+                let ui = self.u_active.get(r, i);
+                if ui == 0.0 {
+                    continue;
+                }
+                for j in 0..=i {
+                    let v = k_prim * ui * self.u_active.get(r, j);
+                    h_s.add_assign_at(i, j, v);
+                    if i != j {
+                        h_s.add_assign_at(j, i, v);
+                    }
+                }
+            }
+        }
+        let (evals, evecs) = eigh_sym(&h_s, 200, 1e-12)?;
+        let mut h_inv = Matrix2D::zeros(n_act, n_act);
+        for m in 0..n_act {
+            let inv_e = 1.0 / evals[m].max(0.01);
+            for i in 0..n_act {
+                let vi = evecs.get(i, m);
+                for j in 0..=i {
+                    let val = inv_e * vi * evecs.get(j, m);
+                    h_inv.add_assign_at(i, j, val);
+                    if i != j {
+                        h_inv.add_assign_at(j, i, val);
+                    }
+                }
+            }
+        }
+        Ok(h_inv)
+    }
+
     /// Computes DLC gradient `g_s = (B_s^+)^T g_x` and generalized inverse `B_s^+` (`3N x n_act`).
     pub fn project_gradient(
         &self,

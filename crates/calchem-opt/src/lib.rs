@@ -101,6 +101,14 @@ pub struct OptOptions {
     pub dispersion: Option<String>,
     #[serde(default)]
     pub solvent: Option<String>,
+    /// Use Delocalized Internal Coordinates (DLC; Baker et al. 1996) for polyatomic molecules
+    /// (`n_atoms >= 3`). Automatically falls back to Cartesian BFGS if disabled or degenerate.
+    #[serde(default = "default_use_dlc")]
+    pub use_dlc: bool,
+}
+
+fn default_use_dlc() -> bool {
+    true
 }
 
 impl Default for OptOptions {
@@ -123,6 +131,7 @@ impl Default for OptOptions {
             grid_level: GridLevel::Medium,
             dispersion: None,
             solvent: None,
+            use_dlc: true,
         }
     }
 }
@@ -429,6 +438,7 @@ pub fn optimize_geometry_observed(
     let mut first_step = 0;
     let mut total_gpu_kernels = 0usize;
     let mut total_gpu_fallbacks = 0usize;
+    let is_resume = resume.is_some();
     if let Some(restart) = resume {
         let last = restart.history.last().ok_or_else(|| CalcError::InvalidMolecule("Empty optimizer checkpoint".into()))?;
         if restart.molecule.atoms.len() != n_atoms || restart.gradient.len() != n_atoms || restart.inverse_hessian.len() != dim * dim
@@ -448,6 +458,14 @@ pub fn optimize_geometry_observed(
         x = coords_from_mol(&restart.molecule);
         h_inv.data = restart.inverse_hessian;
     }
+    let mut dlc_state: Option<(DlcSubspace, Matrix2D)> = if opts.use_dlc && n_atoms >= 3 && !is_resume {
+        DlcSubspace::build(mol)
+            .ok()
+            .and_then(|sub| sub.initial_inv_hessian().ok().map(|h0| (sub, h0)))
+    } else {
+        None
+    };
+
     for step in first_step..=opts.max_steps {
         let cur_mol = mol_with_coords(mol, &x);
         let (current_e, current_g_3d, final_scf, step_guess) = match cached_eg.take() {
@@ -510,29 +528,85 @@ pub fn optimize_geometry_observed(
             });
         }
 
-        let mut p = mat_vec_mul(&h_inv, &g);
-        for v in p.iter_mut() {
-            *v = -*v;
-        }
+        let cur_coords_3d: Vec<[f64; 3]> = (0..n_atoms)
+            .map(|a| [x[3 * a], x[3 * a + 1], x[3 * a + 2]])
+            .collect();
 
-        let mut g_dot_p = dot_prod(&g, &p);
-        if g_dot_p >= 0.0 {
-            for i in 0..dim {
-                for j in 0..dim {
-                    h_inv.set(i, j, if i == j { 0.7 } else { 0.0 });
+        // Compute search direction: prefer DLC quasi-Newton when available, else Cartesian BFGS.
+        let mut dlc_step_ctx: Option<(Vec<f64>, Vec<f64>)> = None; // (g_s, p_s)
+        let (mut p, mut g_dot_p) = if let Some((ref dlc, ref mut h_inv_dlc)) = dlc_state {
+            if let Ok((g_s, b_pinv)) = dlc.project_gradient(&cur_coords_3d, &current_g_3d) {
+                let mut p_s = mat_vec_mul(h_inv_dlc, &g_s);
+                for v in &mut p_s {
+                    *v = -*v;
                 }
+                let mut gs_dot_ps = dot_prod(&g_s, &p_s);
+                if gs_dot_ps >= 0.0 || !gs_dot_ps.is_finite() {
+                    if let Ok(h0) = dlc.initial_inv_hessian() {
+                        *h_inv_dlc = h0;
+                    }
+                    p_s = mat_vec_mul(h_inv_dlc, &g_s);
+                    for v in &mut p_s {
+                        *v = -*v;
+                    }
+                    gs_dot_ps = dot_prod(&g_s, &p_s);
+                }
+                // Linearized Cartesian step p_cart = B_pinv * p_s to enforce trust radius.
+                let mut p_cart = vec![0.0; dim];
+                for i in 0..dim {
+                    let mut sum = 0.0;
+                    for k in 0..p_s.len() {
+                        sum += b_pinv.get(i, k) * p_s[k];
+                    }
+                    p_cart[i] = sum;
+                }
+                let p_norm = dot_prod(&p_cart, &p_cart).sqrt();
+                if p_norm > opts.max_step_bohr && p_norm > 1e-12 {
+                    let scale = opts.max_step_bohr / p_norm;
+                    for v in &mut p_s {
+                        *v *= scale;
+                    }
+                    for v in &mut p_cart {
+                        *v *= scale;
+                    }
+                    gs_dot_ps *= scale;
+                }
+                if gs_dot_ps < 0.0 && p_cart.iter().all(|v| v.is_finite()) {
+                    dlc_step_ctx = Some((g_s.to_vec(), p_s));
+                    (p_cart, gs_dot_ps)
+                } else {
+                    (Vec::new(), 1.0)
+                }
+            } else {
+                (Vec::new(), 1.0)
             }
-            p = g.iter().map(|v| -0.7 * v).collect();
-            g_dot_p = dot_prod(&g, &p);
-        }
+        } else {
+            (Vec::new(), 1.0)
+        };
 
-        let p_norm = dot_prod(&p, &p).sqrt();
-        if p_norm > opts.max_step_bohr && p_norm > 1e-12 {
-            let scale = opts.max_step_bohr / p_norm;
+        if dlc_step_ctx.is_none() {
+            p = mat_vec_mul(&h_inv, &g);
             for v in p.iter_mut() {
-                *v *= scale;
+                *v = -*v;
             }
-            g_dot_p *= scale;
+            g_dot_p = dot_prod(&g, &p);
+            if g_dot_p >= 0.0 {
+                for i in 0..dim {
+                    for j in 0..dim {
+                        h_inv.set(i, j, if i == j { 0.7 } else { 0.0 });
+                    }
+                }
+                p = g.iter().map(|v| -0.7 * v).collect();
+                g_dot_p = dot_prod(&g, &p);
+            }
+            let p_norm = dot_prod(&p, &p).sqrt();
+            if p_norm > opts.max_step_bohr && p_norm > 1e-12 {
+                let scale = opts.max_step_bohr / p_norm;
+                for v in p.iter_mut() {
+                    *v *= scale;
+                }
+                g_dot_p *= scale;
+            }
         }
 
         let mut alpha = 1.0;
@@ -543,8 +617,24 @@ pub fn optimize_geometry_observed(
 
         for ls in 0..opts.max_line_searches {
             ls_trials_used = ls + 1;
-            for i in 0..dim {
-                x_new[i] = x[i] + alpha * p[i];
+            let mut used_backtransform = false;
+            if let (Some((ref dlc, _)), Some((_, ref p_s))) = (&dlc_state, &dlc_step_ctx) {
+                let ds_scaled: Vec<f64> = p_s.iter().map(|&v| alpha * v).collect();
+                if let Ok(bt_coords) = dlc.back_transform(&cur_coords_3d, &ds_scaled) {
+                    if bt_coords.iter().flatten().all(|v| v.is_finite()) {
+                        for a in 0..n_atoms {
+                            x_new[3 * a] = bt_coords[a][0];
+                            x_new[3 * a + 1] = bt_coords[a][1];
+                            x_new[3 * a + 2] = bt_coords[a][2];
+                        }
+                        used_backtransform = true;
+                    }
+                }
+            }
+            if !used_backtransform {
+                for i in 0..dim {
+                    x_new[i] = x[i] + alpha * p[i];
+                }
             }
 
             let trial_mol = mol_with_coords(mol, &x_new);
@@ -569,47 +659,38 @@ pub fn optimize_geometry_observed(
         }
 
         if accepted.is_none() {
-            let mut is_diagonal = true;
-            for i in 0..dim {
-                for j in 0..dim {
-                    if i != j && h_inv.get(i, j).abs() > 1e-10 {
-                        is_diagonal = false;
-                        break;
-                    }
-                }
-                if !is_diagonal {
-                    break;
+            // Reset Hessian (both DLC and Cartesian) and try a conservative steepest-descent step.
+            if let Some((ref dlc, ref mut h_inv_dlc)) = dlc_state {
+                if let Ok(h0) = dlc.initial_inv_hessian() {
+                    *h_inv_dlc = h0;
                 }
             }
-
-            if !is_diagonal {
-                for i in 0..dim {
-                    for j in 0..dim {
-                        h_inv.set(i, j, if i == j { 0.7 } else { 0.0 });
-                    }
+            for i in 0..dim {
+                for j in 0..dim {
+                    h_inv.set(i, j, if i == j { 0.7 } else { 0.0 });
                 }
-                let small_step = 0.05;
-                ls_trials_used = opts.max_line_searches + 1;
-                for i in 0..dim {
-                    x_new[i] = x[i] - small_step * g[i];
+            }
+            let small_step = 0.05;
+            ls_trials_used = opts.max_line_searches + 1;
+            for i in 0..dim {
+                x_new[i] = x[i] - small_step * g[i];
+            }
+            let trial_mol = mol_with_coords(mol, &x_new);
+            let trial = TrialPoint::solve(&trial_mol, basis_name, opts, prev_guess.as_ref());
+            if let Ok(t) = &trial {
+                let (sk, sfb) = t.scf_gpu_telemetry();
+                total_gpu_kernels += sk;
+                total_gpu_fallbacks += sfb;
+            }
+            let ok = trial.as_ref().is_ok_and(|p| p.energy <= current_e);
+            observer.trial(step, ls_trials_used, small_step, trial.as_ref().map(|p| p.energy), ok);
+            match trial {
+                Ok(t) if ok => {
+                    accepted_alpha = small_step;
+                    accepted = Some(t);
                 }
-                let trial_mol = mol_with_coords(mol, &x_new);
-                let trial = TrialPoint::solve(&trial_mol, basis_name, opts, prev_guess.as_ref());
-                if let Ok(t) = &trial {
-                    let (sk, sfb) = t.scf_gpu_telemetry();
-                    total_gpu_kernels += sk;
-                    total_gpu_fallbacks += sfb;
-                }
-                let ok = trial.as_ref().is_ok_and(|p| p.energy <= current_e);
-                observer.trial(step, ls_trials_used, small_step, trial.as_ref().map(|p| p.energy), ok);
-                match trial {
-                    Ok(t) if ok => {
-                        accepted_alpha = small_step;
-                        accepted = Some(t);
-                    }
-                    Ok(_) | Err(CalcError::NotConverged { .. }) => {}
-                    Err(e) => return Err(e),
-                }
+                Ok(_) | Err(CalcError::NotConverged { .. }) => {}
+                Err(e) => return Err(e),
             }
 
             if accepted.is_none() {
@@ -648,6 +729,41 @@ pub fn optimize_geometry_observed(
         for ag in &new_g_3d {
             g_new.extend_from_slice(ag);
         }
+
+        // Update DLC inverse Hessian via symmetric rank-2 BFGS in active DLC space.
+        if let (Some((ref dlc, ref mut h_inv_dlc)), Some((ref g_s_old, _))) =
+            (&mut dlc_state, &dlc_step_ctx)
+        {
+            let new_coords_3d: Vec<[f64; 3]> = (0..n_atoms)
+                .map(|a| [x_new[3 * a], x_new[3 * a + 1], x_new[3 * a + 2]])
+                .collect();
+            if let Ok((g_s_new, _)) = dlc.project_gradient(&new_coords_3d, &new_g_3d) {
+                let s_dlc = dlc.delta_s(&cur_coords_3d, &new_coords_3d);
+                let n_act = s_dlc.len();
+                let mut y_dlc = vec![0.0; n_act];
+                for i in 0..n_act {
+                    y_dlc[i] = g_s_new[i] - g_s_old[i];
+                }
+                let sy = dot_prod(&s_dlc, &y_dlc);
+                if sy > 1e-10 {
+                    let rho = 1.0 / sy;
+                    let hy = mat_vec_mul(h_inv_dlc, &y_dlc);
+                    let coeff = rho * (1.0 + rho * dot_prod(&y_dlc, &hy));
+                    for i in 0..n_act {
+                        for j in 0..=i {
+                            let next = h_inv_dlc.get(i, j)
+                                + coeff * s_dlc[i] * s_dlc[j]
+                                - rho * (hy[i] * s_dlc[j] + s_dlc[i] * hy[j]);
+                            h_inv_dlc.set(i, j, next);
+                            h_inv_dlc.set(j, i, next);
+                        }
+                    }
+                } else if let Ok(h0) = dlc.initial_inv_hessian() {
+                    *h_inv_dlc = h0;
+                }
+            }
+        }
+
         cached_eg = Some((new_e, new_g_3d, scf, new_guess));
 
         let mut y = vec![0.0; dim];
@@ -741,5 +857,85 @@ mod tests {
         assert!(res_fb.converged);
         assert_eq!(res_fb.gpu_kernel_invocations, 0);
         assert!(res_fb.gpu_fallback_invocations > 0);
+    }
+
+    #[test]
+    fn test_dlc_converges_and_improves_over_cartesian_on_h2o2() {
+        // Distorted H2O2 (stretched O-O, perturbed H-O-O bends and HOOH dihedral)
+        let h2o2 = Molecule::new(
+            vec![
+                Atom::from_bohr("O", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_bohr("O", [3.05, 0.0, 0.0]).unwrap(),
+                Atom::from_bohr("H", [-0.55, 1.85, 0.20]).unwrap(),
+                Atom::from_bohr("H", [3.50, -1.05, 1.55]).unwrap(),
+            ],
+            0,
+            1,
+        );
+
+        let mut opts_dlc = OptOptions::default();
+        opts_dlc.reference = Reference::Rhf;
+        opts_dlc.max_steps = 40;
+        opts_dlc.use_dlc = true;
+        opts_dlc.scf_options.use_gpu = false;
+
+        let mut opts_cart = opts_dlc.clone();
+        opts_cart.use_dlc = false;
+
+        let res_dlc = optimize_geometry_with_options(&h2o2, "sto-3g", &opts_dlc).unwrap();
+        let res_cart = optimize_geometry_with_options(&h2o2, "sto-3g", &opts_cart).unwrap();
+
+        assert!(res_dlc.converged, "DLC opt must converge on distorted H2O2");
+        assert!(res_cart.converged, "Cartesian opt must converge on distorted H2O2");
+        assert!(
+            res_dlc.energy_hartree <= res_cart.energy_hartree + 1e-6,
+            "DLC ({:.8}) should reach an equal or lower minimum than Cartesian ({:.8})",
+            res_dlc.energy_hartree,
+            res_cart.energy_hartree
+        );
+
+        // Distorted ethanol (9 atoms: coupled stretches, bends, and methyl/hydroxyl torsions)
+        let ethanol = Molecule::new(
+            vec![
+                Atom::from_bohr("C", [0.00, 0.00, 0.00]).unwrap(),
+                Atom::from_bohr("C", [3.10, 0.15, 0.00]).unwrap(),
+                Atom::from_bohr("O", [4.10, 2.65, 0.25]).unwrap(),
+                Atom::from_bohr("H", [-0.75, -1.90, 0.05]).unwrap(),
+                Atom::from_bohr("H", [-0.70, 0.95, 1.72]).unwrap(),
+                Atom::from_bohr("H", [-0.70, 0.95, -1.72]).unwrap(),
+                Atom::from_bohr("H", [3.80, -0.80, 1.72]).unwrap(),
+                Atom::from_bohr("H", [3.80, -0.80, -1.72]).unwrap(),
+                Atom::from_bohr("H", [5.95, 2.50, 0.80]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let mut opts_eth_dlc = OptOptions::default();
+        opts_eth_dlc.reference = Reference::Rhf;
+        opts_eth_dlc.max_steps = 60;
+        opts_eth_dlc.use_dlc = true;
+        opts_eth_dlc.scf_options.use_gpu = false;
+        let mut opts_eth_cart = opts_eth_dlc.clone();
+        opts_eth_cart.use_dlc = false;
+
+        let eth_dlc = optimize_geometry_with_options(&ethanol, "sto-3g", &opts_eth_dlc).unwrap();
+        let eth_cart = optimize_geometry_with_options(&ethanol, "sto-3g", &opts_eth_cart).unwrap();
+        eprintln!(
+            "Ethanol RHF/STO-3G: DLC steps={} E={:.8} | Cart steps={} E={:.8}",
+            eth_dlc.steps, eth_dlc.energy_hartree, eth_cart.steps, eth_cart.energy_hartree
+        );
+        assert!(eth_dlc.converged && eth_cart.converged);
+        assert!(
+            (eth_dlc.energy_hartree - eth_cart.energy_hartree).abs() < 1e-5,
+            "Ethanol DLC ({:.8}) and Cartesian ({:.8}) must reach the same minimum",
+            eth_dlc.energy_hartree,
+            eth_cart.energy_hartree
+        );
+        assert!(
+            eth_dlc.steps < eth_cart.steps,
+            "DLC steps ({}) should be strictly fewer than Cartesian steps ({}) on distorted ethanol",
+            eth_dlc.steps,
+            eth_cart.steps
+        );
     }
 }
