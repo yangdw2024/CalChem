@@ -1084,13 +1084,15 @@ fn run() -> Result<(), String> {
                 scf_options: opts.clone(),
                 ..Default::default()
             };
-            let GasPoint::Restricted(wfn, xc_grid) = &point else { return Err("TD requires restricted orbitals".into()); };
-            let td_res = calchem_tddft::run_tddft_from_scf_with_grid(
+            let GasPoint::Restricted(wfn, xc_grid, engines) = &point else { return Err("TD requires restricted orbitals".into()); };
+            let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
                 &mol,
                 &basis,
                 wfn,
                 xc_grid.as_ref().map(|(f, g)| (*f, g)),
                 &td_opts,
+                None,
+                Some(engines),
             )
             .map_err(|e| e.to_string())?;
             let required = if cli.spin == SpinManifold::Both { 2 } else { 1 };

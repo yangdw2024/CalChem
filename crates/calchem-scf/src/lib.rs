@@ -12,11 +12,11 @@ pub use fock_builder::{
     CosxStageEngines, RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder,
 };
 pub use guess::{sad_guess, sad_guess_uhf, InitialGuess};
-pub use rhf::{rhf, rhf_with_guess};
-pub use rks::{rks, rks_with_grid, rks_with_grid_and_guess};
+pub use rhf::{rhf, rhf_with_guess, rhf_with_guess_with_engines};
+pub use rks::{rks, rks_with_grid, rks_with_grid_and_guess, rks_with_grid_and_guess_with_engines};
 pub use stability::{check_uhf_internal_stability, check_uks_internal_stability, StabilityResult};
-pub use uhf::{uhf, uhf_s_squared, uhf_with_guess};
-pub use uks::{uks, uks_with_grid, uks_with_grid_and_guess};
+pub use uhf::{uhf, uhf_s_squared, uhf_with_guess, uhf_with_guess_with_engines};
+pub use uks::{uks, uks_with_grid, uks_with_grid_and_guess, uks_with_grid_and_guess_with_engines};
 
 /// Determines whether Direct SCF (on-the-fly contraction) should be used.
 pub fn should_use_direct(
@@ -346,4 +346,13 @@ pub fn build_cosx_stages_if_needed(
         None
     };
     Ok(Some(fock_builder::CosxStageEngines { target, coarse }))
+}
+
+/// Reusable 2e engines constructed during SCF so downstream post-SCF tasks
+/// (analytical gradients, geometry optimizations, TD-DFT) avoid rebuilding grids and RI-J metrics.
+#[derive(Clone, Default)]
+pub struct ScfReusableEngines {
+    pub cosx: Option<std::sync::Arc<calchem_int::CosxEngine>>,
+    pub cosx_coarse: Option<std::sync::Arc<calchem_int::CosxEngine>>,
+    pub rij: Option<std::sync::Arc<calchem_int::RiJEngine>>,
 }

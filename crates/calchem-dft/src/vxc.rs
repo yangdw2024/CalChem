@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::ao_grid::{
-    eval_aos_grad, eval_aos_grad_filtered, eval_aos_hess, AoGradVal, AoHessVal, PrecomputedAoShell,
+    eval_aos_grad, eval_aos_grad_filtered, eval_shells_grad_batch_into,
+    eval_shells_hess_batch_into, AoGradVal, PrecomputedAoShell,
 };
 use crate::grid::{becke_weight_nuclear_gradient, GridPoint, MolecularGrid};
 use crate::xc::{eval_xc_spin, XcFunctional};
@@ -393,6 +394,418 @@ struct CachedAoBatch {
     dphi_z: Vec<f64>,
 }
 
+struct StreamingAoBatch {
+    cand_shell_indices: Vec<usize>,
+    ao_indices: Vec<usize>,
+    coords: Vec<[f64; 3]>,
+    weights: Vec<f64>,
+}
+
+struct StreamAoBufs {
+    phi: Vec<f64>,
+    dphi_x: Vec<f64>,
+    dphi_y: Vec<f64>,
+    dphi_z: Vec<f64>,
+}
+
+struct RksVxcBatchScratch {
+    p_sub: Vec<f64>,
+    t_buf: Vec<f64>,
+    z_buf: Vec<f64>,
+    v_sub: Vec<f64>,
+    rho: [f64; BATCH_SIZE],
+    gx: [f64; BATCH_SIZE],
+    gy: [f64; BATCH_SIZE],
+    gz: [f64; BATCH_SIZE],
+    w_vrho: [f64; BATCH_SIZE],
+    wu_x: [f64; BATCH_SIZE],
+    wu_y: [f64; BATCH_SIZE],
+    wu_z: [f64; BATCH_SIZE],
+}
+
+impl RksVxcBatchScratch {
+    fn new() -> Self {
+        Self {
+            p_sub: Vec::new(),
+            t_buf: Vec::new(),
+            z_buf: Vec::new(),
+            v_sub: Vec::new(),
+            rho: [0.0; BATCH_SIZE],
+            gx: [0.0; BATCH_SIZE],
+            gy: [0.0; BATCH_SIZE],
+            gz: [0.0; BATCH_SIZE],
+            w_vrho: [0.0; BATCH_SIZE],
+            wu_x: [0.0; BATCH_SIZE],
+            wu_y: [0.0; BATCH_SIZE],
+            wu_z: [0.0; BATCH_SIZE],
+        }
+    }
+}
+
+#[inline(always)]
+fn vxc_rho_grad_rows_core(
+    m: usize,
+    b: usize,
+    t_buf: &[f64],
+    phi: &[f64],
+    dphi_x: &[f64],
+    dphi_y: &[f64],
+    dphi_z: &[f64],
+    rho: &mut [f64],
+    gx: &mut [f64],
+    gy: &mut [f64],
+    gz: &mut [f64],
+) {
+    rho[..b].fill(0.0);
+    gx[..b].fill(0.0);
+    gy[..b].fill(0.0);
+    gz[..b].fill(0.0);
+    for i in 0..m {
+        let off = i * b;
+        let t_row = &t_buf[off..off + b];
+        let p_row = &phi[off..off + b];
+        let dx_row = &dphi_x[off..off + b];
+        let dy_row = &dphi_y[off..off + b];
+        let dz_row = &dphi_z[off..off + b];
+        for g in 0..b {
+            let tg = t_row[g];
+            rho[g] += p_row[g] * tg;
+            gx[g] += dx_row[g] * tg;
+            gy[g] += dy_row[g] * tg;
+            gz[g] += dz_row[g] * tg;
+        }
+    }
+}
+
+#[inline(always)]
+fn vxc_assemble_z_rows_core(
+    m: usize,
+    b: usize,
+    w_vrho: &[f64],
+    wu_x: &[f64],
+    wu_y: &[f64],
+    wu_z: &[f64],
+    phi: &[f64],
+    dphi_x: &[f64],
+    dphi_y: &[f64],
+    dphi_z: &[f64],
+    z_buf: &mut [f64],
+) {
+    for i in 0..m {
+        let off = i * b;
+        let z_row = &mut z_buf[off..off + b];
+        let p_row = &phi[off..off + b];
+        let dx_row = &dphi_x[off..off + b];
+        let dy_row = &dphi_y[off..off + b];
+        let dz_row = &dphi_z[off..off + b];
+        for g in 0..b {
+            z_row[g] = w_vrho[g] * p_row[g]
+                + wu_x[g] * dx_row[g]
+                + wu_y[g] * dy_row[g]
+                + wu_z[g] * dz_row[g];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn vxc_rho_grad_rows_avx512(
+    m: usize,
+    b: usize,
+    t_buf: &[f64],
+    phi: &[f64],
+    dphi_x: &[f64],
+    dphi_y: &[f64],
+    dphi_z: &[f64],
+    rho: &mut [f64],
+    gx: &mut [f64],
+    gy: &mut [f64],
+    gz: &mut [f64],
+) {
+    vxc_rho_grad_rows_core(m, b, t_buf, phi, dphi_x, dphi_y, dphi_z, rho, gx, gy, gz);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vxc_rho_grad_rows_avx2(
+    m: usize,
+    b: usize,
+    t_buf: &[f64],
+    phi: &[f64],
+    dphi_x: &[f64],
+    dphi_y: &[f64],
+    dphi_z: &[f64],
+    rho: &mut [f64],
+    gx: &mut [f64],
+    gy: &mut [f64],
+    gz: &mut [f64],
+) {
+    vxc_rho_grad_rows_core(m, b, t_buf, phi, dphi_x, dphi_y, dphi_z, rho, gx, gy, gz);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn vxc_assemble_z_rows_avx512(
+    m: usize,
+    b: usize,
+    w_vrho: &[f64],
+    wu_x: &[f64],
+    wu_y: &[f64],
+    wu_z: &[f64],
+    phi: &[f64],
+    dphi_x: &[f64],
+    dphi_y: &[f64],
+    dphi_z: &[f64],
+    z_buf: &mut [f64],
+) {
+    vxc_assemble_z_rows_core(m, b, w_vrho, wu_x, wu_y, wu_z, phi, dphi_x, dphi_y, dphi_z, z_buf);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vxc_assemble_z_rows_avx2(
+    m: usize,
+    b: usize,
+    w_vrho: &[f64],
+    wu_x: &[f64],
+    wu_y: &[f64],
+    wu_z: &[f64],
+    phi: &[f64],
+    dphi_x: &[f64],
+    dphi_y: &[f64],
+    dphi_z: &[f64],
+    z_buf: &mut [f64],
+) {
+    vxc_assemble_z_rows_core(m, b, w_vrho, wu_x, wu_y, wu_z, phi, dphi_x, dphi_y, dphi_z, z_buf);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_vxc_batch_blas3(
+    n: usize,
+    func: XcFunctional,
+    p_slice: &[f64],
+    ao_indices: &[usize],
+    weights: &[f64],
+    phi: &[f64],
+    dphi_x: &[f64],
+    dphi_y: &[f64],
+    dphi_z: &[f64],
+    use_avx512: bool,
+    use_avx2: bool,
+    ws: &mut RksVxcBatchScratch,
+    e_loc: &mut f64,
+    e_comp: &mut f64,
+    v_loc: &mut [f64],
+) {
+    let m = ao_indices.len();
+    let b = weights.len();
+    if m == 0 || b == 0 {
+        return;
+    }
+    let mm = m * m;
+    let mb = m * b;
+    if ws.p_sub.len() < mm {
+        ws.p_sub.resize(mm, 0.0);
+        ws.v_sub.resize(mm, 0.0);
+    }
+    if ws.t_buf.len() < mb {
+        ws.t_buf.resize(mb, 0.0);
+        ws.z_buf.resize(mb, 0.0);
+    }
+
+    for i in 0..m {
+        let mu = ao_indices[i];
+        let row_p = &p_slice[mu * n..(mu + 1) * n];
+        let dst = &mut ws.p_sub[i * m..(i + 1) * m];
+        for j in 0..m {
+            dst[j] = row_p[ao_indices[j]];
+        }
+    }
+
+    calchem_tensor::gemm_nn_into(m, b, m, &ws.p_sub[..mm], &phi[..mb], &mut ws.t_buf[..mb]);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_avx512 {
+            unsafe {
+                vxc_rho_grad_rows_avx512(
+                    m,
+                    b,
+                    &ws.t_buf[..mb],
+                    &phi[..mb],
+                    &dphi_x[..mb],
+                    &dphi_y[..mb],
+                    &dphi_z[..mb],
+                    &mut ws.rho,
+                    &mut ws.gx,
+                    &mut ws.gy,
+                    &mut ws.gz,
+                );
+            }
+        } else if use_avx2 {
+            unsafe {
+                vxc_rho_grad_rows_avx2(
+                    m,
+                    b,
+                    &ws.t_buf[..mb],
+                    &phi[..mb],
+                    &dphi_x[..mb],
+                    &dphi_y[..mb],
+                    &dphi_z[..mb],
+                    &mut ws.rho,
+                    &mut ws.gx,
+                    &mut ws.gy,
+                    &mut ws.gz,
+                );
+            }
+        } else {
+            vxc_rho_grad_rows_core(
+                m,
+                b,
+                &ws.t_buf[..mb],
+                &phi[..mb],
+                &dphi_x[..mb],
+                &dphi_y[..mb],
+                &dphi_z[..mb],
+                &mut ws.rho,
+                &mut ws.gx,
+                &mut ws.gy,
+                &mut ws.gz,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (use_avx512, use_avx2);
+        vxc_rho_grad_rows_core(
+            m,
+            b,
+            &ws.t_buf[..mb],
+            &phi[..mb],
+            &dphi_x[..mb],
+            &dphi_y[..mb],
+            &dphi_z[..mb],
+            &mut ws.rho,
+            &mut ws.gx,
+            &mut ws.gy,
+            &mut ws.gz,
+        );
+    }
+
+    let mut any_active = false;
+    for g in 0..b {
+        let rt = ws.rho[g];
+        if rt < DENSITY_SCREEN {
+            ws.w_vrho[g] = 0.0;
+            ws.wu_x[g] = 0.0;
+            ws.wu_y[g] = 0.0;
+            ws.wu_z[g] = 0.0;
+            continue;
+        }
+        any_active = true;
+        let w = weights[g];
+        let grad_x = 2.0 * ws.gx[g];
+        let grad_y = 2.0 * ws.gy[g];
+        let grad_z = 2.0 * ws.gz[g];
+        let rho_s = 0.5 * rt;
+        let g_ss = 0.25 * (grad_x * grad_x + grad_y * grad_y + grad_z * grad_z);
+        let out = eval_xc_spin(func, rho_s, rho_s, g_ss, g_ss, g_ss);
+
+        let term = w * out.f_xc - *e_comp;
+        let next = *e_loc + term;
+        *e_comp = (next - *e_loc) - term;
+        *e_loc = next;
+
+        ws.w_vrho[g] = 0.5 * w * out.v_rho_a;
+        let wu_scale = w * (out.v_gamma_aa + 0.5 * out.v_gamma_ab);
+        ws.wu_x[g] = wu_scale * grad_x;
+        ws.wu_y[g] = wu_scale * grad_y;
+        ws.wu_z[g] = wu_scale * grad_z;
+    }
+    if !any_active {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_avx512 {
+            unsafe {
+                vxc_assemble_z_rows_avx512(
+                    m,
+                    b,
+                    &ws.w_vrho,
+                    &ws.wu_x,
+                    &ws.wu_y,
+                    &ws.wu_z,
+                    &phi[..mb],
+                    &dphi_x[..mb],
+                    &dphi_y[..mb],
+                    &dphi_z[..mb],
+                    &mut ws.z_buf[..mb],
+                );
+            }
+        } else if use_avx2 {
+            unsafe {
+                vxc_assemble_z_rows_avx2(
+                    m,
+                    b,
+                    &ws.w_vrho,
+                    &ws.wu_x,
+                    &ws.wu_y,
+                    &ws.wu_z,
+                    &phi[..mb],
+                    &dphi_x[..mb],
+                    &dphi_y[..mb],
+                    &dphi_z[..mb],
+                    &mut ws.z_buf[..mb],
+                );
+            }
+        } else {
+            vxc_assemble_z_rows_core(
+                m,
+                b,
+                &ws.w_vrho,
+                &ws.wu_x,
+                &ws.wu_y,
+                &ws.wu_z,
+                &phi[..mb],
+                &dphi_x[..mb],
+                &dphi_y[..mb],
+                &dphi_z[..mb],
+                &mut ws.z_buf[..mb],
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        vxc_assemble_z_rows_core(
+            m,
+            b,
+            &ws.w_vrho,
+            &ws.wu_x,
+            &ws.wu_y,
+            &ws.wu_z,
+            &phi[..mb],
+            &dphi_x[..mb],
+            &dphi_y[..mb],
+            &dphi_z[..mb],
+            &mut ws.z_buf[..mb],
+        );
+    }
+
+    calchem_tensor::gemm_nt_into(m, m, b, &ws.z_buf[..mb], &phi[..mb], &mut ws.v_sub[..mm]);
+
+    for i in 0..m {
+        let mu = ao_indices[i];
+        let row_out = &mut v_loc[mu * n..(mu + 1) * n];
+        let vi_off = i * m;
+        for j in 0..=i {
+            let nu = ao_indices[j];
+            row_out[nu] += ws.v_sub[vi_off + j] + ws.v_sub[j * m + i];
+        }
+    }
+}
+
 struct GpuVxcState {
     grid: calchem_cuda::GpuVxcGrid,
     weights: Vec<f64>,
@@ -401,12 +814,14 @@ struct GpuVxcState {
 }
 
 /// High-performance GPU + BLAS-3 (`faer` GEMM) RKS exchange-correlation integration engine
-/// with spatial-batched AO screening across SCF iterations.
+/// with adaptive prefix-cache + thread-local zero-alloc streaming across SCF iterations.
 pub struct RksVxcEngine {
     n_ao: usize,
     use_gpu: bool,
     gpu: Option<GpuVxcState>,
-    batches: Option<Vec<CachedAoBatch>>,
+    shells: Vec<PrecomputedAoShell>,
+    cached_batches: Vec<CachedAoBatch>,
+    streaming_batches: Vec<StreamingAoBatch>,
     pub gpu_kernel_invocations: AtomicUsize,
     pub gpu_fallback_invocations: AtomicUsize,
 }
@@ -451,7 +866,9 @@ impl RksVxcEngine {
                 n_ao,
                 use_gpu,
                 gpu: None,
-                batches: None,
+                shells: Vec::new(),
+                cached_batches: Vec::new(),
+                streaming_batches: Vec::new(),
                 gpu_kernel_invocations: AtomicUsize::new(0),
                 gpu_fallback_invocations: AtomicUsize::new(0),
             };
@@ -512,26 +929,41 @@ impl RksVxcEngine {
                 if pt_idxs.is_empty() {
                     return (Vec::new(), pt_idxs);
                 }
-                let center = [
-                    0.5 * (min_c[0] + max_c[0]),
-                    0.5 * (min_c[1] + max_c[1]),
-                    0.5 * (min_c[2] + max_c[2]),
-                ];
-                let r_box = {
-                    let dx = max_c[0] - center[0];
-                    let dy = max_c[1] - center[1];
-                    let dz = max_c[2] - center[2];
-                    (dx * dx + dy * dy + dz * dz).sqrt()
-                };
                 let mut cand_shell_idxs = Vec::new();
                 for (si, sh) in shells.iter().enumerate() {
-                    let dx = sh.center[0] - center[0];
-                    let dy = sh.center[1] - center[1];
-                    let dz = sh.center[2] - center[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    let thresh = r_box + sh.r_cutoff;
-                    if d2 <= thresh * thresh {
-                        cand_shell_idxs.push(si);
+                    let dx = if sh.center[0] < min_c[0] {
+                        min_c[0] - sh.center[0]
+                    } else if sh.center[0] > max_c[0] {
+                        sh.center[0] - max_c[0]
+                    } else {
+                        0.0
+                    };
+                    let dy = if sh.center[1] < min_c[1] {
+                        min_c[1] - sh.center[1]
+                    } else if sh.center[1] > max_c[1] {
+                        sh.center[1] - max_c[1]
+                    } else {
+                        0.0
+                    };
+                    let dz = if sh.center[2] < min_c[2] {
+                        min_c[2] - sh.center[2]
+                    } else if sh.center[2] > max_c[2] {
+                        sh.center[2] - max_c[2]
+                    } else {
+                        0.0
+                    };
+                    if dx * dx + dy * dy + dz * dz <= sh.r2_cutoff {
+                        let c_sh = sh.center;
+                        let cut2 = sh.r2_cutoff;
+                        if pt_idxs.iter().any(|&orig_g| {
+                            let pt = grid.points[orig_g].coords;
+                            let px = pt[0] - c_sh[0];
+                            let py = pt[1] - c_sh[1];
+                            let pz = pt[2] - c_sh[2];
+                            px * px + py * py + pz * pz <= cut2
+                        }) {
+                            cand_shell_idxs.push(si);
+                        }
                     }
                 }
                 (cand_shell_idxs, pt_idxs)
@@ -632,7 +1064,9 @@ impl RksVxcEngine {
                                 rho_grad: Mutex::new(vec![0.0f64; n_pts * 4]),
                                 wv: Mutex::new(vec![0.0f64; n_pts * 4]),
                             }),
-                            batches: None,
+                            shells: Vec::new(),
+                            cached_batches: Vec::new(),
+                            streaming_batches: Vec::new(),
                             gpu_kernel_invocations: AtomicUsize::new(0),
                             gpu_fallback_invocations: AtomicUsize::new(0),
                         };
@@ -645,7 +1079,7 @@ impl RksVxcEngine {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&m| m > 0);
-        let default_cap = 2560usize << 20;
+        let default_cap = 5632usize << 20;
         let mem_cap = match max_mem {
             Some(m) => default_cap.min(m / 2),
             None => default_cap,
@@ -658,50 +1092,43 @@ impl RksVxcEngine {
                 None => v,
             })
             .unwrap_or(mem_cap);
-        if max_bytes == 0 {
-            return Self {
-                n_ao,
-                use_gpu,
-                gpu: None,
-                batches: None,
-                gpu_kernel_invocations: AtomicUsize::new(0),
-                gpu_fallback_invocations: AtomicUsize::new(init_gpu_fallback),
-            };
-        }
 
+        let limit_bytes = max_bytes as u128;
         let mut total_bytes: u128 = 0;
-        for (cand_shells, pt_idxs) in &batch_meta {
+        let mut used_bytes: u128 = 0;
+        let mut cached_meta_idxs = Vec::with_capacity(batch_meta.len());
+        let mut streaming_meta_idxs = Vec::new();
+        for (bi, (cand_shells, pt_idxs)) in batch_meta.iter().enumerate() {
+            if pt_idxs.is_empty() || cand_shells.is_empty() {
+                continue;
+            }
             let m: usize = cand_shells.iter().map(|&si| shells[si].n_functions()).sum();
             let b = pt_idxs.len();
-            total_bytes += (m as u128) * (b as u128) * 4 * 8;
+            let b_bytes = (m as u128) * (b as u128) * 4 * 8;
+            total_bytes += b_bytes;
+            if used_bytes + b_bytes <= limit_bytes {
+                used_bytes += b_bytes;
+                cached_meta_idxs.push(bi);
+            } else {
+                streaming_meta_idxs.push(bi);
+            }
         }
         if std::env::var_os("CALCHEM_PROFILE").is_some() {
             eprintln!(
-                "[vxc_cache] batches={} bytes={} limit={}",
-                batch_meta.len(),
+                "[vxc_cache] cached_batches={} streaming_batches={} cached_bytes={} total_bytes={} limit={}",
+                cached_meta_idxs.len(),
+                streaming_meta_idxs.len(),
+                used_bytes,
                 total_bytes,
                 max_bytes
             );
         }
-        if total_bytes > max_bytes as u128 {
-            return Self {
-                n_ao,
-                use_gpu,
-                gpu: None,
-                batches: None,
-                gpu_kernel_invocations: AtomicUsize::new(0),
-                gpu_fallback_invocations: AtomicUsize::new(init_gpu_fallback),
-            };
-        }
 
-        // Second pass: evaluate AO values & gradients into contiguous row-major (m x b) blocks.
-        let batches: Vec<CachedAoBatch> = batch_meta
+        let cached_batches: Vec<CachedAoBatch> = cached_meta_idxs
             .par_iter()
-            .filter_map(|(cand_shell_idxs, pt_idxs)| {
+            .map(|&bi| {
+                let (ref cand_shell_idxs, pt_idxs) = batch_meta[bi];
                 let b = pt_idxs.len();
-                if b == 0 || cand_shell_idxs.is_empty() {
-                    return None;
-                }
                 let cand_shells: Vec<&PrecomputedAoShell> =
                     cand_shell_idxs.iter().map(|&si| &shells[si]).collect();
                 let mut ao_indices = Vec::new();
@@ -711,42 +1138,61 @@ impl RksVxcEngine {
                     }
                 }
                 let m = ao_indices.len();
-                let mut ao_to_local = vec![usize::MAX; n_ao];
-                for (li, &mu) in ao_indices.iter().enumerate() {
-                    ao_to_local[mu] = li;
-                }
-
+                let mut coords = Vec::with_capacity(b);
                 let mut weights = Vec::with_capacity(b);
+                for &orig_g in pt_idxs {
+                    let gp = &grid.points[orig_g];
+                    coords.push(gp.coords);
+                    weights.push(gp.weight);
+                }
                 let mut phi = vec![0.0f64; m * b];
                 let mut dphi_x = vec![0.0f64; m * b];
                 let mut dphi_y = vec![0.0f64; m * b];
                 let mut dphi_z = vec![0.0f64; m * b];
-                let mut active = Vec::with_capacity(m);
-
-                for (g, &orig_g) in pt_idxs.iter().enumerate() {
-                    let gp = &grid.points[orig_g];
-                    weights.push(gp.weight);
-                    eval_aos_grad_filtered(&cand_shells, gp.coords, &mut active);
-                    for a in &active {
-                        let li = ao_to_local[a.mu];
-                        if li < m {
-                            let idx = li * b + g;
-                            phi[idx] = a.val;
-                            dphi_x[idx] = a.grad[0];
-                            dphi_y[idx] = a.grad[1];
-                            dphi_z[idx] = a.grad[2];
-                        }
-                    }
-                }
-
-                Some(CachedAoBatch {
+                eval_shells_grad_batch_into(
+                    &cand_shells,
+                    &coords,
+                    &mut phi,
+                    Some(&mut dphi_x),
+                    Some(&mut dphi_y),
+                    Some(&mut dphi_z),
+                );
+                CachedAoBatch {
                     ao_indices,
                     weights,
                     phi,
                     dphi_x,
                     dphi_y,
                     dphi_z,
-                })
+                }
+            })
+            .collect();
+
+        let streaming_batches: Vec<StreamingAoBatch> = streaming_meta_idxs
+            .par_iter()
+            .map(|&bi| {
+                let (ref cand_shell_idxs, pt_idxs) = batch_meta[bi];
+                let b = pt_idxs.len();
+                let mut ao_indices = Vec::new();
+                for &si in cand_shell_idxs {
+                    let sh = &shells[si];
+                    for c in 0..sh.n_functions() {
+                        ao_indices.push(sh.ao_offset + c);
+                    }
+                }
+                let mut coords = Vec::with_capacity(b);
+                let mut weights = Vec::with_capacity(b);
+                for &orig_g in pt_idxs {
+                    let gp = &grid.points[orig_g];
+                    coords.push(gp.coords);
+                    weights.push(gp.weight);
+                }
+                StreamingAoBatch {
+                    cand_shell_indices: cand_shell_idxs.clone(),
+                    ao_indices,
+                    coords,
+                    weights,
+                }
             })
             .collect();
 
@@ -754,7 +1200,9 @@ impl RksVxcEngine {
             n_ao,
             use_gpu,
             gpu: None,
-            batches: Some(batches),
+            shells,
+            cached_batches,
+            streaming_batches,
             gpu_kernel_invocations: AtomicUsize::new(0),
             gpu_fallback_invocations: AtomicUsize::new(init_gpu_fallback),
         }
@@ -843,178 +1291,117 @@ impl RksVxcEngine {
             self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
         }
 
-        let Some(ref batches) = self.batches else {
-            return evaluate_vxc_rks(basis, grid, func, density_total);
-        };
         let n = self.n_ao;
-        if n == 0 || batches.is_empty() {
+        if n == 0 {
             return (0.0, Matrix2D::zeros(n, n));
+        }
+        let n_cached = self.cached_batches.len();
+        let n_total = n_cached + self.streaming_batches.len();
+        if n_total == 0 {
+            return evaluate_vxc_rks(basis, grid, func, density_total);
         }
 
         let p_slice = &density_total.data;
-        let workers = bounded_worker_count(n, 1);
-        let chunk_len = batches.len().div_ceil(workers).max(1);
+        #[cfg(target_arch = "x86_64")]
+        let use_avx512 =
+            std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 =
+            !use_avx512 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let (use_avx512, use_avx2) = (false, false);
 
-        let (e_xc, v_lower) = batches
-            .par_chunks(chunk_len)
-            .map(|batch_slice| {
+        let workers = rayon::current_num_threads().max(1);
+        let n_tasks = (workers * 2).min(n_total).max(1);
+        let (e_xc, v_lower) = (0..n_tasks)
+            .into_par_iter()
+            .map(|tid| {
                 let mut e_loc = 0.0f64;
                 let mut e_comp = 0.0f64;
                 let mut v_loc = vec![0.0f64; n * n];
-                let mut p_sub = Vec::<f64>::new();
-                let mut t_buf = Vec::<f64>::new();
-                let mut z_buf = Vec::<f64>::new();
-                let mut v_sub = Vec::<f64>::new();
-                let mut rho = [0.0f64; BATCH_SIZE];
-                let mut gx = [0.0f64; BATCH_SIZE];
-                let mut gy = [0.0f64; BATCH_SIZE];
-                let mut gz = [0.0f64; BATCH_SIZE];
-                let mut w_vrho = [0.0f64; BATCH_SIZE];
-                let mut wu_x = [0.0f64; BATCH_SIZE];
-                let mut wu_y = [0.0f64; BATCH_SIZE];
-                let mut wu_z = [0.0f64; BATCH_SIZE];
-
-                for batch in batch_slice {
-                    let m = batch.ao_indices.len();
-                    let b = batch.weights.len();
-                    if m == 0 || b == 0 {
-                        continue;
-                    }
-                    let mm = m * m;
-                    let mb = m * b;
-                    if p_sub.len() < mm {
-                        p_sub.resize(mm, 0.0);
-                        v_sub.resize(mm, 0.0);
-                    }
-                    if t_buf.len() < mb {
-                        t_buf.resize(mb, 0.0);
-                        z_buf.resize(mb, 0.0);
-                    }
-
-                    // 1. Gather contiguous sub-density P_sub (m x m)
-                    for i in 0..m {
-                        let mu = batch.ao_indices[i];
-                        let row_p = &p_slice[mu * n..(mu + 1) * n];
-                        let dst = &mut p_sub[i * m..(i + 1) * m];
-                        for j in 0..m {
-                            dst[j] = row_p[batch.ao_indices[j]];
-                        }
-                    }
-
-                    // 2. BLAS-3 GEMM: T(m x b) = P_sub(m x m) * Phi(m x b)
-                    calchem_tensor::gemm_nn_into(
-                        m,
-                        b,
-                        m,
-                        &p_sub[..mm],
-                        &batch.phi[..mb],
-                        &mut t_buf[..mb],
-                    );
-
-                    // 3. Evaluate rho and grad_rho (contiguous inner loop over g in 0..b -> AVX2!)
-                    rho[..b].fill(0.0);
-                    gx[..b].fill(0.0);
-                    gy[..b].fill(0.0);
-                    gz[..b].fill(0.0);
-                    for i in 0..m {
-                        let off = i * b;
-                        let t_row = &t_buf[off..off + b];
-                        let p_row = &batch.phi[off..off + b];
-                        let dx_row = &batch.dphi_x[off..off + b];
-                        let dy_row = &batch.dphi_y[off..off + b];
-                        let dz_row = &batch.dphi_z[off..off + b];
-                        for g in 0..b {
-                            let tg = t_row[g];
-                            rho[g] += p_row[g] * tg;
-                            gx[g] += dx_row[g] * tg;
-                            gy[g] += dy_row[g] * tg;
-                            gz[g] += dz_row[g] * tg;
-                        }
-                    }
-
-                    // 4. Evaluate XC functional at each grid point
-                    let mut any_active = false;
-                    for g in 0..b {
-                        let rt = rho[g];
-                        if rt < DENSITY_SCREEN {
-                            w_vrho[g] = 0.0;
-                            wu_x[g] = 0.0;
-                            wu_y[g] = 0.0;
-                            wu_z[g] = 0.0;
-                            continue;
-                        }
-                        any_active = true;
-                        let w = batch.weights[g];
-                        let grad_x = 2.0 * gx[g];
-                        let grad_y = 2.0 * gy[g];
-                        let grad_z = 2.0 * gz[g];
-                        let rho_s = 0.5 * rt;
-                        let g_ss = 0.25 * (grad_x * grad_x + grad_y * grad_y + grad_z * grad_z);
-                        let out = eval_xc_spin(func, rho_s, rho_s, g_ss, g_ss, g_ss);
-
-                        let term = w * out.f_xc - e_comp;
-                        let next = e_loc + term;
-                        e_comp = (next - e_loc) - term;
-                        e_loc = next;
-
-                        w_vrho[g] = 0.5 * w * out.v_rho_a;
-                        let wu_scale = w * (out.v_gamma_aa + 0.5 * out.v_gamma_ab);
-                        wu_x[g] = wu_scale * grad_x;
-                        wu_y[g] = wu_scale * grad_y;
-                        wu_z[g] = wu_scale * grad_z;
-                    }
-                    if !any_active {
-                        continue;
-                    }
-
-                    // 5. Assemble Z(m x b) (contiguous inner loop over g in 0..b -> AVX2!)
-                    for i in 0..m {
-                        let off = i * b;
-                        let z_row = &mut z_buf[off..off + b];
-                        let p_row = &batch.phi[off..off + b];
-                        let dx_row = &batch.dphi_x[off..off + b];
-                        let dy_row = &batch.dphi_y[off..off + b];
-                        let dz_row = &batch.dphi_z[off..off + b];
-                        for g in 0..b {
-                            z_row[g] = w_vrho[g] * p_row[g]
-                                + wu_x[g] * dx_row[g]
-                                + wu_y[g] * dy_row[g]
-                                + wu_z[g] * dz_row[g];
-                        }
-                    }
-
-                    // 6. BLAS-3 GEMM: V_sub(m x m) = Z(m x b) * Phi(m x b)^T
-                    calchem_tensor::gemm_nt_into(
-                        m,
-                        m,
-                        b,
-                        &z_buf[..mb],
-                        &batch.phi[..mb],
-                        &mut v_sub[..mm],
-                    );
-
-                    // 7. Scatter symmetrized (V_sub + V_sub^T) into lower triangle of v_loc
-                    for i in 0..m {
-                        let mu = batch.ao_indices[i];
-                        let row_out = &mut v_loc[mu * n..(mu + 1) * n];
-                        let vi_off = i * m;
-                        for j in 0..=i {
-                            let nu = batch.ao_indices[j];
-                            row_out[nu] += v_sub[vi_off + j] + v_sub[j * m + i];
+                let mut ws = RksVxcBatchScratch::new();
+                let mut ao_bufs = StreamAoBufs {
+                    phi: Vec::new(),
+                    dphi_x: Vec::new(),
+                    dphi_y: Vec::new(),
+                    dphi_z: Vec::new(),
+                };
+                let mut cand_shells = Vec::<&PrecomputedAoShell>::new();
+                for batch_idx in (tid..n_total).step_by(n_tasks) {
+                    if batch_idx < n_cached {
+                        let batch = &self.cached_batches[batch_idx];
+                        eval_vxc_batch_blas3(
+                            n,
+                            func,
+                            p_slice,
+                            &batch.ao_indices,
+                            &batch.weights,
+                            &batch.phi,
+                            &batch.dphi_x,
+                            &batch.dphi_y,
+                            &batch.dphi_z,
+                            use_avx512,
+                            use_avx2,
+                            &mut ws,
+                            &mut e_loc,
+                            &mut e_comp,
+                            &mut v_loc,
+                        );
+                    } else {
+                        let sb = &self.streaming_batches[batch_idx - n_cached];
+                        let m = sb.ao_indices.len();
+                        let b = sb.weights.len();
+                        if m > 0 && b > 0 {
+                            cand_shells.clear();
+                            for &si in &sb.cand_shell_indices {
+                                cand_shells.push(&self.shells[si]);
+                            }
+                            let mb = m * b;
+                            if ao_bufs.phi.len() < mb {
+                                ao_bufs.phi.resize(mb, 0.0);
+                                ao_bufs.dphi_x.resize(mb, 0.0);
+                                ao_bufs.dphi_y.resize(mb, 0.0);
+                                ao_bufs.dphi_z.resize(mb, 0.0);
+                            }
+                            eval_shells_grad_batch_into(
+                                &cand_shells,
+                                &sb.coords,
+                                &mut ao_bufs.phi[..mb],
+                                Some(&mut ao_bufs.dphi_x[..mb]),
+                                Some(&mut ao_bufs.dphi_y[..mb]),
+                                Some(&mut ao_bufs.dphi_z[..mb]),
+                            );
+                            eval_vxc_batch_blas3(
+                                n,
+                                func,
+                                p_slice,
+                                &sb.ao_indices,
+                                &sb.weights,
+                                &ao_bufs.phi[..mb],
+                                &ao_bufs.dphi_x[..mb],
+                                &ao_bufs.dphi_y[..mb],
+                                &ao_bufs.dphi_z[..mb],
+                                use_avx512,
+                                use_avx2,
+                                &mut ws,
+                                &mut e_loc,
+                                &mut e_comp,
+                                &mut v_loc,
+                            );
                         }
                     }
                 }
                 (e_loc, v_loc)
             })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .reduce(|(ea, mut va), (eb, vb)| {
-                for (dst, src) in va.iter_mut().zip(vb.iter()) {
-                    *dst += *src;
-                }
-                (ea + eb, va)
-            })
-            .expect("nonempty batches");
+            .reduce(
+                || (0.0f64, vec![0.0f64; n * n]),
+                |(ea, mut va), (eb, vb)| {
+                    for (dst, src) in va.iter_mut().zip(vb.iter()) {
+                        *dst += *src;
+                    }
+                    (ea + eb, va)
+                },
+            );
 
         let mut v_mat = Matrix2D {
             rows: n,
@@ -1811,138 +2198,6 @@ impl UksVxcEngine {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn accumulate_xc_grad_points(
-    chunk: &[GridPoint],
-    mol: &Molecule,
-    n: usize,
-    shells: &[PrecomputedAoShell],
-    pa_slice: &[f64],
-    pb_slice: &[f64],
-    func: XcFunctional,
-    local_grad: &mut [[f64; 3]],
-    active: &mut Vec<AoHessVal>,
-    phi_pa: &mut Vec<f64>,
-    phi_pb: &mut Vec<f64>,
-    gpa: &mut Vec<[f64; 3]>,
-    gpb: &mut Vec<[f64; 3]>,
-) {
-    for gp in chunk {
-        if gp.raw_weight.abs() < 1e-24 {
-            continue;
-        }
-        eval_aos_hess(shells, gp.coords, active);
-        if active.is_empty() {
-            continue;
-        }
-
-        phi_pa.clear();
-        phi_pb.clear();
-        gpa.clear();
-        gpb.clear();
-
-        let mut rho_a = 0.0;
-        let mut rho_b = 0.0;
-        let mut grad_a = [0.0f64; 3];
-        let mut grad_b = [0.0f64; 3];
-
-        for a_i in active.iter() {
-            let row_a = &pa_slice[a_i.mu * n..(a_i.mu + 1) * n];
-            let row_b = &pb_slice[a_i.mu * n..(a_i.mu + 1) * n];
-            let mut sa = 0.0;
-            let mut sb = 0.0;
-            let mut ga_vec = [0.0f64; 3];
-            let mut gb_vec = [0.0f64; 3];
-
-            for a_j in active.iter() {
-                let p_a = row_a[a_j.mu];
-                let p_b = row_b[a_j.mu];
-                sa += p_a * a_j.val;
-                sb += p_b * a_j.val;
-                for q in 0..3 {
-                    ga_vec[q] += p_a * a_j.grad[q];
-                    gb_vec[q] += p_b * a_j.grad[q];
-                }
-            }
-
-            phi_pa.push(sa);
-            phi_pb.push(sb);
-            gpa.push(ga_vec);
-            gpb.push(gb_vec);
-
-            rho_a += a_i.val * sa;
-            rho_b += a_i.val * sb;
-            for q in 0..3 {
-                grad_a[q] += 2.0 * a_i.grad[q] * sa;
-                grad_b[q] += 2.0 * a_i.grad[q] * sb;
-            }
-        }
-
-        let ra = rho_a.max(0.0);
-        let rb = rho_b.max(0.0);
-        if ra + rb < DENSITY_SCREEN {
-            continue;
-        }
-
-        let gaa = dot3(grad_a, grad_a);
-        let gab = dot3(grad_a, grad_b);
-        let gbb = dot3(grad_b, grad_b);
-        let out = eval_xc_spin(func, ra, rb, gaa, gab, gbb);
-
-        let w = gp.weight;
-        if w.abs() > 1e-24 {
-            let ua = [
-                2.0 * out.v_gamma_aa * grad_a[0] + out.v_gamma_ab * grad_b[0],
-                2.0 * out.v_gamma_aa * grad_a[1] + out.v_gamma_ab * grad_b[1],
-                2.0 * out.v_gamma_aa * grad_a[2] + out.v_gamma_ab * grad_b[2],
-            ];
-            let ub = [
-                2.0 * out.v_gamma_bb * grad_b[0] + out.v_gamma_ab * grad_a[0],
-                2.0 * out.v_gamma_bb * grad_b[1] + out.v_gamma_ab * grad_a[1],
-                2.0 * out.v_gamma_bb * grad_b[2] + out.v_gamma_ab * grad_a[2],
-            ];
-
-            let mut sum_ao_force = [0.0f64; 3];
-
-            for (idx, a_i) in active.iter().enumerate() {
-                let atom = a_i.atom_index;
-                let sa = phi_pa[idx];
-                let sb = phi_pb[idx];
-                let ua_dot_gpa = dot3(ua, gpa[idx]);
-                let ub_dot_gpb = dot3(ub, gpb[idx]);
-
-                for q in 0..3 {
-                    let dphi_dq = a_i.grad[q];
-                    let hrow = a_i.hess_row(q);
-
-                    let term_a = out.v_rho_a * dphi_dq * sa
-                        + dot3(ua, hrow) * sa
-                        + dphi_dq * ua_dot_gpa;
-                    let term_b = out.v_rho_b * dphi_dq * sb
-                        + dot3(ub, hrow) * sb
-                        + dphi_dq * ub_dot_gpb;
-
-                    let f_aq = -2.0 * w * (term_a + term_b);
-                    local_grad[atom][q] += f_aq;
-                    sum_ao_force[q] += f_aq;
-                }
-            }
-
-            for q in 0..3 {
-                local_grad[gp.host_atom][q] -= sum_ao_force[q];
-            }
-        }
-
-        becke_weight_nuclear_gradient(
-            mol,
-            gp.host_atom,
-            gp.coords,
-            gp.raw_weight,
-            local_grad,
-            out.f_xc,
-        );
-    }
-}
-
 /// Evaluates the exact analytical nuclear gradient $\left.\frac{\partial E_{\text{xc}}}{\partial \mathbf{R}_A}\right|_{P^\alpha, P^\beta}$
 /// in Eh/Bohr for both closed-shell (`pa = pb = 0.5 * P_total`) and open-shell (`pa, pb`) Kohn-Sham DFT.
 pub fn xc_nuclear_gradient(
@@ -1954,6 +2209,423 @@ pub fn xc_nuclear_gradient(
     pb: &Matrix2D,
 ) -> Vec<[f64; 3]> {
     xc_nuclear_gradient_with_gpu(mol, basis, grid, func, pa, pb, false).0
+}
+
+struct XcGradBatchWs {
+    coords: Vec<[f64; 3]>,
+    raw_weights: Vec<f64>,
+    weights: Vec<f64>,
+    host_atoms: Vec<usize>,
+    ao_indices: Vec<usize>,
+    ao_atoms: Vec<usize>,
+    ao_4b: Vec<f64>,
+    hxx: Vec<f64>,
+    hxy: Vec<f64>,
+    hxz: Vec<f64>,
+    hyy: Vec<f64>,
+    hyz: Vec<f64>,
+    hzz: Vec<f64>,
+    pa_sub: Vec<f64>,
+    pb_sub: Vec<f64>,
+    ta_4b: Vec<f64>,
+    tb_4b: Vec<f64>,
+}
+
+impl XcGradBatchWs {
+    fn with_capacity(max_pts: usize) -> Self {
+        Self {
+            coords: Vec::with_capacity(max_pts),
+            raw_weights: Vec::with_capacity(max_pts),
+            weights: Vec::with_capacity(max_pts),
+            host_atoms: Vec::with_capacity(max_pts),
+            ao_indices: Vec::new(),
+            ao_atoms: Vec::new(),
+            ao_4b: Vec::new(),
+            hxx: Vec::new(),
+            hxy: Vec::new(),
+            hxz: Vec::new(),
+            hyy: Vec::new(),
+            hyz: Vec::new(),
+            hzz: Vec::new(),
+            pa_sub: Vec::new(),
+            pb_sub: Vec::new(),
+            ta_4b: Vec::new(),
+            tb_4b: Vec::new(),
+        }
+    }
+
+    fn clear_points(&mut self) {
+        self.coords.clear();
+        self.raw_weights.clear();
+        self.weights.clear();
+        self.host_atoms.clear();
+    }
+
+    fn push_point(&mut self, gp: &GridPoint) {
+        if gp.raw_weight.abs() >= 1e-24 {
+            self.coords.push(gp.coords);
+            self.raw_weights.push(gp.raw_weight);
+            self.weights.push(gp.weight);
+            self.host_atoms.push(gp.host_atom);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_xc_grad_batch_blas3<'a>(
+    mol: &Molecule,
+    n: usize,
+    shells: &'a [PrecomputedAoShell],
+    pa_slice: &[f64],
+    pb_slice: &[f64],
+    is_closed_shell: bool,
+    func: XcFunctional,
+    local_grad: &mut [[f64; 3]],
+    ws: &mut XcGradBatchWs,
+    cand_shells: &mut Vec<&'a PrecomputedAoShell>,
+) {
+    let b = ws.coords.len();
+    if b == 0 {
+        return;
+    }
+    debug_assert!(b <= BATCH_SIZE);
+
+    let mut min_c = [f64::INFINITY; 3];
+    let mut max_c = [-f64::INFINITY; 3];
+    for c in &ws.coords[..b] {
+        for q in 0..3 {
+            if c[q] < min_c[q] {
+                min_c[q] = c[q];
+            }
+            if c[q] > max_c[q] {
+                max_c[q] = c[q];
+            }
+        }
+    }
+    let center = [
+        0.5 * (min_c[0] + max_c[0]),
+        0.5 * (min_c[1] + max_c[1]),
+        0.5 * (min_c[2] + max_c[2]),
+    ];
+    let r_box = {
+        let dx = max_c[0] - center[0];
+        let dy = max_c[1] - center[1];
+        let dz = max_c[2] - center[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+
+    cand_shells.clear();
+    ws.ao_indices.clear();
+    ws.ao_atoms.clear();
+    for sh in shells {
+        let dx = sh.center[0] - center[0];
+        let dy = sh.center[1] - center[1];
+        let dz = sh.center[2] - center[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let thresh = r_box + sh.r_cutoff;
+        if d2 <= thresh * thresh {
+            cand_shells.push(sh);
+            let nf = sh.n_functions();
+            for ic in 0..nf {
+                ws.ao_indices.push(sh.ao_offset + ic);
+                ws.ao_atoms.push(sh.atom_index);
+            }
+        }
+    }
+    let m = ws.ao_indices.len();
+    if m == 0 {
+        return;
+    }
+
+    let mb = m * b;
+    let stride4 = 4 * b;
+    let m4b = m * stride4;
+    let mm = m * m;
+    if ws.ao_4b.len() < m4b {
+        ws.ao_4b.resize(m4b, 0.0);
+        ws.ta_4b.resize(m4b, 0.0);
+    }
+    if ws.hxx.len() < mb {
+        ws.hxx.resize(mb, 0.0);
+        ws.hxy.resize(mb, 0.0);
+        ws.hxz.resize(mb, 0.0);
+        ws.hyy.resize(mb, 0.0);
+        ws.hyz.resize(mb, 0.0);
+        ws.hzz.resize(mb, 0.0);
+    }
+    if ws.pa_sub.len() < mm {
+        ws.pa_sub.resize(mm, 0.0);
+    }
+    if !is_closed_shell {
+        if ws.pb_sub.len() < mm {
+            ws.pb_sub.resize(mm, 0.0);
+        }
+        if ws.tb_4b.len() < m4b {
+            ws.tb_4b.resize(m4b, 0.0);
+        }
+    }
+
+    eval_shells_hess_batch_into(
+        cand_shells,
+        &ws.coords[..b],
+        &mut ws.ao_4b[..m4b],
+        &mut ws.hxx[..mb],
+        &mut ws.hxy[..mb],
+        &mut ws.hxz[..mb],
+        &mut ws.hyy[..mb],
+        &mut ws.hyz[..mb],
+        &mut ws.hzz[..mb],
+    );
+
+    if is_closed_shell {
+        for (r, &mu) in ws.ao_indices.iter().enumerate() {
+            let p_row = &pa_slice[mu * n..(mu + 1) * n];
+            let dst_row = &mut ws.pa_sub[r * m..(r + 1) * m];
+            for (c, &nu) in ws.ao_indices.iter().enumerate() {
+                dst_row[c] = p_row[nu];
+            }
+        }
+        calchem_tensor::gemm_nn_into(m, stride4, m, &ws.pa_sub[..mm], &ws.ao_4b[..m4b], &mut ws.ta_4b[..m4b]);
+    } else {
+        for (r, &mu) in ws.ao_indices.iter().enumerate() {
+            let pa_row = &pa_slice[mu * n..(mu + 1) * n];
+            let pb_row = &pb_slice[mu * n..(mu + 1) * n];
+            let da_row = &mut ws.pa_sub[r * m..(r + 1) * m];
+            let db_row = &mut ws.pb_sub[r * m..(r + 1) * m];
+            for (c, &nu) in ws.ao_indices.iter().enumerate() {
+                da_row[c] = pa_row[nu];
+                db_row[c] = pb_row[nu];
+            }
+        }
+        calchem_tensor::gemm_nn_into(m, stride4, m, &ws.pa_sub[..mm], &ws.ao_4b[..m4b], &mut ws.ta_4b[..m4b]);
+        calchem_tensor::gemm_nn_into(m, stride4, m, &ws.pb_sub[..mm], &ws.ao_4b[..m4b], &mut ws.tb_4b[..m4b]);
+    }
+
+    let mut rho_a = [0.0f64; BATCH_SIZE];
+    let mut gax = [0.0f64; BATCH_SIZE];
+    let mut gay = [0.0f64; BATCH_SIZE];
+    let mut gaz = [0.0f64; BATCH_SIZE];
+    for r in 0..m {
+        let a_off = r * stride4;
+        let phi_r = &ws.ao_4b[a_off..a_off + b];
+        let gx_r = &ws.ao_4b[a_off + b..a_off + 2 * b];
+        let gy_r = &ws.ao_4b[a_off + 2 * b..a_off + 3 * b];
+        let gz_r = &ws.ao_4b[a_off + 3 * b..a_off + 4 * b];
+        let sa_r = &ws.ta_4b[a_off..a_off + b];
+        for g in 0..b {
+            let s = sa_r[g];
+            rho_a[g] += phi_r[g] * s;
+            gax[g] += 2.0 * gx_r[g] * s;
+            gay[g] += 2.0 * gy_r[g] * s;
+            gaz[g] += 2.0 * gz_r[g] * s;
+        }
+    }
+
+    let (mut rho_b, mut gbx, mut gby, mut gbz) = if is_closed_shell {
+        (rho_a, gax, gay, gaz)
+    } else {
+        ([0.0f64; BATCH_SIZE], [0.0f64; BATCH_SIZE], [0.0f64; BATCH_SIZE], [0.0f64; BATCH_SIZE])
+    };
+    if !is_closed_shell {
+        for r in 0..m {
+            let a_off = r * stride4;
+            let phi_r = &ws.ao_4b[a_off..a_off + b];
+            let gx_r = &ws.ao_4b[a_off + b..a_off + 2 * b];
+            let gy_r = &ws.ao_4b[a_off + 2 * b..a_off + 3 * b];
+            let gz_r = &ws.ao_4b[a_off + 3 * b..a_off + 4 * b];
+            let sb_r = &ws.tb_4b[a_off..a_off + b];
+            for g in 0..b {
+                let s = sb_r[g];
+                rho_b[g] += phi_r[g] * s;
+                gbx[g] += 2.0 * gx_r[g] * s;
+                gby[g] += 2.0 * gy_r[g] * s;
+                gbz[g] += 2.0 * gz_r[g] * s;
+            }
+        }
+    }
+
+    let mut active_pt = [false; BATCH_SIZE];
+    let mut f_xc_pts = [0.0f64; BATCH_SIZE];
+    let mut w_vra = [0.0f64; BATCH_SIZE];
+    let mut w_uax = [0.0f64; BATCH_SIZE];
+    let mut w_uay = [0.0f64; BATCH_SIZE];
+    let mut w_uaz = [0.0f64; BATCH_SIZE];
+    let mut w_vrb = [0.0f64; BATCH_SIZE];
+    let mut w_ubx = [0.0f64; BATCH_SIZE];
+    let mut w_uby = [0.0f64; BATCH_SIZE];
+    let mut w_ubz = [0.0f64; BATCH_SIZE];
+
+    let mut any_weight = false;
+    let mut any_active = false;
+    for g in 0..b {
+        let ra = rho_a[g].max(0.0);
+        let rb = rho_b[g].max(0.0);
+        if ra + rb < DENSITY_SCREEN {
+            continue;
+        }
+        any_active = true;
+        active_pt[g] = true;
+        let gaa = gax[g] * gax[g] + gay[g] * gay[g] + gaz[g] * gaz[g];
+        let gab = gax[g] * gbx[g] + gay[g] * gby[g] + gaz[g] * gbz[g];
+        let gbb = gbx[g] * gbx[g] + gby[g] * gby[g] + gbz[g] * gbz[g];
+        let out = eval_xc_spin(func, ra, rb, gaa, gab, gbb);
+        f_xc_pts[g] = out.f_xc;
+
+        let w = ws.weights[g];
+        if w.abs() > 1e-24 {
+            any_weight = true;
+            if is_closed_shell {
+                let c = -4.0 * w;
+                let ua_fac = 2.0 * out.v_gamma_aa + out.v_gamma_ab;
+                w_vra[g] = c * out.v_rho_a;
+                w_uax[g] = c * ua_fac * gax[g];
+                w_uay[g] = c * ua_fac * gay[g];
+                w_uaz[g] = c * ua_fac * gaz[g];
+            } else {
+                let c = -2.0 * w;
+                let ua_x = 2.0 * out.v_gamma_aa * gax[g] + out.v_gamma_ab * gbx[g];
+                let ua_y = 2.0 * out.v_gamma_aa * gay[g] + out.v_gamma_ab * gby[g];
+                let ua_z = 2.0 * out.v_gamma_aa * gaz[g] + out.v_gamma_ab * gbz[g];
+                let ub_x = 2.0 * out.v_gamma_bb * gbx[g] + out.v_gamma_ab * gax[g];
+                let ub_y = 2.0 * out.v_gamma_bb * gby[g] + out.v_gamma_ab * gay[g];
+                let ub_z = 2.0 * out.v_gamma_bb * gbz[g] + out.v_gamma_ab * gaz[g];
+                w_vra[g] = c * out.v_rho_a;
+                w_uax[g] = c * ua_x;
+                w_uay[g] = c * ua_y;
+                w_uaz[g] = c * ua_z;
+                w_vrb[g] = c * out.v_rho_b;
+                w_ubx[g] = c * ub_x;
+                w_uby[g] = c * ub_y;
+                w_ubz[g] = c * ub_z;
+            }
+        }
+    }
+
+    if !any_active {
+        return;
+    }
+
+    let mut sum_fx = [0.0f64; BATCH_SIZE];
+    let mut sum_fy = [0.0f64; BATCH_SIZE];
+    let mut sum_fz = [0.0f64; BATCH_SIZE];
+
+    if any_weight {
+        for r in 0..m {
+            let row_atom = ws.ao_atoms[r];
+            let a_off = r * stride4;
+            let h_off = r * b;
+            let gx_r = &ws.ao_4b[a_off + b..a_off + 2 * b];
+            let gy_r = &ws.ao_4b[a_off + 2 * b..a_off + 3 * b];
+            let gz_r = &ws.ao_4b[a_off + 3 * b..a_off + 4 * b];
+            let hxx_r = &ws.hxx[h_off..h_off + b];
+            let hxy_r = &ws.hxy[h_off..h_off + b];
+            let hxz_r = &ws.hxz[h_off..h_off + b];
+            let hyy_r = &ws.hyy[h_off..h_off + b];
+            let hyz_r = &ws.hyz[h_off..h_off + b];
+            let hzz_r = &ws.hzz[h_off..h_off + b];
+            let sa_r = &ws.ta_4b[a_off..a_off + b];
+            let gpax_r = &ws.ta_4b[a_off + b..a_off + 2 * b];
+            let gpay_r = &ws.ta_4b[a_off + 2 * b..a_off + 3 * b];
+            let gpaz_r = &ws.ta_4b[a_off + 3 * b..a_off + 4 * b];
+
+            let mut fx_row = 0.0f64;
+            let mut fy_row = 0.0f64;
+            let mut fz_row = 0.0f64;
+
+            if is_closed_shell {
+                for g in 0..b {
+                    let gx = gx_r[g];
+                    let gy = gy_r[g];
+                    let gz = gz_r[g];
+                    let sa = sa_r[g];
+                    let vr = w_vra[g];
+                    let ux = w_uax[g];
+                    let uy = w_uay[g];
+                    let uz = w_uaz[g];
+                    let u_gpa = ux * gpax_r[g] + uy * gpay_r[g] + uz * gpaz_r[g];
+                    let fx = (vr * gx + ux * hxx_r[g] + uy * hxy_r[g] + uz * hxz_r[g]) * sa + gx * u_gpa;
+                    let fy = (vr * gy + ux * hxy_r[g] + uy * hyy_r[g] + uz * hyz_r[g]) * sa + gy * u_gpa;
+                    let fz = (vr * gz + ux * hxz_r[g] + uy * hyz_r[g] + uz * hzz_r[g]) * sa + gz * u_gpa;
+                    fx_row += fx;
+                    fy_row += fy;
+                    fz_row += fz;
+                    sum_fx[g] += fx;
+                    sum_fy[g] += fy;
+                    sum_fz[g] += fz;
+                }
+            } else {
+                let sb_r = &ws.tb_4b[a_off..a_off + b];
+                let gpbx_r = &ws.tb_4b[a_off + b..a_off + 2 * b];
+                let gpby_r = &ws.tb_4b[a_off + 2 * b..a_off + 3 * b];
+                let gpbz_r = &ws.tb_4b[a_off + 3 * b..a_off + 4 * b];
+                for g in 0..b {
+                    let gx = gx_r[g];
+                    let gy = gy_r[g];
+                    let gz = gz_r[g];
+                    let hxx = hxx_r[g];
+                    let hxy = hxy_r[g];
+                    let hxz = hxz_r[g];
+                    let hyy = hyy_r[g];
+                    let hyz = hyz_r[g];
+                    let hzz = hzz_r[g];
+                    let sa = sa_r[g];
+                    let sb = sb_r[g];
+                    let vra = w_vra[g];
+                    let uax = w_uax[g];
+                    let uay = w_uay[g];
+                    let uaz = w_uaz[g];
+                    let vrb = w_vrb[g];
+                    let ubx = w_ubx[g];
+                    let uby = w_uby[g];
+                    let ubz = w_ubz[g];
+                    let ua_gpa = uax * gpax_r[g] + uay * gpay_r[g] + uaz * gpaz_r[g];
+                    let ub_gpb = ubx * gpbx_r[g] + uby * gpby_r[g] + ubz * gpbz_r[g];
+                    let fx = (vra * gx + uax * hxx + uay * hxy + uaz * hxz) * sa
+                        + gx * ua_gpa
+                        + (vrb * gx + ubx * hxx + uby * hxy + ubz * hxz) * sb
+                        + gx * ub_gpb;
+                    let fy = (vra * gy + uax * hxy + uay * hyy + uaz * hyz) * sa
+                        + gy * ua_gpa
+                        + (vrb * gy + ubx * hxy + uby * hyy + ubz * hyz) * sb
+                        + gy * ub_gpb;
+                    let fz = (vra * gz + uax * hxz + uay * hyz + uaz * hzz) * sa
+                        + gz * ua_gpa
+                        + (vrb * gz + ubx * hxz + uby * hyz + ubz * hzz) * sb
+                        + gz * ub_gpb;
+                    fx_row += fx;
+                    fy_row += fy;
+                    fz_row += fz;
+                    sum_fx[g] += fx;
+                    sum_fy[g] += fy;
+                    sum_fz[g] += fz;
+                }
+            }
+
+            local_grad[row_atom][0] += fx_row;
+            local_grad[row_atom][1] += fy_row;
+            local_grad[row_atom][2] += fz_row;
+        }
+    }
+
+    for g in 0..b {
+        if !active_pt[g] {
+            continue;
+        }
+        let ha = ws.host_atoms[g];
+        if any_weight {
+            local_grad[ha][0] -= sum_fx[g];
+            local_grad[ha][1] -= sum_fy[g];
+            local_grad[ha][2] -= sum_fz[g];
+        }
+        becke_weight_nuclear_gradient(
+            mol,
+            ha,
+            ws.coords[g],
+            ws.raw_weights[g],
+            local_grad,
+            f_xc_pts[g],
+        );
+    }
 }
 
 fn xc_nuclear_gradient_cpu(
@@ -1973,6 +2645,7 @@ fn xc_nuclear_gradient_cpu(
     let shells = PrecomputedAoShell::from_basis(basis);
     let pa_slice = &pa.data;
     let pb_slice = &pb.data;
+    let is_closed_shell = pa_slice == pb_slice;
 
     if let Some((_, radial_min)) = grid.streaming {
         if grid.points.is_empty() {
@@ -1980,15 +2653,16 @@ fn xc_nuclear_gradient_cpu(
             return tasks
                 .into_par_iter()
                 .fold(
-                    || vec![[0.0f64; 3]; n_atoms],
-                    |mut local_grad, (atom_idx, rad_start, rad_end)| {
-                        let mut active: Vec<AoHessVal> = Vec::with_capacity(n);
-                        let mut phi_pa: Vec<f64> = Vec::with_capacity(n);
-                        let mut phi_pb: Vec<f64> = Vec::with_capacity(n);
-                        let mut gpa: Vec<[f64; 3]> = Vec::with_capacity(n);
-                        let mut gpb: Vec<[f64; 3]> = Vec::with_capacity(n);
-                        let mut batch_pts: Vec<GridPoint> = Vec::with_capacity(2048);
-
+                    || {
+                        (
+                            vec![[0.0f64; 3]; n_atoms],
+                            Vec::with_capacity(2048),
+                            XcGradBatchWs::with_capacity(BATCH_SIZE),
+                            Vec::with_capacity(shells.len()),
+                        )
+                    },
+                    |(mut local_grad, mut batch_pts, mut ws, mut cand_shells),
+                     (atom_idx, rad_start, rad_end)| {
                         MolecularGrid::generate_task_points(
                             mol,
                             grid.level,
@@ -1998,24 +2672,28 @@ fn xc_nuclear_gradient_cpu(
                             rad_end,
                             &mut batch_pts,
                         );
-                        accumulate_xc_grad_points(
-                            &batch_pts,
-                            mol,
-                            n,
-                            &shells,
-                            pa_slice,
-                            pb_slice,
-                            func,
-                            &mut local_grad,
-                            &mut active,
-                            &mut phi_pa,
-                            &mut phi_pb,
-                            &mut gpa,
-                            &mut gpb,
-                        );
-                        local_grad
+                        for sub in batch_pts.chunks(BATCH_SIZE) {
+                            ws.clear_points();
+                            for gp in sub {
+                                ws.push_point(gp);
+                            }
+                            accumulate_xc_grad_batch_blas3(
+                                mol,
+                                n,
+                                &shells,
+                                pa_slice,
+                                pb_slice,
+                                is_closed_shell,
+                                func,
+                                &mut local_grad,
+                                &mut ws,
+                                &mut cand_shells,
+                            );
+                        }
+                        (local_grad, batch_pts, ws, cand_shells)
                     },
                 )
+                .map(|(local_grad, _, _, _)| local_grad)
                 .reduce(
                     || vec![[0.0f64; 3]; n_atoms],
                     |mut ga, gb| {
@@ -2030,33 +2708,72 @@ fn xc_nuclear_gradient_cpu(
         }
     }
 
-    grid.points
-        .par_chunks(GRID_CHUNK_SIZE)
-        .map(|chunk| {
-            let mut local_grad = vec![[0.0f64; 3]; n_atoms];
-            let mut active: Vec<AoHessVal> = Vec::with_capacity(n);
-            let mut phi_pa: Vec<f64> = Vec::with_capacity(n);
-            let mut phi_pb: Vec<f64> = Vec::with_capacity(n);
-            let mut gpa: Vec<[f64; 3]> = Vec::with_capacity(n);
-            let mut gpb: Vec<[f64; 3]> = Vec::with_capacity(n);
+    let mut g_min = [f64::INFINITY; 3];
+    let mut g_max = [-f64::INFINITY; 3];
+    let mut active_indices = Vec::with_capacity(grid.points.len());
+    for (orig_g, gp) in grid.points.iter().enumerate() {
+        if gp.raw_weight.abs() < 1e-24 {
+            continue;
+        }
+        active_indices.push(orig_g);
+        for q in 0..3 {
+            if gp.coords[q] < g_min[q] {
+                g_min[q] = gp.coords[q];
+            }
+            if gp.coords[q] > g_max[q] {
+                g_max[q] = gp.coords[q];
+            }
+        }
+    }
+    if active_indices.is_empty() {
+        return vec![[0.0; 3]; n_atoms];
+    }
+    let inv_span = std::array::from_fn(|q| {
+        let span = g_max[q] - g_min[q];
+        if span > 1e-12 {
+            1023.0 / span
+        } else {
+            0.0
+        }
+    });
+    let mut keyed: Vec<(u32, usize)> = active_indices
+        .into_iter()
+        .map(|orig_g| (morton_key_3d(grid.points[orig_g].coords, g_min, inv_span), orig_g))
+        .collect();
+    keyed.sort_unstable_by_key(|&(k, idx)| (k, idx));
+    let sorted_indices: Vec<usize> = keyed.into_iter().map(|(_, idx)| idx).collect();
 
-            accumulate_xc_grad_points(
-                chunk,
-                mol,
-                n,
-                &shells,
-                pa_slice,
-                pb_slice,
-                func,
-                &mut local_grad,
-                &mut active,
-                &mut phi_pa,
-                &mut phi_pb,
-                &mut gpa,
-                &mut gpb,
-            );
-            local_grad
-        })
+    sorted_indices
+        .par_chunks(BATCH_SIZE)
+        .fold(
+            || {
+                (
+                    vec![[0.0f64; 3]; n_atoms],
+                    XcGradBatchWs::with_capacity(BATCH_SIZE),
+                    Vec::with_capacity(shells.len()),
+                )
+            },
+            |(mut local_grad, mut ws, mut cand_shells), pt_idxs| {
+                ws.clear_points();
+                for &idx in pt_idxs {
+                    ws.push_point(&grid.points[idx]);
+                }
+                accumulate_xc_grad_batch_blas3(
+                    mol,
+                    n,
+                    &shells,
+                    pa_slice,
+                    pb_slice,
+                    is_closed_shell,
+                    func,
+                    &mut local_grad,
+                    &mut ws,
+                    &mut cand_shells,
+                );
+                (local_grad, ws, cand_shells)
+            },
+        )
+        .map(|(local_grad, _, _)| local_grad)
         .reduce(
             || vec![[0.0f64; 3]; n_atoms],
             |mut ga, gb| {
@@ -2385,7 +3102,7 @@ mod tests {
     use calchem_basis::BasisSet;
     use calchem_model::{Atom, Molecule};
 
-    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::GPU_ENV_LOCK as GPU_TEST_LOCK;
 
     fn distorted_water(atoms_override: Option<Vec<[f64; 3]>>) -> Molecule {
         let coords = atoms_override.unwrap_or_else(|| {
@@ -2919,5 +3636,53 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f64, f64::max);
         assert!(tight_err < 1e-11, "Tight-VRAM GPU Vxc error {tight_err:.3e}");
+    }
+
+    #[test]
+    fn test_vxc_prefix_cache_and_streaming_blas3_parity() {
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mol = distorted_water(None);
+        let basis = BasisSet::from_name("6-311+g(d,p)", &mol).unwrap();
+        let grid = MolecularGrid::build_for_basis(&mol, &basis, GridLevel::Fine);
+        let p_tot = make_positive_density(basis.n_ao, 5);
+        let (e_ref, v_ref) = evaluate_vxc_rks(&basis, &grid, XcFunctional::B3lyp, &p_tot);
+
+        let prev_cap = std::env::var("CALCHEM_MAX_AO_GRID_BYTES").ok();
+        // 1) Pure streaming BLAS-3 (cap = 0)
+        std::env::set_var("CALCHEM_MAX_AO_GRID_BYTES", "0");
+        let stream_eng = RksVxcEngine::new_with_gpu(&basis, &grid, false);
+        assert!(stream_eng.cached_batches.is_empty());
+        assert!(!stream_eng.streaming_batches.is_empty());
+        let (e_stream, v_stream) = stream_eng.evaluate(&basis, &grid, XcFunctional::B3lyp, &p_tot);
+
+        // 2) Mixed prefix-cache + streaming BLAS-3 (cap = 256 KiB)
+        std::env::set_var("CALCHEM_MAX_AO_GRID_BYTES", "262144");
+        let mixed_eng = RksVxcEngine::new_with_gpu(&basis, &grid, false);
+        assert!(!mixed_eng.cached_batches.is_empty());
+        assert!(!mixed_eng.streaming_batches.is_empty());
+        let (e_mixed, v_mixed) = mixed_eng.evaluate(&basis, &grid, XcFunctional::B3lyp, &p_tot);
+
+        if let Some(prev) = prev_cap {
+            std::env::set_var("CALCHEM_MAX_AO_GRID_BYTES", prev);
+        } else {
+            std::env::remove_var("CALCHEM_MAX_AO_GRID_BYTES");
+        }
+
+        assert!((e_stream - e_ref).abs() < 1e-12);
+        assert!((e_mixed - e_ref).abs() < 1e-12);
+        let err_stream = v_stream
+            .data
+            .iter()
+            .zip(&v_ref.data)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        let err_mixed = v_mixed
+            .data
+            .iter()
+            .zip(&v_ref.data)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(err_stream < 1e-12, "pure streaming Vxc err={err_stream:.3e}");
+        assert!(err_mixed < 1e-12, "mixed cache+streaming Vxc err={err_mixed:.3e}");
     }
 }

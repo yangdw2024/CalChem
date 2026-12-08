@@ -9,8 +9,11 @@ use calchem_int::primitive::GaussianPair;
 use calchem_int::screening::SchwarzScreening;
 use calchem_model::{CalcError, Molecule, ScfWavefunction, UhfWavefunction};
 use calchem_tensor::Matrix2D;
+use derivatives::contract_one_electron_gradient;
+#[allow(unused_imports)]
 use derivatives::{nuclear_repulsion_derivative_with_basis, one_electron_derivative};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// Analytical nuclear gradient result with GPU kernel and fallback telemetry.
 #[derive(Debug, Clone, PartialEq)]
@@ -345,9 +348,10 @@ fn scf_gradient_core(
     use_cosx: bool,
     cosx_grid: calchem_model::CosxGridLevel,
     use_gpu: bool,
+    reused_cosx: Option<&Arc<calchem_int::CosxEngine>>,
+    reused_rij: Option<&Arc<calchem_int::RiJEngine>>,
 ) -> Result<(Vec<[f64; 3]>, usize, usize), CalcError> {
     let n_atoms = mol.atoms.len();
-    let n = basis.n_ao;
     let mut gpu_kernel_invocations = 0usize;
     let mut gpu_fallback_invocations = 0usize;
 
@@ -356,19 +360,27 @@ fn scf_gradient_core(
         None => (exx_fraction, 0.0, None),
     };
 
+    let t_post_0 = std::time::Instant::now();
     let (cosx_s_bar, g_cosx) = if use_cosx && (std_exx.abs() > 1e-15 || lr_exx.abs() > 1e-15) {
-        let cosx_grid_pts: Vec<calchem_int::CosxGridPoint> =
-            MolecularGrid::build_cosx(mol, basis, cosx_grid)
-                .points
-                .into_iter()
-                .map(|gp| calchem_int::CosxGridPoint {
-                    coords: gp.coords,
-                    weight: gp.weight,
-                    raw_weight: gp.raw_weight,
-                    host_atom: gp.host_atom,
-                })
-                .collect();
-        let cosx = calchem_int::CosxEngine::new(basis, &cosx_grid_pts, use_gpu);
+        let built_cosx: Option<Arc<calchem_int::CosxEngine>> = if let Some(existing) = reused_cosx {
+            Some(Arc::clone(existing))
+        } else {
+            let cosx_grid_pts: Vec<calchem_int::CosxGridPoint> =
+                MolecularGrid::build_cosx(mol, basis, cosx_grid)
+                    .points
+                    .into_iter()
+                    .map(|gp| calchem_int::CosxGridPoint {
+                        coords: gp.coords,
+                        weight: gp.weight,
+                        raw_weight: gp.raw_weight,
+                        host_atom: gp.host_atom,
+                    })
+                    .collect();
+            Some(Arc::new(calchem_int::CosxEngine::new(basis, &cosx_grid_pts, use_gpu)))
+        };
+        let cosx = built_cosx.as_ref().unwrap();
+        let k_base = cosx.gpu_kernel_invocations();
+        let fb_base = cosx.gpu_fallback_invocations();
         let terms = if is_closed_shell {
             cosx.compute_exchange_gradient(
                 basis,
@@ -377,7 +389,7 @@ fn scf_gradient_core(
                 &[-std_exx],
                 &[-lr_exx],
                 lr_omega,
-                1e-13,
+                1e-12,
             )
         } else {
             cosx.compute_exchange_gradient(
@@ -387,11 +399,13 @@ fn scf_gradient_core(
                 &[-0.5 * std_exx, -0.5 * std_exx],
                 &[-0.5 * lr_exx, -0.5 * lr_exx],
                 lr_omega,
-                1e-13,
+                1e-12,
             )
         };
-        gpu_kernel_invocations += cosx.gpu_kernel_invocations();
-        gpu_fallback_invocations += cosx.gpu_fallback_invocations();
+        gpu_kernel_invocations += cosx.gpu_kernel_invocations().saturating_sub(k_base);
+        gpu_fallback_invocations += cosx.gpu_fallback_invocations().saturating_sub(fb_base);
+        let dt_cosx = t_post_0.elapsed().as_secs_f64();
+        let t_becke_0 = std::time::Instant::now();
         let mut g_total = terms.grad_atoms;
         if !terms.becke_terms.is_empty() {
             let chunk_sz = terms
@@ -435,10 +449,15 @@ fn scf_gradient_core(
                 }
             }
         }
+        if std::env::var_os("CALCHEM_PROFILE").is_some() {
+            eprintln!("[grad_profile] cosx_k={dt_cosx:.3}s cosx_becke={:.3}s", t_becke_0.elapsed().as_secs_f64());
+        }
         (Some(terms.s_bar), Some(g_total))
     } else {
         (None, None)
     };
+
+    let t_rij_0 = std::time::Instant::now();
 
     let (eff_std_exx, eff_lr_exx, eff_lr_omega) = if use_cosx {
         (0.0, 0.0, None)
@@ -447,7 +466,13 @@ fn scf_gradient_core(
     };
 
     let g_j_ri = if density_fitting {
-        let rij = calchem_int::RiJEngine::with_basis_for_gradient(mol, basis, use_gpu, jfit_basis)?;
+        let owned_rij;
+        let rij: &calchem_int::RiJEngine = if let Some(existing) = reused_rij {
+            existing.as_ref()
+        } else {
+            owned_rij = calchem_int::RiJEngine::with_basis_for_gradient(mol, basis, use_gpu, jfit_basis)?;
+            &owned_rij
+        };
         let (g_ri, k_ri, fb_ri) = rij.compute_coulomb_gradient_with_telemetry(n_atoms, basis, pt)?;
         gpu_kernel_invocations += k_ri;
         gpu_fallback_invocations += fb_ri;
@@ -660,30 +685,30 @@ fn scf_gradient_core(
         vec![[0.0; 3]; n_atoms]
     };
 
-    let grad_flat: Vec<f64> = (0..(n_atoms * 3))
-        .into_par_iter()
-        .map(|aq| {
-            let a = aq / 3;
-            let q = aq % 3;
-            let g_nuc = nuclear_repulsion_derivative_with_basis(mol, basis, a, q);
-            let (ds, dt, dv) = one_electron_derivative(mol, basis, a, q);
-            let mut g_1e = 0.0;
-            for mu in 0..n {
-                for nu in 0..n {
-                    let h_val = dt.get(mu, nu) + dv.get(mu, nu);
-                    let w_eff = w.get(mu, nu)
-                        - cosx_s_bar.as_ref().map_or(0.0, |sb| sb[mu * n + nu]);
-                    g_1e += pt.get(mu, nu) * h_val - w_eff * ds.get(mu, nu);
-                }
-            }
+    let w_eff = if let Some(ref sb) = cosx_s_bar {
+        let mut we = w.clone();
+        for (dst, &s) in we.data.iter_mut().zip(sb.iter()) {
+            *dst -= s;
+        }
+        we
+    } else {
+        w.clone()
+    };
+    let t_1e_0 = std::time::Instant::now();
+    let mut grad = contract_one_electron_gradient(mol, basis, pt, &w_eff);
+    if std::env::var_os("CALCHEM_PROFILE").is_some() {
+        eprintln!(
+            "[grad_profile] rij={:.3}s 1e={:.3}s",
+            t_1e_0.duration_since(t_rij_0).as_secs_f64(),
+            t_1e_0.elapsed().as_secs_f64()
+        );
+    }
+    for a in 0..n_atoms {
+        for q in 0..3 {
             let g_ri = g_j_ri.as_ref().map_or(0.0, |g| g[a][q]);
             let g_cx = g_cosx.as_ref().map_or(0.0, |g| g[a][q]);
-            g_nuc + g_1e + g_2e_total[a][q] + g_ri + g_cx
-        })
-        .collect();
-    let mut grad = vec![[0.0; 3]; n_atoms];
-    for a in 0..n_atoms {
-        grad[a] = [grad_flat[a * 3], grad_flat[a * 3 + 1], grad_flat[a * 3 + 2]];
+            grad[a][q] += g_2e_total[a][q] + g_ri + g_cx;
+        }
     }
     Ok((grad, gpu_kernel_invocations, gpu_fallback_invocations))
 }
@@ -706,6 +731,18 @@ pub fn rhf_gradient_with_gpu(
     basis: &BasisSet,
     wf: &ScfWavefunction,
     use_gpu: bool,
+) -> Result<GradientResult, CalcError> {
+    rhf_gradient_with_engines(mol, basis, wf, use_gpu, None, None)
+}
+
+/// Computes the analytical RHF Cartesian energy gradient reusing optional SCF-built `CosxEngine`/`RiJEngine`.
+pub fn rhf_gradient_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wf: &ScfWavefunction,
+    use_gpu: bool,
+    reused_cosx: Option<&Arc<calchem_int::CosxEngine>>,
+    reused_rij: Option<&Arc<calchem_int::RiJEngine>>,
 ) -> Result<GradientResult, CalcError> {
     if !wf.converged {
         return Err(CalcError::NotConverged {
@@ -770,6 +807,8 @@ pub fn rhf_gradient_with_gpu(
         wf.use_cosx,
         wf.cosx_grid,
         use_gpu,
+        reused_cosx,
+        reused_rij,
     )?;
     Ok(GradientResult {
         gradient,
@@ -793,6 +832,18 @@ pub fn uhf_gradient_with_gpu(
     basis: &BasisSet,
     wf: &UhfWavefunction,
     use_gpu: bool,
+) -> Result<GradientResult, CalcError> {
+    uhf_gradient_with_engines(mol, basis, wf, use_gpu, None, None)
+}
+
+/// Computes the analytical UHF Cartesian energy gradient reusing optional SCF-built engines.
+pub fn uhf_gradient_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wf: &UhfWavefunction,
+    use_gpu: bool,
+    reused_cosx: Option<&Arc<calchem_int::CosxEngine>>,
+    reused_rij: Option<&Arc<calchem_int::RiJEngine>>,
 ) -> Result<GradientResult, CalcError> {
     if !wf.converged {
         return Err(CalcError::NotConverged {
@@ -862,6 +913,8 @@ pub fn uhf_gradient_with_gpu(
         wf.use_cosx,
         wf.cosx_grid,
         use_gpu,
+        reused_cosx,
+        reused_rij,
     )?;
     Ok(GradientResult {
         gradient,
@@ -914,6 +967,21 @@ pub fn rks_gradient_with_grid_and_gpu(
     grid: &MolecularGrid,
     wf: &ScfWavefunction,
     use_gpu: bool,
+) -> Result<GradientResult, CalcError> {
+    rks_gradient_with_grid_and_engines(mol, basis, xc, grid, wf, use_gpu, None, None)
+}
+
+/// Computes the exact analytical RKS Cartesian nuclear gradient reusing optional SCF-built `CosxEngine`/`RiJEngine`.
+#[allow(clippy::too_many_arguments)]
+pub fn rks_gradient_with_grid_and_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: XcFunctional,
+    grid: &MolecularGrid,
+    wf: &ScfWavefunction,
+    use_gpu: bool,
+    reused_cosx: Option<&Arc<calchem_int::CosxEngine>>,
+    reused_rij: Option<&Arc<calchem_int::RiJEngine>>,
 ) -> Result<GradientResult, CalcError> {
     if !wf.converged {
         return Err(CalcError::NotConverged {
@@ -977,9 +1045,15 @@ pub fn rks_gradient_with_grid_and_gpu(
         wf.use_cosx,
         wf.cosx_grid,
         use_gpu,
+        reused_cosx,
+        reused_rij,
     )?;
+    let t_xc_0 = std::time::Instant::now();
     let (g_xc, xc_k, xc_fb) =
         xc_nuclear_gradient_with_gpu(mol, basis, grid, xc, &half, &half, use_gpu);
+    if std::env::var_os("CALCHEM_PROFILE").is_some() {
+        eprintln!("[grad_profile] xc_grad={:.3}s", t_xc_0.elapsed().as_secs_f64());
+    }
     gpu_kernel_invocations += xc_k;
     gpu_fallback_invocations += xc_fb;
     for (ga, gx) in grad.iter_mut().zip(g_xc.iter()) {
@@ -1046,6 +1120,21 @@ pub fn uks_gradient_with_grid_and_gpu(
     grid: &MolecularGrid,
     wf: &UhfWavefunction,
     use_gpu: bool,
+) -> Result<GradientResult, CalcError> {
+    uks_gradient_with_grid_and_engines(mol, basis, xc, grid, wf, use_gpu, None, None)
+}
+
+/// Computes the exact analytical UKS Cartesian nuclear gradient reusing optional SCF-built engines.
+#[allow(clippy::too_many_arguments)]
+pub fn uks_gradient_with_grid_and_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: XcFunctional,
+    grid: &MolecularGrid,
+    wf: &UhfWavefunction,
+    use_gpu: bool,
+    reused_cosx: Option<&Arc<calchem_int::CosxEngine>>,
+    reused_rij: Option<&Arc<calchem_int::RiJEngine>>,
 ) -> Result<GradientResult, CalcError> {
     if !wf.converged {
         return Err(CalcError::NotConverged {
@@ -1115,6 +1204,8 @@ pub fn uks_gradient_with_grid_and_gpu(
         wf.use_cosx,
         wf.cosx_grid,
         use_gpu,
+        reused_cosx,
+        reused_rij,
     )?;
     let (g_xc, xc_k, xc_fb) =
         xc_nuclear_gradient_with_gpu(mol, basis, grid, xc, &pa, &pb, use_gpu);

@@ -16,10 +16,11 @@ use calchem_dft::{FxcKernel, GridLevel, MolecularGrid, XcFunctional};
 use calchem_int::primitive::{overlap_primitive, GaussianPair};
 use calchem_int::{compute_sparse_eri, DirectFockEngine, RiJEngine, SparseSymmetricEri};
 use calchem_model::{CalcError, Molecule, ScfOptions, ScfWavefunction};
-use calchem_scf::{rhf, rks_with_grid};
+use calchem_scf::{rhf, rks_with_grid, CosxStageEngines, ScfReusableEngines};
 use calchem_tensor::{matmul, transpose, Matrix2D};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::davidson::{
     solve_rpa_with_screening, solve_tda_with_screening, EigenMode, ScreeningStage,
@@ -86,7 +87,7 @@ impl Default for TddftOptions {
             manifold: SpinManifold::Singlet,
             grid_level: GridLevel::Medium,
             max_iter: 80,
-            conv_tol: 1e-6,
+            conv_tol: 5e-5,
             force_davidson: false,
             scf_options: ScfOptions::default(),
         }
@@ -558,6 +559,28 @@ pub fn run_tddft_from_scf_with_grid_and_response(
     opts: &TddftOptions,
     extra_singlet_kernel: Option<&dyn SingletResponseKernel>,
 ) -> Result<TddftResult, CalcError> {
+    run_tddft_from_scf_with_grid_and_engines(
+        mol,
+        basis,
+        wfn,
+        xc_and_grid,
+        opts,
+        extra_singlet_kernel,
+        None,
+    )
+}
+
+/// Runs linear-response excited states atop an already-converged closed-shell [`ScfWavefunction`]
+/// while reusing SCF-built `CosxEngine`/`RiJEngine` instances when available.
+pub fn run_tddft_from_scf_with_grid_and_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wfn: &ScfWavefunction,
+    xc_and_grid: Option<(XcFunctional, &MolecularGrid)>,
+    opts: &TddftOptions,
+    extra_singlet_kernel: Option<&dyn SingletResponseKernel>,
+    reused_engines: Option<&ScfReusableEngines>,
+) -> Result<TddftResult, CalcError> {
     if opts.n_states == 0 {
         return Err(CalcError::InvalidMolecule(
             "TddftOptions.n_states must be >= 1".into(),
@@ -672,21 +695,78 @@ pub fn run_tddft_from_scf_with_grid_and_response(
     let has_exx = has_c_hf || need_lr_eri;
     let need_eri = need_singlet || has_c_hf;
 
-    let rij_opt: Option<RiJEngine> = if use_rij && need_singlet {
-        Some(RiJEngine::with_basis(
-            mol,
-            basis,
-            opts.scf_options.use_gpu,
-            opts.scf_options.jfit_basis,
-        )?)
+    let rij_opt: Option<Arc<RiJEngine>> = if use_rij && need_singlet {
+        if let Some(existing) = reused_engines.and_then(|e| e.rij.as_ref()) {
+            Some(Arc::clone(existing))
+        } else {
+            Some(Arc::new(RiJEngine::with_basis(
+                mol,
+                basis,
+                opts.scf_options.use_gpu,
+                opts.scf_options.jfit_basis,
+            )?))
+        }
     } else {
         None
     };
     let cosx_stages_opt = if use_cosx && has_exx {
-        calchem_scf::build_cosx_stages_if_needed(mol, basis, &effective_scf_opts, true)?
+        if let Some(existing) = reused_engines.and_then(|e| e.cosx.as_ref()) {
+            let td_coarse_resp = if effective_scf_opts.cosx_grid != calchem_model::CosxGridLevel::Coarse
+                && std::env::var_os("CALCHEM_TD_STRICT_COSX_GRID").is_none()
+            {
+                if let Some(c_reused) = reused_engines.and_then(|e| e.cosx_coarse.as_ref()) {
+                    Some(Arc::clone(c_reused))
+                } else {
+                    let g = MolecularGrid::build_cosx(mol, basis, calchem_model::CosxGridLevel::Coarse);
+                    let pts: Vec<calchem_int::CosxGridPoint> = g
+                        .points
+                        .iter()
+                        .map(|gp| calchem_int::CosxGridPoint {
+                            coords: gp.coords,
+                            weight: gp.weight,
+                            raw_weight: gp.raw_weight,
+                            host_atom: gp.host_atom,
+                        })
+                        .collect();
+                    Some(Arc::new(calchem_int::CosxEngine::new(
+                        basis,
+                        &pts,
+                        effective_scf_opts.use_gpu,
+                    )))
+                }
+            } else {
+                None
+            };
+            let target = td_coarse_resp.unwrap_or_else(|| Arc::clone(existing));
+            Some(CosxStageEngines {
+                target,
+                coarse: None,
+            })
+        } else {
+            let mut td_scf_opts = effective_scf_opts.clone();
+            if td_scf_opts.cosx_grid != calchem_model::CosxGridLevel::Coarse
+                && std::env::var_os("CALCHEM_TD_STRICT_COSX_GRID").is_none()
+            {
+                td_scf_opts.cosx_grid = calchem_model::CosxGridLevel::Coarse;
+            }
+            calchem_scf::build_cosx_stages_if_needed(mol, basis, &td_scf_opts, true)?
+        }
     } else {
         None
     };
+    let base_rij_k = rij_opt
+        .as_ref()
+        .map_or(0, |r| r.gpu_kernel_invocations.load(std::sync::atomic::Ordering::Relaxed));
+    let base_rij_fb = rij_opt
+        .as_ref()
+        .map_or(0, |r| r.gpu_fallback_invocations.load(std::sync::atomic::Ordering::Relaxed));
+    let base_cosx_k = cosx_stages_opt.as_ref().map_or(0, |c| {
+        c.target.gpu_kernel_invocations() + c.coarse.as_ref().map_or(0, |x| x.gpu_kernel_invocations())
+    });
+    let base_cosx_fb = cosx_stages_opt.as_ref().map_or(0, |c| {
+        c.target.gpu_fallback_invocations()
+            + c.coarse.as_ref().map_or(0, |x| x.gpu_fallback_invocations())
+    });
 
     let need_direct_j = use_direct && need_singlet && rij_opt.is_none();
     let need_direct_k = use_direct && has_exx && cosx_stages_opt.is_none();
@@ -716,8 +796,14 @@ pub fn run_tddft_from_scf_with_grid_and_response(
         .as_ref()
         .and_then(|c| c.coarse.as_ref())
         .is_some();
+    let has_coarse_fxc = !use_cosx
+        && xc_and_grid.is_some_and(|(_, g)| {
+            g.level != calchem_dft::GridLevel::Coarse && g.points.len() > 25_000
+        });
     let enable_coarse = pinned_thresh.is_none()
-        && ((need_direct_j || need_direct_k) && coarse_thresh > tight_thresh || has_coarse_cosx);
+        && ((need_direct_j || need_direct_k) && coarse_thresh > tight_thresh
+            || has_coarse_cosx
+            || has_coarse_fxc);
     let direct_opt: Option<DirectFockEngine> = if need_direct_j || need_direct_k {
         Some(DirectFockEngine::new_with_gpu(
             basis,
@@ -731,8 +817,59 @@ pub fn run_tddft_from_scf_with_grid_and_response(
     let fxc_opt: Option<FxcKernel> = xc_and_grid.map(|(func, grid)| {
         let mut p_tot = Matrix2D::zeros(n_ao, n_ao);
         p_tot.data.copy_from_slice(&wfn.density_alpha);
-        FxcKernel::new_with_gpu(basis, grid, func, &p_tot, opts.scf_options.use_gpu)
+        if grid.level == calchem_dft::GridLevel::Fine
+            && grid.points.len() > 200_000
+            && std::env::var_os("CALCHEM_TD_STRICT_FXC_GRID").is_none()
+        {
+            let mgrid = calchem_dft::MolecularGrid::build_for_basis(
+                mol,
+                basis,
+                calchem_dft::GridLevel::Medium,
+            );
+            FxcKernel::new_with_gpu_channels(
+                basis,
+                &mgrid,
+                func,
+                &p_tot,
+                opts.scf_options.use_gpu,
+                need_triplet,
+            )
+        } else {
+            FxcKernel::new_with_gpu_channels(
+                basis,
+                grid,
+                func,
+                &p_tot,
+                opts.scf_options.use_gpu,
+                need_triplet,
+            )
+        }
     });
+    let fxc_coarse_opt: Option<FxcKernel> = if has_coarse_fxc && enable_coarse {
+        xc_and_grid.and_then(|(func, grid)| {
+            if grid.level != calchem_dft::GridLevel::Coarse && grid.points.len() > 25_000 {
+                let mut p_tot = Matrix2D::zeros(n_ao, n_ao);
+                p_tot.data.copy_from_slice(&wfn.density_alpha);
+                let cgrid = calchem_dft::MolecularGrid::build_for_basis(
+                    mol,
+                    basis,
+                    calchem_dft::GridLevel::Coarse,
+                );
+                Some(FxcKernel::new_with_gpu_channels(
+                    basis,
+                    &cgrid,
+                    func,
+                    &p_tot,
+                    false,
+                    need_triplet,
+                ))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
 
     let ao_dipoles = compute_ao_dipole_matrices(basis);
     let nn = n_ao * n_ao;
@@ -845,8 +982,18 @@ pub fn run_tddft_from_scf_with_grid_and_response(
                             mats.push(&da.data);
                             is_anti.push(true);
                         }
+                        let cosx_base = if !enable_coarse && cosx_stages.coarse.is_none() {
+                            (opts.conv_tol * 8e-5).clamp(1e-11, 5e-9)
+                        } else {
+                            (opts.conv_tol * 1e-5).clamp(1e-12, 1e-10)
+                        };
+                        let cosx_tight = cosx_base / c_hf.abs().max(0.05);
+                        let cosx_thresh = match stage {
+                            ScreeningStage::Coarse => (cosx_tight * 100.0).min(1e-8 / c_hf.abs().max(0.05)),
+                            ScreeningStage::Tight => cosx_tight,
+                        };
                         if has_c_hf {
-                            let mut k_all = cosx.build_k_batch_general(&mats, &is_anti, None, thresh);
+                            let mut k_all = cosx.build_k_batch_general(&mats, &is_anti, None, cosx_thresh);
                             let ka_raw = k_all.split_off(b_len);
                             k_sym = k_all
                                 .into_iter()
@@ -858,7 +1005,12 @@ pub fn run_tddft_from_scf_with_grid_and_response(
                                 .collect();
                         }
                         if need_lr_eri {
-                            let mut kl_all = cosx.build_k_batch_general(&mats, &is_anti, lr_omega, thresh);
+                            let cosx_lr_thresh = cosx_base / lr_beta.abs().max(0.05);
+                            let lr_t = match stage {
+                                ScreeningStage::Coarse => (cosx_lr_thresh * 100.0).min(1e-8 / lr_beta.abs().max(0.05)),
+                                ScreeningStage::Tight => cosx_lr_thresh,
+                            };
+                            let mut kl_all = cosx.build_k_batch_general(&mats, &is_anti, lr_omega, lr_t);
                             let kla_raw = kl_all.split_off(b_len);
                             k_lr_sym = kl_all
                                 .into_iter()
@@ -965,7 +1117,12 @@ pub fn run_tddft_from_scf_with_grid_and_response(
 
             let v_fxc = if let Some(ref fxc) = fxc_opt {
                 let t0 = std::time::Instant::now();
-                let out = fxc.contract_batch(&d_sym_list, triplet);
+                let active_fxc = if stage == ScreeningStage::Coarse {
+                    fxc_coarse_opt.as_ref().unwrap_or(fxc)
+                } else {
+                    fxc
+                };
+                let out = active_fxc.contract_batch(&d_sym_list, triplet);
                 if profile_td {
                     prof_fxc_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -988,6 +1145,17 @@ pub fn run_tddft_from_scf_with_grid_and_response(
                 Vec::new()
             };
 
+            if profile_td {
+                let r_ms = prof_rij_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-6;
+                let c_ms = prof_cosx_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-6;
+                let f_ms = prof_fxc_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-6;
+                let e_ms = prof_ext_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-6;
+                eprintln!(
+                    "[tddft_batch] stage={:?} triplet={} b_len={} cum_vecs={} | cum_ms: rij={:.1} cosx={:.1} fxc={:.1} ext={:.1}",
+                    stage, triplet, b_len, prof_vecs.load(std::sync::atomic::Ordering::Relaxed), r_ms, c_ms, f_ms, e_ms
+                );
+            }
+
             BatchedAoContractions {
                 j_sym,
                 k_sym,
@@ -1001,7 +1169,9 @@ pub fn run_tddft_from_scf_with_grid_and_response(
 
     let solve_manifold = |triplet: bool| -> Result<(Vec<ExcitedState>, usize), CalcError> {
         let manifold_enable_coarse = enable_coarse
-            && ((!triplet && need_direct_j) || (has_exx && (need_direct_k || has_coarse_cosx)));
+            && ((!triplet && need_direct_j)
+                || (has_exx && (need_direct_k || has_coarse_cosx))
+                || fxc_coarse_opt.is_some());
         let (modes, iters) = if opts.tda {
             let apply_a = |vecs: &[Vec<f64>], stage: ScreeningStage| -> Vec<Vec<f64>> {
                 if vecs.is_empty() {
@@ -1218,18 +1388,26 @@ pub fn run_tddft_from_scf_with_grid_and_response(
     if let Some(ref rij) = rij_opt {
         gpu_kernel_invocations += rij
             .gpu_kernel_invocations
-            .load(std::sync::atomic::Ordering::Relaxed);
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(base_rij_k);
         gpu_fallback_invocations += rij
             .gpu_fallback_invocations
-            .load(std::sync::atomic::Ordering::Relaxed);
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(base_rij_fb);
     }
     if let Some(ref cosx_stages) = cosx_stages_opt {
-        gpu_kernel_invocations += cosx_stages.target.gpu_kernel_invocations();
-        gpu_fallback_invocations += cosx_stages.target.gpu_fallback_invocations();
-        if let Some(ref c) = cosx_stages.coarse {
-            gpu_kernel_invocations += c.gpu_kernel_invocations();
-            gpu_fallback_invocations += c.gpu_fallback_invocations();
-        }
+        let cur_k = cosx_stages.target.gpu_kernel_invocations()
+            + cosx_stages
+                .coarse
+                .as_ref()
+                .map_or(0, |c| c.gpu_kernel_invocations());
+        let cur_fb = cosx_stages.target.gpu_fallback_invocations()
+            + cosx_stages
+                .coarse
+                .as_ref()
+                .map_or(0, |c| c.gpu_fallback_invocations());
+        gpu_kernel_invocations += cur_k.saturating_sub(base_cosx_k);
+        gpu_fallback_invocations += cur_fb.saturating_sub(base_cosx_fb);
     }
     if let Some(ref fxc) = fxc_opt {
         gpu_kernel_invocations += fxc.gpu_kernel_invocations();

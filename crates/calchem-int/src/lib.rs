@@ -13,7 +13,7 @@ use calchem_basis::BasisSet;
 use calchem_tensor::Tensor4D;
 use rayon::prelude::*;
 
-pub use boys::{boys, boys_batch, erf_approx};
+pub use boys::{boys, boys_batch, boys_batch_16, erf_approx};
 pub use calchem_cuda::is_cuda_available;
 pub use cosx::{eval_3c1e_shell_pair, eval_md_r0, hermite_tuv_idx, n_hermite_terms, CosxEngine, CosxGridPoint};
 pub use density_fitting::{

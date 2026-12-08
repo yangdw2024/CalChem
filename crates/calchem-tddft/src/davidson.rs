@@ -157,7 +157,7 @@ fn build_initial_guess(diag: &[f64], n_roots: usize) -> Vec<Vec<f64>> {
     let mut order: Vec<usize> = (0..dim).collect();
     order.sort_by(|&a, &b| diag[a].total_cmp(&diag[b]));
 
-    let mut m_init = (n_roots * 2 + 4).min(dim).max(n_roots.min(dim));
+    let mut m_init = (n_roots + 4).min(dim).max(n_roots.min(dim));
     while m_init < dim && (diag[order[m_init]] - diag[order[m_init - 1]]).abs() < 1e-4 {
         m_init += 1;
     }
@@ -253,7 +253,7 @@ where
     } else {
         ScreeningStage::Tight
     };
-    let switch_tol = (conv_tol * 500.0).clamp(5e-4, 1e-2).max(conv_tol);
+    let switch_tol = (conv_tol * 2.0).clamp(4e-5, 1e-3).max(conv_tol);
     let mut v_basis = build_initial_guess(diag, k_roots);
     let mut av_basis = apply_a(&v_basis, stage);
     let mut locked = vec![false; k_roots];
@@ -330,7 +330,7 @@ where
             } else {
                 let gap = (evals[r] - boundary_eval).max(0.0);
                 let eff_buffer_tol = (0.25 * gap).min(buffer_tol).max(root_tol);
-                r_norm > eff_buffer_tol && gap < 0.02 + 2.0 * r_norm
+                r_norm > eff_buffer_tol && gap < 0.015 + 0.5 * r_norm
             };
             if expand {
                 let omega = evals[r];
@@ -649,7 +649,7 @@ where
     } else {
         ScreeningStage::Tight
     };
-    let switch_tol = (conv_tol * 500.0).clamp(5e-4, 1e-2).max(conv_tol);
+    let switch_tol = (conv_tol * 2.0).clamp(4e-5, 1e-3).max(conv_tol);
     let mut v_basis = build_initial_guess(diag, k_roots);
     let (mut wp_basis, mut wm_basis) = apply_apb_amb(&v_basis, stage);
     let mut locked = vec![false; k_roots];
@@ -748,7 +748,7 @@ where
             conv_tol
         };
         let boundary_omega = sub_sols[k_roots.min(active_roots) - 1].0;
-        let buffer_tol = root_tol.max(1e-3);
+        let buffer_tol = root_tol.max(2e-3);
         let mut new_cands: Vec<Vec<f64>> = Vec::new();
 
         for (r, mode) in full_modes.iter().enumerate() {
@@ -758,8 +758,8 @@ where
                 !locked[r]
             } else {
                 let gap = (mode.omega - boundary_omega).max(0.0);
-                let eff_buffer_tol = (0.25 * gap).min(buffer_tol).max(root_tol);
-                r_norm > eff_buffer_tol && gap < 0.02 + 2.0 * r_norm
+                let eff_buffer_tol = (0.5 * gap).min(buffer_tol).max(root_tol);
+                r_norm > eff_buffer_tol && gap < 0.010 + 0.30 * r_norm
             };
             if expand {
                 let omega = mode.omega;
@@ -767,6 +767,8 @@ where
                 let rm = &rm_vecs[r];
                 let mut d_plus = vec![0.0; dim];
                 let mut d_minus = vec![0.0; dim];
+                let mut dx_sq = 0.0f64;
+                let mut dy_sq = 0.0f64;
                 for i in 0..dim {
                     let denom_x = omega - diag[i];
                     let safe_dx = if denom_x.abs() < PRECOND_SHIFT_MIN {
@@ -781,11 +783,15 @@ where
                     let safe_dy = (omega + diag[i]).max(PRECOND_SHIFT_MIN);
                     let dx = 0.5 * (rp[i] + rm[i]) / safe_dx;
                     let dy = -0.5 * (rp[i] - rm[i]) / safe_dy;
+                    dx_sq += dx * dx;
+                    dy_sq += dy * dy;
                     d_plus[i] = dx + dy;
                     d_minus[i] = dx - dy;
                 }
                 new_cands.push(d_plus);
-                new_cands.push(d_minus);
+                if r < k_roots || dy_sq > 0.08 * dx_sq || dx_sq < 1e-24 {
+                    new_cands.push(d_minus);
+                }
             }
         }
 
@@ -799,11 +805,18 @@ where
 
         if stage == ScreeningStage::Coarse && (max_res <= switch_tol || new_cands.is_empty()) {
             let mut collapsed_v: Vec<Vec<f64>> = Vec::with_capacity(active_roots * 2);
-            for mode in &full_modes {
+            for (r, mode) in full_modes.iter().enumerate() {
+                if r >= k_roots && (mode.omega - boundary_omega).max(0.0) >= 0.025 {
+                    continue;
+                }
                 let xpy: Vec<f64> = mode.x.iter().zip(&mode.y).map(|(a, b)| a + b).collect();
-                let xmy: Vec<f64> = mode.x.iter().zip(&mode.y).map(|(a, b)| a - b).collect();
                 append_orthonormal(&mut collapsed_v, xpy);
-                append_orthonormal(&mut collapsed_v, xmy);
+                let x_sq: f64 = mode.x.iter().map(|v| v * v).sum();
+                let y_sq: f64 = mode.y.iter().map(|v| v * v).sum();
+                if y_sq > 0.0064 * x_sq || x_sq < 1e-24 {
+                    let xmy: Vec<f64> = mode.x.iter().zip(&mode.y).map(|(a, b)| a - b).collect();
+                    append_orthonormal(&mut collapsed_v, xmy);
+                }
             }
             v_basis = collapsed_v;
             stage = ScreeningStage::Tight;

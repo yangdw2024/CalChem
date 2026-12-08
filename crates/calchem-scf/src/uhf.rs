@@ -131,6 +131,15 @@ pub fn uhf_with_guess(
     opts: &ScfOptions,
     guess: Option<&crate::guess::InitialGuess>,
 ) -> Result<UhfWavefunction, CalcError> {
+    uhf_with_guess_with_engines(mol, basis, opts, guess).map(|(wf, _)| wf)
+}
+
+pub fn uhf_with_guess_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    opts: &ScfOptions,
+    guess: Option<&crate::guess::InitialGuess>,
+) -> Result<(UhfWavefunction, crate::ScfReusableEngines), CalcError> {
     let use_direct = crate::should_use_direct(basis, opts);
     if use_direct {
         crate::validate_direct_resources_for_method(basis, opts, true)?;
@@ -463,11 +472,12 @@ pub fn uhf_with_guess(
     }
     let e_elec = uhf_electronic_energy(&h_core, &pa, &pb, &fa, &fb);
     let s2 = uhf_s_squared(&pa, &pb, &s, n_alpha, n_beta);
+    let engines = fock_builder.reusable_engines();
     let (gpu_kernel_invocations, gpu_fallback_invocations, rij_metric_truncated_modes) =
         fock_builder.telemetry();
     let diis_disk_backed = diis.is_disk_backed();
 
-    Ok(UhfWavefunction {
+    Ok((UhfWavefunction {
         density_fitting: opts.density_fitting,
         use_cosx: opts.use_cosx,
         cosx_grid: opts.cosx_grid,
@@ -499,5 +509,5 @@ pub fn uhf_with_guess(
             jfit_basis: opts.jfit_basis,
             lindep_dropped_modes,
         },
-    })
+    }, engines))
 }

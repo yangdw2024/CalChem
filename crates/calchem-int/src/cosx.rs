@@ -6,7 +6,7 @@
 //! Coulomb potentials $A_{\mu\lambda}(\mathbf{r}_g)$, supporting both standard and
 //! range-separated (`omega`) exchange across CPU (Rayon) and CUDA GPU backends.
 
-use crate::boys_batch;
+use crate::{boys_batch, boys_batch_16};
 use crate::one_electron::compute_overlap;
 use crate::primitive::GaussianPair;
 use crate::screening::shell_pair_bounds;
@@ -18,7 +18,7 @@ use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-const COSX_BATCH_SIZE: usize = 256;
+const COSX_BATCH_SIZE: usize = 96;
 const COSX_PAIR_SCREEN: f64 = 1e-13;
 const COSX_AO_VAL_SCREEN: f64 = 1e-16;
 const COSX_CHOLESKY_MIN_DIAG: f64 = 1e-14;
@@ -55,7 +55,7 @@ impl CosxAoShell {
             .map(|p| p.exponent)
             .fold(f64::INFINITY, f64::min)
             .max(1e-12);
-        let r2_cutoff = (40.0 + 4.0 * l) / alpha_min;
+        let r2_cutoff = (28.0 + 2.0 * l) / alpha_min;
         let r_cutoff = r2_cutoff.sqrt();
         let prims = sh
             .primitives
@@ -177,22 +177,22 @@ fn eval_shell_grad_at_point(sh: &CosxAoShell, r: [f64; 3], out: &mut [[f64; 3]])
 }
 
 /// Degree-first canonical index of `(t, u, v)` for total Hermite degree `d = t + u + v`.
-#[inline]
-pub fn hermite_tuv_idx(t: usize, u: usize, v: usize) -> usize {
+#[inline(always)]
+pub const fn hermite_tuv_idx(t: usize, u: usize, v: usize) -> usize {
     let s = u + v;
     let d = t + s;
     (d * (d + 1) * (d + 2)) / 6 + (s * (s + 1)) / 2 + v
 }
 
 /// Number of 3D Hermite coefficients of total degree `<= l`.
-#[inline]
-pub fn n_hermite_terms(l: usize) -> usize {
+#[inline(always)]
+pub const fn n_hermite_terms(l: usize) -> usize {
     ((l + 1) * (l + 2) * (l + 3)) / 6
 }
 
 /// Builds 1D McMurchie-Davidson expansion coefficients $E_t^{i, j}$ for $0 \le i \le l_a$,
 /// $0 \le j \le l_b$, $0 \le t \le i + j$, returning `e[(i * (lb + 1) + j) * (max_t + 1) + t]`.
-fn hermite_1d_table(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> Vec<f64> {
+pub(crate) fn hermite_1d_table(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> Vec<f64> {
     let max_t = la + lb;
     let stride_t = max_t + 1;
     let stride_j = lb + 1;
@@ -300,6 +300,1363 @@ pub fn eval_md_r0(
         }
         r[0] = r_base[m];
     }
+}
+
+/// Computes exact unconditional multipole bound factor `0.5 * C_{tuv}` such that
+/// `|R_{tuv}(P - r)| <= prefac / sqrt(gamma) * M_{tuv} / r^{t+u+v+1}`
+/// for all `r > 0`, all `gamma > 0`, and all `omega` (`None` or `Some`).
+fn hermite_r_bound_factor(t: usize, u: usize, v: usize) -> f64 {
+    fn fact(n: usize) -> f64 {
+        (1..=n).fold(1.0_f64, |acc, k| acc * k as f64)
+    }
+    fn gamma_half_plus(m: usize) -> f64 {
+        let mut val = PI.sqrt();
+        for k in 0..m {
+            val *= k as f64 + 0.5;
+        }
+        val
+    }
+    let ft = fact(t);
+    let fu = fact(u);
+    let fv = fact(v);
+    let mut sum = 0.0_f64;
+    for bx in 0..=t / 2 {
+        let ax = t - 2 * bx;
+        let cx = ft / (fact(bx) * fact(ax));
+        for by in 0..=u / 2 {
+            let ay = u - 2 * by;
+            let cy = fu / (fact(by) * fact(ay));
+            for bz in 0..=v / 2 {
+                let az = v - 2 * bz;
+                let cz = fv / (fact(bz) * fact(az));
+                let a_tot = ax + ay + az;
+                let m = a_tot + bx + by + bz;
+                let pow2 = (1u64 << a_tot) as f64;
+                sum += cx * cy * cz * pow2 * gamma_half_plus(m);
+            }
+        }
+    }
+    0.5 * sum
+}
+
+/// Evaluates all 3D Hermite Coulomb terms `R[0..n_herm][0..16]` simultaneously across 16 points
+/// from `dx, dy, dz` and pre-combined `r_base[0..=l_sum][0..16]` (`std_w * R_base_std + lr_w * R_base_lr`).
+#[inline(always)]
+fn md_downward_16_const<const L: usize>(
+    dx: &[f64; 16],
+    dy: &[f64; 16],
+    dz: &[f64; 16],
+    r_base: &[[f64; 16]],
+    r: &mut [[f64; 16]],
+) {
+    r[0] = r_base[L];
+    let mut step = 1usize;
+    while step <= L {
+        let m = L - step;
+        let mut d = step;
+        while d >= 1 {
+            let d_off = (d * (d + 1) * (d + 2)) / 6;
+            let mut s = 0usize;
+            while s <= d {
+                let t = d - s;
+                let s_off = d_off + (s * (s + 1)) / 2;
+                let mut v = 0usize;
+                while v <= s {
+                    let u = s - v;
+                    let dst_idx = s_off + v;
+                    if t > 0 {
+                        let i1 = hermite_tuv_idx(t - 1, u, v);
+                        if t > 1 {
+                            let i2 = hermite_tuv_idx(t - 2, u, v);
+                            let tf = (t - 1) as f64;
+                            for c in 0..16 {
+                                r[dst_idx][c] = dx[c] * r[i1][c] + tf * r[i2][c];
+                            }
+                        } else {
+                            for c in 0..16 {
+                                r[dst_idx][c] = dx[c] * r[i1][c];
+                            }
+                        }
+                    } else if u > 0 {
+                        let i1 = hermite_tuv_idx(0, u - 1, v);
+                        if u > 1 {
+                            let i2 = hermite_tuv_idx(0, u - 2, v);
+                            let uf = (u - 1) as f64;
+                            for c in 0..16 {
+                                r[dst_idx][c] = dy[c] * r[i1][c] + uf * r[i2][c];
+                            }
+                        } else {
+                            for c in 0..16 {
+                                r[dst_idx][c] = dy[c] * r[i1][c];
+                            }
+                        }
+                    } else {
+                        let i1 = hermite_tuv_idx(0, 0, v - 1);
+                        if v > 1 {
+                            let i2 = hermite_tuv_idx(0, 0, v - 2);
+                            let vf = (v - 1) as f64;
+                            for c in 0..16 {
+                                r[dst_idx][c] = dz[c] * r[i1][c] + vf * r[i2][c];
+                            }
+                        } else {
+                            for c in 0..16 {
+                                r[dst_idx][c] = dz[c] * r[i1][c];
+                            }
+                        }
+                    }
+                    v += 1;
+                }
+                s += 1;
+            }
+            d -= 1;
+        }
+        r[0] = r_base[m];
+        step += 1;
+    }
+}
+
+#[inline(always)]
+fn md_downward_16(
+    l_sum: usize,
+    dx: &[f64; 16],
+    dy: &[f64; 16],
+    dz: &[f64; 16],
+    r_base: &[[f64; 16]],
+    r: &mut [[f64; 16]],
+) {
+    match l_sum {
+        0 => {
+            r[0] = r_base[0];
+        }
+        1 => {
+            let rb1 = &r_base[1];
+            for c in 0..16 {
+                r[0][c] = r_base[0][c];
+                r[1][c] = dx[c] * rb1[c];
+                r[2][c] = dy[c] * rb1[c];
+                r[3][c] = dz[c] * rb1[c];
+            }
+        }
+        2 => {
+            let rb0 = &r_base[0];
+            let rb1 = &r_base[1];
+            let rb2 = &r_base[2];
+            for c in 0..16 {
+                let x = dx[c];
+                let y = dy[c];
+                let z = dz[c];
+                let s0 = rb0[c];
+                let s1 = rb1[c];
+                let s2 = rb2[c];
+                let r100 = x * s2;
+                let r010 = y * s2;
+                let r001 = z * s2;
+                r[4][c] = x * r100 + s1;
+                r[5][c] = x * r010;
+                r[6][c] = x * r001;
+                r[7][c] = y * r010 + s1;
+                r[8][c] = y * r001;
+                r[9][c] = z * r001 + s1;
+                r[1][c] = x * s1;
+                r[2][c] = y * s1;
+                r[3][c] = z * s1;
+                r[0][c] = s0;
+            }
+        }
+        3 => {
+            let rb0 = &r_base[0];
+            let rb1 = &r_base[1];
+            let rb2 = &r_base[2];
+            let rb3 = &r_base[3];
+            for c in 0..16 {
+                let x = dx[c];
+                let y = dy[c];
+                let z = dz[c];
+                let s0 = rb0[c];
+                let s1 = rb1[c];
+                let s2 = rb2[c];
+                let s3 = rb3[c];
+                let t100 = x * s3;
+                let t010 = y * s3;
+                let t001 = z * s3;
+                let u200 = x * t100 + s2;
+                let u110 = x * t010;
+                let u101 = x * t001;
+                let u020 = y * t010 + s2;
+                let u011 = y * t001;
+                let u002 = z * t001 + s2;
+                let u100 = x * s2;
+                let u010 = y * s2;
+                let u001 = z * s2;
+                r[10][c] = x * u200 + 2.0 * u100;
+                r[11][c] = x * u110 + u010;
+                r[12][c] = x * u101 + u001;
+                r[13][c] = x * u020;
+                r[14][c] = x * u011;
+                r[15][c] = x * u002;
+                r[16][c] = y * u020 + 2.0 * u010;
+                r[17][c] = y * u011 + u001;
+                r[18][c] = y * u002;
+                r[19][c] = z * u002 + 2.0 * u001;
+                r[4][c] = x * u100 + s1;
+                r[5][c] = x * u010;
+                r[6][c] = x * u001;
+                r[7][c] = y * u010 + s1;
+                r[8][c] = y * u001;
+                r[9][c] = z * u001 + s1;
+                r[1][c] = x * s1;
+                r[2][c] = y * s1;
+                r[3][c] = z * s1;
+                r[0][c] = s0;
+            }
+        }
+        4 => {
+            let rb0 = &r_base[0];
+            let rb1 = &r_base[1];
+            let rb2 = &r_base[2];
+            let rb3 = &r_base[3];
+            let rb4 = &r_base[4];
+            for c in 0..16 {
+                let x = dx[c];
+                let y = dy[c];
+                let z = dz[c];
+                let s0 = rb0[c];
+                let s1 = rb1[c];
+                let s2 = rb2[c];
+                let s3 = rb3[c];
+                let s4 = rb4[c];
+                // step 1: d=1 from s4
+                let a100 = x * s4;
+                let a010 = y * s4;
+                let a001 = z * s4;
+                // step 2: d=2,1 from s3
+                let b200 = x * a100 + s3;
+                let b110 = x * a010;
+                let b101 = x * a001;
+                let b020 = y * a010 + s3;
+                let b011 = y * a001;
+                let b002 = z * a001 + s3;
+                let b100 = x * s3;
+                let b010 = y * s3;
+                let b001 = z * s3;
+                // step 3: d=3,2,1 from s2
+                let c300 = x * b200 + 2.0 * b100;
+                let c210 = x * b110 + b010;
+                let c201 = x * b101 + b001;
+                let c120 = x * b020;
+                let c111 = x * b011;
+                let c102 = x * b002;
+                let c030 = y * b020 + 2.0 * b010;
+                let c021 = y * b011 + b001;
+                let c012 = y * b002;
+                let c003 = z * b002 + 2.0 * b001;
+                let c200 = x * b100 + s2;
+                let c110 = x * b010;
+                let c101 = x * b001;
+                let c020 = y * b010 + s2;
+                let c011 = y * b001;
+                let c002 = z * b001 + s2;
+                let c100 = x * s2;
+                let c010 = y * s2;
+                let c001 = z * s2;
+                // step 4: d=4,3,2,1,0
+                r[20][c] = x * c300 + 3.0 * c200;
+                r[21][c] = x * c210 + 2.0 * c110;
+                r[22][c] = x * c201 + 2.0 * c101;
+                r[23][c] = x * c120 + c020;
+                r[24][c] = x * c111 + c011;
+                r[25][c] = x * c102 + c002;
+                r[26][c] = x * c030;
+                r[27][c] = x * c021;
+                r[28][c] = x * c012;
+                r[29][c] = x * c003;
+                r[30][c] = y * c030 + 3.0 * c020;
+                r[31][c] = y * c021 + 2.0 * c011;
+                r[32][c] = y * c012 + c002;
+                r[33][c] = y * c003;
+                r[34][c] = z * c003 + 3.0 * c002;
+                r[10][c] = x * c200 + 2.0 * c100;
+                r[11][c] = x * c110 + c010;
+                r[12][c] = x * c101 + c001;
+                r[13][c] = x * c020;
+                r[14][c] = x * c011;
+                r[15][c] = x * c002;
+                r[16][c] = y * c020 + 2.0 * c010;
+                r[17][c] = y * c011 + c001;
+                r[18][c] = y * c002;
+                r[19][c] = z * c002 + 2.0 * c001;
+                r[4][c] = x * c100 + s1;
+                r[5][c] = x * c010;
+                r[6][c] = x * c001;
+                r[7][c] = y * c010 + s1;
+                r[8][c] = y * c001;
+                r[9][c] = z * c001 + s1;
+                r[1][c] = x * s1;
+                r[2][c] = y * s1;
+                r[3][c] = z * s1;
+                r[0][c] = s0;
+            }
+        }
+        5 => md_downward_16_const::<5>(dx, dy, dz, r_base, r),
+        6 => md_downward_16_const::<6>(dx, dy, dz, r_base, r),
+        _ => {
+            r[0] = r_base[l_sum];
+            for step in 1..=l_sum {
+                let m = l_sum - step;
+                for d in (1..=step).rev() {
+                    let d_off = (d * (d + 1) * (d + 2)) / 6;
+                    for s in 0..=d {
+                        let t = d - s;
+                        let s_off = d_off + (s * (s + 1)) / 2;
+                        for v in 0..=s {
+                            let u = s - v;
+                            let dst_idx = s_off + v;
+                            if t > 0 {
+                                let i1 = hermite_tuv_idx(t - 1, u, v);
+                                if t > 1 {
+                                    let i2 = hermite_tuv_idx(t - 2, u, v);
+                                    let tf = (t - 1) as f64;
+                                    for c in 0..16 {
+                                        r[dst_idx][c] = dx[c] * r[i1][c] + tf * r[i2][c];
+                                    }
+                                } else {
+                                    for c in 0..16 {
+                                        r[dst_idx][c] = dx[c] * r[i1][c];
+                                    }
+                                }
+                            } else if u > 0 {
+                                let i1 = hermite_tuv_idx(0, u - 1, v);
+                                if u > 1 {
+                                    let i2 = hermite_tuv_idx(0, u - 2, v);
+                                    let uf = (u - 1) as f64;
+                                    for c in 0..16 {
+                                        r[dst_idx][c] = dy[c] * r[i1][c] + uf * r[i2][c];
+                                    }
+                                } else {
+                                    for c in 0..16 {
+                                        r[dst_idx][c] = dy[c] * r[i1][c];
+                                    }
+                                }
+                            } else {
+                                let i1 = hermite_tuv_idx(0, 0, v - 1);
+                                if v > 1 {
+                                    let i2 = hermite_tuv_idx(0, 0, v - 2);
+                                    let vf = (v - 1) as f64;
+                                    for c in 0..16 {
+                                        r[dst_idx][c] = dz[c] * r[i1][c] + vf * r[i2][c];
+                                    }
+                                } else {
+                                    for c in 0..16 {
+                                        r[dst_idx][c] = dz[c] * r[i1][c];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                r[0] = r_base[m];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[inline]
+unsafe fn inv_sqrt_16_avx512(d2: &[f64; 16], inv_r: &mut [f64; 16]) {
+    use std::arch::x86_64::*;
+    let half = _mm512_set1_pd(0.5);
+    let three = _mm512_set1_pd(3.0);
+    let x0 = _mm512_loadu_pd(d2.as_ptr());
+    let x1 = _mm512_loadu_pd(d2.as_ptr().add(8));
+    let mut y0 = _mm512_rsqrt14_pd(x0);
+    let mut y1 = _mm512_rsqrt14_pd(x1);
+    // Two Newton-Raphson iterations lift 14-bit rsqrt14 to full ~56-bit IEEE f64 precision.
+    let yy0 = _mm512_mul_pd(y0, y0);
+    let yy1 = _mm512_mul_pd(y1, y1);
+    y0 = _mm512_mul_pd(_mm512_mul_pd(half, y0), _mm512_fnmadd_pd(x0, yy0, three));
+    y1 = _mm512_mul_pd(_mm512_mul_pd(half, y1), _mm512_fnmadd_pd(x1, yy1, three));
+    let yy0b = _mm512_mul_pd(y0, y0);
+    let yy1b = _mm512_mul_pd(y1, y1);
+    y0 = _mm512_mul_pd(_mm512_mul_pd(half, y0), _mm512_fnmadd_pd(x0, yy0b, three));
+    y1 = _mm512_mul_pd(_mm512_mul_pd(half, y1), _mm512_fnmadd_pd(x1, yy1b, three));
+    _mm512_storeu_pd(inv_r.as_mut_ptr(), y0);
+    _mm512_storeu_pd(inv_r.as_mut_ptr().add(8), y1);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_ss_block16_avx512(
+    prim_slice: &[CosxPrimPair],
+    h_coeff: &[f64],
+    pts: &[[f64; 3]; 16],
+    has_std: bool,
+    std_weight: f64,
+    lr_omega: Option<f64>,
+    lr_weight: f64,
+    pt_cutoff_sq: f64,
+    boys_tbl: &[[f64; 24]],
+    vals: &mut [f64; 16],
+) {
+    const SQRT_PI_HALF: f64 = 0.88622692545275801365_f64;
+    let mut boys_soa = [[0.0f64; 16]; 1];
+    let mut ts = [0.0f64; 16];
+    let mut pc2 = [0.0f64; 16];
+    let mut inv_r = [0.0f64; 16];
+    *vals = [0.0f64; 16];
+    for pr in prim_slice {
+        let w_h = pr.prefac * h_coeff[pr.h_offset];
+        let mut min_pc2 = f64::INFINITY;
+        for c in 0..16 {
+            let dx = pr.p[0] - pts[c][0];
+            let dy = pr.p[1] - pts[c][1];
+            let dz = pr.p[2] - pts[c][2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            pc2[c] = d2;
+            if d2 < min_pc2 {
+                min_pc2 = d2;
+            }
+        }
+        if min_pc2 >= 1.0 && pr.q_sum * pr.q_sum < pt_cutoff_sq * min_pc2 {
+            continue;
+        }
+        if has_std {
+            if pr.gamma * min_pc2 > 42.0 {
+                unsafe { inv_sqrt_16_avx512(&pc2, &mut inv_r) };
+                let sc = std_weight * w_h * SQRT_PI_HALF / pr.gamma.sqrt();
+                for c in 0..16 {
+                    vals[c] += sc * inv_r[c];
+                }
+            } else {
+                for c in 0..16 {
+                    ts[c] = pr.gamma * pc2[c];
+                }
+                unsafe { crate::boys::boys_batch_16_avx512(0, &ts, boys_tbl, &mut boys_soa) };
+                let sc = std_weight * w_h;
+                for c in 0..16 {
+                    vals[c] += sc * boys_soa[0][c];
+                }
+            }
+        }
+        if let Some(w) = lr_omega {
+            let th = w / (w * w + pr.gamma).sqrt();
+            let g_lr = pr.gamma * th * th;
+            if g_lr * min_pc2 > 42.0 {
+                unsafe { inv_sqrt_16_avx512(&pc2, &mut inv_r) };
+                let sc = lr_weight * w_h * th * SQRT_PI_HALF / g_lr.sqrt();
+                for c in 0..16 {
+                    vals[c] += sc * inv_r[c];
+                }
+            } else {
+                for c in 0..16 {
+                    ts[c] = g_lr * pc2[c];
+                }
+                unsafe { crate::boys::boys_batch_16_avx512(0, &ts, boys_tbl, &mut boys_soa) };
+                let sc = lr_weight * w_h * th;
+                for c in 0..16 {
+                    vals[c] += sc * boys_soa[0][c];
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn accum_h_soa_16_sparse(
+    nab: usize,
+    nz_offs: &[u32],
+    nz_idx: &[u8],
+    nz_val: &[f64],
+    r_soa: &[[f64; 16]],
+    a_soa: &mut [[f64; 16]],
+) {
+    for ab in 0..nab {
+        let s = unsafe { *nz_offs.get_unchecked(ab) as usize };
+        let e = unsafe { *nz_offs.get_unchecked(ab + 1) as usize };
+        if s == e {
+            continue;
+        }
+        let mut acc = a_soa[ab];
+        for k in s..e {
+            let h = unsafe { *nz_idx.get_unchecked(k) as usize };
+            let w = unsafe { *nz_val.get_unchecked(k) };
+            let r_row = unsafe { r_soa.get_unchecked(h) };
+            for c in 0..16 {
+                acc[c] += w * r_row[c];
+            }
+        }
+        a_soa[ab] = acc;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_md_and_accum_a_block16_const<const L: usize, const NH: usize, F, I>(
+    nab: usize,
+    prim_slice: &[CosxPrimPair],
+    h_nz_offs: &[u32],
+    h_nz_idx: &[u8],
+    h_nz_val: &[f64],
+    pts: &[[f64; 3]; 16],
+    std_weight: f64,
+    lr_weight: f64,
+    omega: Option<f64>,
+    pt_cutoff_sq: f64,
+    a_soa: &mut [[f64; 16]],
+    mut boys_fn: F,
+    mut inv_sqrt_fn: I,
+) where
+    F: FnMut(usize, &[f64; 16], &mut [[f64; 16]]),
+    I: FnMut(&[f64; 16], &mut [f64; 16]),
+{
+    const SQRT_PI_HALF: f64 = 0.88622692545275801365_f64;
+    a_soa[..nab].fill([0.0; 16]);
+    let mut r_soa = [[0.0f64; 16]; NH];
+    let mut boys_soa = [[0.0f64; 16]; 8];
+    let mut r_base_comb = [[0.0f64; 16]; 8];
+    let mut dx = [0.0f64; 16];
+    let mut dy = [0.0f64; 16];
+    let mut dz = [0.0f64; 16];
+    let mut pc2 = [0.0f64; 16];
+    let mut ts = [0.0f64; 16];
+    let mut inv_r = [0.0f64; 16];
+    let mut inv_r2 = [0.0f64; 16];
+
+    let has_std = std_weight != 0.0;
+    let lr_w_opt = if lr_weight != 0.0 {
+        omega.filter(|w| w.abs() > 1e-12)
+    } else {
+        None
+    };
+
+    // One-center pairs sorted by ascending gamma share a fixed center P: collapse all
+    // far-field asymptotic primitives (`gamma * min_pc2 > 42`) into a single suffix contraction.
+    let one_center_fast = has_std
+        && lr_w_opt.is_none()
+        && !prim_slice.is_empty()
+        && prim_slice[0].far_nz_row_start != u32::MAX;
+    let mut min_pc2_fixed = f64::INFINITY;
+    if one_center_fast {
+        let p = prim_slice[0].p;
+        for c in 0..16 {
+            let x = p[0] - pts[c][0];
+            let y = p[1] - pts[c][1];
+            let z = p[2] - pts[c][2];
+            dx[c] = x;
+            dy[c] = y;
+            dz[c] = z;
+            let d2 = x * x + y * y + z * z;
+            pc2[c] = d2;
+            if d2 < min_pc2_fixed {
+                min_pc2_fixed = d2;
+            }
+        }
+    }
+
+    for pr in prim_slice {
+        if one_center_fast && pr.gamma * min_pc2_fixed > 42.0 {
+            inv_sqrt_fn(&pc2, &mut inv_r);
+            for c in 0..16 {
+                let ir = inv_r[c];
+                inv_r2[c] = ir * ir;
+                r_base_comb[0][c] = std_weight * ir;
+            }
+            for m in 1..=L {
+                let factor = -((2 * m - 1) as f64);
+                for c in 0..16 {
+                    r_base_comb[m][c] = factor * inv_r2[c] * r_base_comb[m - 1][c];
+                }
+            }
+            if L <= 4 {
+                md_downward_16(L, &dx, &dy, &dz, &r_base_comb[..=L], &mut r_soa);
+            } else {
+                md_downward_16_const::<L>(&dx, &dy, &dz, &r_base_comb[..=L], &mut r_soa);
+            }
+            let fstart = pr.far_nz_row_start as usize;
+            accum_h_soa_16_sparse(nab, &h_nz_offs[fstart..], h_nz_idx, h_nz_val, &r_soa, a_soa);
+            return;
+        }
+
+        let min_pc2 = if one_center_fast {
+            min_pc2_fixed
+        } else {
+            let mut m2 = f64::INFINITY;
+            for c in 0..16 {
+                let x = pr.p[0] - pts[c][0];
+                let y = pr.p[1] - pts[c][1];
+                let z = pr.p[2] - pts[c][2];
+                dx[c] = x;
+                dy[c] = y;
+                dz[c] = z;
+                let d2 = x * x + y * y + z * z;
+                pc2[c] = d2;
+                if d2 < m2 {
+                    m2 = d2;
+                }
+            }
+            m2
+        };
+        if min_pc2 >= 1.0 && pr.q_sum * pr.q_sum < pt_cutoff_sq * min_pc2 {
+            continue;
+        }
+        if has_std {
+            let g = pr.gamma;
+            if g * min_pc2 > 42.0 {
+                inv_sqrt_fn(&pc2, &mut inv_r);
+                let c0 = std_weight * pr.prefac * SQRT_PI_HALF / g.sqrt();
+                for c in 0..16 {
+                    let ir = inv_r[c];
+                    inv_r2[c] = ir * ir;
+                    r_base_comb[0][c] = c0 * ir;
+                }
+                for m in 1..=L {
+                    let factor = -((2 * m - 1) as f64);
+                    for c in 0..16 {
+                        r_base_comb[m][c] = factor * inv_r2[c] * r_base_comb[m - 1][c];
+                    }
+                }
+            } else {
+                for c in 0..16 {
+                    ts[c] = g * pc2[c];
+                }
+                boys_fn(L, &ts, &mut boys_soa[..=L]);
+                let scale = -2.0 * g;
+                let mut pwr = std_weight * pr.prefac;
+                for m in 0..=L {
+                    for c in 0..16 {
+                        r_base_comb[m][c] = pwr * boys_soa[m][c];
+                    }
+                    pwr *= scale;
+                }
+            }
+        }
+        if let Some(w) = lr_w_opt {
+            let th = w / (w * w + pr.gamma).sqrt();
+            let g_lr = pr.gamma * th * th;
+            for c in 0..16 {
+                ts[c] = g_lr * pc2[c];
+            }
+            boys_fn(L, &ts, &mut boys_soa[..=L]);
+            let scale = -2.0 * g_lr;
+            let mut pwr = lr_weight * pr.prefac * th;
+            if has_std {
+                for m in 0..=L {
+                    for c in 0..16 {
+                        r_base_comb[m][c] += pwr * boys_soa[m][c];
+                    }
+                    pwr *= scale;
+                }
+            } else {
+                for m in 0..=L {
+                    for c in 0..16 {
+                        r_base_comb[m][c] = pwr * boys_soa[m][c];
+                    }
+                    pwr *= scale;
+                }
+            }
+        }
+
+        if L <= 4 {
+            md_downward_16(L, &dx, &dy, &dz, &r_base_comb[..=L], &mut r_soa);
+        } else {
+            md_downward_16_const::<L>(&dx, &dy, &dz, &r_base_comb[..=L], &mut r_soa);
+        }
+
+        let nz_start = pr.nz_row_start as usize;
+        accum_h_soa_16_sparse(nab, &h_nz_offs[nz_start..], h_nz_idx, h_nz_val, &r_soa, a_soa);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_md_and_accum_a_block16_impl<F, I>(
+    l_sum: usize,
+    nab: usize,
+    _n_herm: usize,
+    prim_slice: &[CosxPrimPair],
+    h_nz_offs: &[u32],
+    h_nz_idx: &[u8],
+    h_nz_val: &[f64],
+    pts: &[[f64; 3]; 16],
+    std_weight: f64,
+    lr_weight: f64,
+    omega: Option<f64>,
+    pt_cutoff_sq: f64,
+    a_soa: &mut [[f64; 16]],
+    boys_fn: F,
+    inv_sqrt_fn: I,
+) where
+    F: FnMut(usize, &[f64; 16], &mut [[f64; 16]]),
+    I: FnMut(&[f64; 16], &mut [f64; 16]),
+{
+    match l_sum {
+        1 => eval_md_and_accum_a_block16_const::<1, 4, _, _>(nab, prim_slice, h_nz_offs, h_nz_idx, h_nz_val, pts, std_weight, lr_weight, omega, pt_cutoff_sq, a_soa, boys_fn, inv_sqrt_fn),
+        2 => eval_md_and_accum_a_block16_const::<2, 10, _, _>(nab, prim_slice, h_nz_offs, h_nz_idx, h_nz_val, pts, std_weight, lr_weight, omega, pt_cutoff_sq, a_soa, boys_fn, inv_sqrt_fn),
+        3 => eval_md_and_accum_a_block16_const::<3, 20, _, _>(nab, prim_slice, h_nz_offs, h_nz_idx, h_nz_val, pts, std_weight, lr_weight, omega, pt_cutoff_sq, a_soa, boys_fn, inv_sqrt_fn),
+        4 => eval_md_and_accum_a_block16_const::<4, 35, _, _>(nab, prim_slice, h_nz_offs, h_nz_idx, h_nz_val, pts, std_weight, lr_weight, omega, pt_cutoff_sq, a_soa, boys_fn, inv_sqrt_fn),
+        5 => eval_md_and_accum_a_block16_const::<5, 56, _, _>(nab, prim_slice, h_nz_offs, h_nz_idx, h_nz_val, pts, std_weight, lr_weight, omega, pt_cutoff_sq, a_soa, boys_fn, inv_sqrt_fn),
+        6 => eval_md_and_accum_a_block16_const::<6, 84, _, _>(nab, prim_slice, h_nz_offs, h_nz_idx, h_nz_val, pts, std_weight, lr_weight, omega, pt_cutoff_sq, a_soa, boys_fn, inv_sqrt_fn),
+        _ => eval_md_and_accum_a_block16_const::<0, 1, _, _>(nab, prim_slice, h_nz_offs, h_nz_idx, h_nz_val, pts, std_weight, lr_weight, omega, pt_cutoff_sq, a_soa, boys_fn, inv_sqrt_fn),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_md_and_accum_a_block16_core(
+    l_sum: usize,
+    nab: usize,
+    n_herm: usize,
+    prim_slice: &[CosxPrimPair],
+    h_nz_offs: &[u32],
+    h_nz_idx: &[u8],
+    h_nz_val: &[f64],
+    pts: &[[f64; 3]; 16],
+    std_weight: f64,
+    lr_weight: f64,
+    omega: Option<f64>,
+    pt_cutoff_sq: f64,
+    a_soa: &mut [[f64; 16]],
+) {
+    eval_md_and_accum_a_block16_impl(
+        l_sum,
+        nab,
+        n_herm,
+        prim_slice,
+        h_nz_offs,
+        h_nz_idx,
+        h_nz_val,
+        pts,
+        std_weight,
+        lr_weight,
+        omega,
+        pt_cutoff_sq,
+        a_soa,
+        |m, ts, out| boys_batch_16(m, ts, out),
+        |pc2, inv| {
+            for c in 0..16 {
+                inv[c] = 1.0 / pc2[c].sqrt();
+            }
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_md_and_accum_a_block16_avx512(
+    l_sum: usize,
+    nab: usize,
+    n_herm: usize,
+    prim_slice: &[CosxPrimPair],
+    h_nz_offs: &[u32],
+    h_nz_idx: &[u8],
+    h_nz_val: &[f64],
+    pts: &[[f64; 3]; 16],
+    std_weight: f64,
+    lr_weight: f64,
+    omega: Option<f64>,
+    pt_cutoff_sq: f64,
+    boys_tbl: &[[f64; 24]],
+    a_soa: &mut [[f64; 16]],
+) {
+    eval_md_and_accum_a_block16_impl(
+        l_sum,
+        nab,
+        n_herm,
+        prim_slice,
+        h_nz_offs,
+        h_nz_idx,
+        h_nz_val,
+        pts,
+        std_weight,
+        lr_weight,
+        omega,
+        pt_cutoff_sq,
+        a_soa,
+        |m, ts, out| unsafe { crate::boys::boys_batch_16_avx512(m, ts, boys_tbl, out) },
+        |pc2, inv| unsafe { inv_sqrt_16_avx512(pc2, inv) },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_md_and_accum_a_block16_avx2(
+    l_sum: usize,
+    nab: usize,
+    n_herm: usize,
+    prim_slice: &[CosxPrimPair],
+    h_nz_offs: &[u32],
+    h_nz_idx: &[u8],
+    h_nz_val: &[f64],
+    pts: &[[f64; 3]; 16],
+    std_weight: f64,
+    lr_weight: f64,
+    omega: Option<f64>,
+    pt_cutoff_sq: f64,
+    a_soa: &mut [[f64; 16]],
+) {
+    eval_md_and_accum_a_block16_impl(
+        l_sum,
+        nab,
+        n_herm,
+        prim_slice,
+        h_nz_offs,
+        h_nz_idx,
+        h_nz_val,
+        pts,
+        std_weight,
+        lr_weight,
+        omega,
+        pt_cutoff_sq,
+        a_soa,
+        |m, ts, out| boys_batch_16(m, ts, out),
+        |pc2, inv| {
+            for c in 0..16 {
+                inv[c] = 1.0 / pc2[c].sqrt();
+            }
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn accum_fg_block16_core(
+    na: usize,
+    nb: usize,
+    off_a: usize,
+    off_b: usize,
+    off_diag: bool,
+    full_batch: bool,
+    b_len: usize,
+    blk_start: usize,
+    chunk: usize,
+    act_g: &[usize],
+    a_soa: &[[f64; 16]],
+    f_spins: &[&[f64]],
+    g_spins: &mut [&mut [f64]],
+    spin_active: &[bool],
+    fa_blk: &mut [[f64; 16]; 10],
+    fb_blk: &mut [[f64; 16]; 10],
+) {
+    for (s, f_in) in f_spins.iter().enumerate() {
+        if !spin_active[s] {
+            continue;
+        }
+        let g_out = &mut *g_spins[s];
+        if full_batch {
+            if off_diag {
+                for ia in 0..na {
+                    let mut ga_acc = [0.0f64; 16];
+                    for ib in 0..nb {
+                        let a_row = &a_soa[ia * nb + ib];
+                        let fb_row = &f_in[(off_b + ib) * b_len + blk_start..];
+                        for c in 0..chunk {
+                            ga_acc[c] += a_row[c] * fb_row[c];
+                        }
+                    }
+                    let dst = &mut g_out[(off_a + ia) * b_len + blk_start..];
+                    for c in 0..chunk {
+                        dst[c] += ga_acc[c];
+                    }
+                }
+                for ib in 0..nb {
+                    let mut gb_acc = [0.0f64; 16];
+                    for ia in 0..na {
+                        let a_row = &a_soa[ia * nb + ib];
+                        let fa_row = &f_in[(off_a + ia) * b_len + blk_start..];
+                        for c in 0..chunk {
+                            gb_acc[c] += a_row[c] * fa_row[c];
+                        }
+                    }
+                    let dst = &mut g_out[(off_b + ib) * b_len + blk_start..];
+                    for c in 0..chunk {
+                        dst[c] += gb_acc[c];
+                    }
+                }
+            } else {
+                for ia in 0..na {
+                    let mut ga_acc = [0.0f64; 16];
+                    for ib in 0..nb {
+                        let a_row = &a_soa[ia * nb + ib];
+                        let fb_row = &f_in[(off_a + ib) * b_len + blk_start..];
+                        for c in 0..chunk {
+                            ga_acc[c] += a_row[c] * fb_row[c];
+                        }
+                    }
+                    let dst = &mut g_out[(off_a + ia) * b_len + blk_start..];
+                    for c in 0..chunk {
+                        dst[c] += ga_acc[c];
+                    }
+                }
+            }
+            continue;
+        }
+        for ia in 0..na {
+            let row = &f_in[(off_a + ia) * b_len..];
+            for c in 0..chunk {
+                fa_blk[ia][c] = row[act_g[blk_start + c]];
+            }
+        }
+        if off_diag {
+            for ib in 0..nb {
+                let row = &f_in[(off_b + ib) * b_len..];
+                for c in 0..chunk {
+                    fb_blk[ib][c] = row[act_g[blk_start + c]];
+                }
+            }
+            for ia in 0..na {
+                let mut ga_acc = [0.0f64; 16];
+                for ib in 0..nb {
+                    let a_row = &a_soa[ia * nb + ib];
+                    let fb_row = &fb_blk[ib];
+                    for c in 0..chunk {
+                        ga_acc[c] += a_row[c] * fb_row[c];
+                    }
+                }
+                let g_row_a = &mut g_out[(off_a + ia) * b_len..(off_a + ia + 1) * b_len];
+                for c in 0..chunk {
+                    g_row_a[act_g[blk_start + c]] += ga_acc[c];
+                }
+            }
+            for ib in 0..nb {
+                let mut gb_acc = [0.0f64; 16];
+                for ia in 0..na {
+                    let a_row = &a_soa[ia * nb + ib];
+                    let fa_row = &fa_blk[ia];
+                    for c in 0..chunk {
+                        gb_acc[c] += a_row[c] * fa_row[c];
+                    }
+                }
+                let g_row_b = &mut g_out[(off_b + ib) * b_len..(off_b + ib + 1) * b_len];
+                for c in 0..chunk {
+                    g_row_b[act_g[blk_start + c]] += gb_acc[c];
+                }
+            }
+        } else {
+            for ia in 0..na {
+                let mut ga_acc = [0.0f64; 16];
+                for ib in 0..nb {
+                    let a_row = &a_soa[ia * nb + ib];
+                    let fb_row = &fa_blk[ib];
+                    for c in 0..chunk {
+                        ga_acc[c] += a_row[c] * fb_row[c];
+                    }
+                }
+                let g_row_a = &mut g_out[(off_a + ia) * b_len..(off_a + ia + 1) * b_len];
+                for c in 0..chunk {
+                    g_row_a[act_g[blk_start + c]] += ga_acc[c];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn accum_fg_block16_avx512(
+    na: usize,
+    nb: usize,
+    off_a: usize,
+    off_b: usize,
+    off_diag: bool,
+    full_batch: bool,
+    b_len: usize,
+    blk_start: usize,
+    chunk: usize,
+    act_g: &[usize],
+    a_soa: &[[f64; 16]],
+    f_spins: &[&[f64]],
+    g_spins: &mut [&mut [f64]],
+    spin_active: &[bool],
+    fa_blk: &mut [[f64; 16]; 10],
+    fb_blk: &mut [[f64; 16]; 10],
+) {
+    if full_batch && chunk == 16 {
+        use std::arch::x86_64::*;
+        unsafe {
+            for (s, f_in) in f_spins.iter().enumerate() {
+                if !spin_active[s] {
+                    continue;
+                }
+                let g_out = &mut *g_spins[s];
+                let f_base = f_in.as_ptr().add(blk_start);
+                let g_base = g_out.as_mut_ptr().add(blk_start);
+                if off_diag {
+                    for ia in 0..na {
+                        let mut ga0 = _mm512_setzero_pd();
+                        let mut ga1 = _mm512_setzero_pd();
+                        let a_off = ia * nb;
+                        for ib in 0..nb {
+                            let a_ptr = a_soa.get_unchecked(a_off + ib).as_ptr();
+                            let fb_ptr = f_base.add((off_b + ib) * b_len);
+                            ga0 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr), _mm512_loadu_pd(fb_ptr), ga0);
+                            ga1 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr.add(8)), _mm512_loadu_pd(fb_ptr.add(8)), ga1);
+                        }
+                        let dst = g_base.add((off_a + ia) * b_len);
+                        _mm512_storeu_pd(dst, _mm512_add_pd(_mm512_loadu_pd(dst), ga0));
+                        _mm512_storeu_pd(dst.add(8), _mm512_add_pd(_mm512_loadu_pd(dst.add(8)), ga1));
+                    }
+                    for ib in 0..nb {
+                        let mut gb0 = _mm512_setzero_pd();
+                        let mut gb1 = _mm512_setzero_pd();
+                        for ia in 0..na {
+                            let a_ptr = a_soa.get_unchecked(ia * nb + ib).as_ptr();
+                            let fa_ptr = f_base.add((off_a + ia) * b_len);
+                            gb0 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr), _mm512_loadu_pd(fa_ptr), gb0);
+                            gb1 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr.add(8)), _mm512_loadu_pd(fa_ptr.add(8)), gb1);
+                        }
+                        let dst = g_base.add((off_b + ib) * b_len);
+                        _mm512_storeu_pd(dst, _mm512_add_pd(_mm512_loadu_pd(dst), gb0));
+                        _mm512_storeu_pd(dst.add(8), _mm512_add_pd(_mm512_loadu_pd(dst.add(8)), gb1));
+                    }
+                } else {
+                    for ia in 0..na {
+                        let mut ga0 = _mm512_setzero_pd();
+                        let mut ga1 = _mm512_setzero_pd();
+                        let a_off = ia * nb;
+                        for ib in 0..nb {
+                            let a_ptr = a_soa.get_unchecked(a_off + ib).as_ptr();
+                            let fb_ptr = f_base.add((off_a + ib) * b_len);
+                            ga0 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr), _mm512_loadu_pd(fb_ptr), ga0);
+                            ga1 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr.add(8)), _mm512_loadu_pd(fb_ptr.add(8)), ga1);
+                        }
+                        let dst = g_base.add((off_a + ia) * b_len);
+                        _mm512_storeu_pd(dst, _mm512_add_pd(_mm512_loadu_pd(dst), ga0));
+                        _mm512_storeu_pd(dst.add(8), _mm512_add_pd(_mm512_loadu_pd(dst.add(8)), ga1));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if chunk > 4 {
+        use std::arch::x86_64::*;
+        let mut g_tmp = [0.0f64; 16];
+        unsafe {
+            for (s, f_in) in f_spins.iter().enumerate() {
+                if !spin_active[s] {
+                    continue;
+                }
+                if full_batch {
+                    for ia in 0..na {
+                        let row = &f_in[(off_a + ia) * b_len + blk_start..];
+                        fa_blk[ia][..chunk].copy_from_slice(&row[..chunk]);
+                    }
+                    if off_diag {
+                        for ib in 0..nb {
+                            let row = &f_in[(off_b + ib) * b_len + blk_start..];
+                            fb_blk[ib][..chunk].copy_from_slice(&row[..chunk]);
+                        }
+                    }
+                } else {
+                    for ia in 0..na {
+                        let row = &f_in[(off_a + ia) * b_len..];
+                        for c in 0..chunk {
+                            fa_blk[ia][c] = *row.get_unchecked(*act_g.get_unchecked(blk_start + c));
+                        }
+                    }
+                    if off_diag {
+                        for ib in 0..nb {
+                            let row = &f_in[(off_b + ib) * b_len..];
+                            for c in 0..chunk {
+                                fb_blk[ib][c] = *row.get_unchecked(*act_g.get_unchecked(blk_start + c));
+                            }
+                        }
+                    }
+                }
+                let g_out = &mut *g_spins[s];
+                let lo_only = chunk <= 8;
+                if off_diag {
+                    for ia in 0..na {
+                        let mut ga0 = _mm512_setzero_pd();
+                        let mut ga1 = _mm512_setzero_pd();
+                        let a_off = ia * nb;
+                        for ib in 0..nb {
+                            let a_ptr = a_soa.get_unchecked(a_off + ib).as_ptr();
+                            let fb_ptr = fb_blk.get_unchecked(ib).as_ptr();
+                            ga0 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr), _mm512_loadu_pd(fb_ptr), ga0);
+                            if !lo_only {
+                                ga1 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr.add(8)), _mm512_loadu_pd(fb_ptr.add(8)), ga1);
+                            }
+                        }
+                        _mm512_storeu_pd(g_tmp.as_mut_ptr(), ga0);
+                        if !lo_only {
+                            _mm512_storeu_pd(g_tmp.as_mut_ptr().add(8), ga1);
+                        }
+                        if full_batch {
+                            let dst = &mut g_out[(off_a + ia) * b_len + blk_start..];
+                            for c in 0..chunk {
+                                dst[c] += g_tmp[c];
+                            }
+                        } else {
+                            let g_row_a = &mut g_out[(off_a + ia) * b_len..(off_a + ia + 1) * b_len];
+                            for c in 0..chunk {
+                                *g_row_a.get_unchecked_mut(*act_g.get_unchecked(blk_start + c)) += g_tmp[c];
+                            }
+                        }
+                    }
+                    for ib in 0..nb {
+                        let mut gb0 = _mm512_setzero_pd();
+                        let mut gb1 = _mm512_setzero_pd();
+                        for ia in 0..na {
+                            let a_ptr = a_soa.get_unchecked(ia * nb + ib).as_ptr();
+                            let fa_ptr = fa_blk.get_unchecked(ia).as_ptr();
+                            gb0 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr), _mm512_loadu_pd(fa_ptr), gb0);
+                            if !lo_only {
+                                gb1 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr.add(8)), _mm512_loadu_pd(fa_ptr.add(8)), gb1);
+                            }
+                        }
+                        _mm512_storeu_pd(g_tmp.as_mut_ptr(), gb0);
+                        if !lo_only {
+                            _mm512_storeu_pd(g_tmp.as_mut_ptr().add(8), gb1);
+                        }
+                        if full_batch {
+                            let dst = &mut g_out[(off_b + ib) * b_len + blk_start..];
+                            for c in 0..chunk {
+                                dst[c] += g_tmp[c];
+                            }
+                        } else {
+                            let g_row_b = &mut g_out[(off_b + ib) * b_len..(off_b + ib + 1) * b_len];
+                            for c in 0..chunk {
+                                *g_row_b.get_unchecked_mut(*act_g.get_unchecked(blk_start + c)) += g_tmp[c];
+                            }
+                        }
+                    }
+                } else {
+                    for ia in 0..na {
+                        let mut ga0 = _mm512_setzero_pd();
+                        let mut ga1 = _mm512_setzero_pd();
+                        let a_off = ia * nb;
+                        for ib in 0..nb {
+                            let a_ptr = a_soa.get_unchecked(a_off + ib).as_ptr();
+                            let fb_ptr = fa_blk.get_unchecked(ib).as_ptr();
+                            ga0 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr), _mm512_loadu_pd(fb_ptr), ga0);
+                            if !lo_only {
+                                ga1 = _mm512_fmadd_pd(_mm512_loadu_pd(a_ptr.add(8)), _mm512_loadu_pd(fb_ptr.add(8)), ga1);
+                            }
+                        }
+                        _mm512_storeu_pd(g_tmp.as_mut_ptr(), ga0);
+                        if !lo_only {
+                            _mm512_storeu_pd(g_tmp.as_mut_ptr().add(8), ga1);
+                        }
+                        if full_batch {
+                            let dst = &mut g_out[(off_a + ia) * b_len + blk_start..];
+                            for c in 0..chunk {
+                                dst[c] += g_tmp[c];
+                            }
+                        } else {
+                            let g_row_a = &mut g_out[(off_a + ia) * b_len..(off_a + ia + 1) * b_len];
+                            for c in 0..chunk {
+                                *g_row_a.get_unchecked_mut(*act_g.get_unchecked(blk_start + c)) += g_tmp[c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    accum_fg_block16_core(
+        na, nb, off_a, off_b, off_diag, full_batch, b_len, blk_start, chunk, act_g, a_soa, f_spins,
+        g_spins, spin_active, fa_blk, fb_blk,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn term_a_accum_m_block16_impl<F>(
+    l_sum_g: usize,
+    nab: usize,
+    n_herm_g: usize,
+    pr: &CosxPrimPair,
+    pts: &[[f64; 3]; 16],
+    d_soa: &[[f64; 16]],
+    chunk: usize,
+    omega: Option<f64>,
+    m_mat: &mut [f64],
+    mut boys_fn: F,
+) where
+    F: FnMut(usize, &[f64; 16], &mut [[f64; 16]]),
+{
+    let mut r_soa = [[0.0f64; 16]; 120];
+    let mut boys_soa = [[0.0f64; 16]; 8];
+    let mut r_base = [[0.0f64; 16]; 8];
+    let mut dx = [0.0f64; 16];
+    let mut dy = [0.0f64; 16];
+    let mut dz = [0.0f64; 16];
+    let mut ts = [0.0f64; 16];
+
+    let (theta, g_eff) = match omega {
+        Some(w) if w.abs() > 1e-12 => {
+            let th = w / (w * w + pr.gamma).sqrt();
+            (th, pr.gamma * th * th)
+        }
+        _ => (1.0, pr.gamma),
+    };
+    for c in 0..16 {
+        let x = pr.p[0] - pts[c][0];
+        let y = pr.p[1] - pts[c][1];
+        let z = pr.p[2] - pts[c][2];
+        dx[c] = x;
+        dy[c] = y;
+        dz[c] = z;
+        ts[c] = g_eff * (x * x + y * y + z * z);
+    }
+    boys_fn(l_sum_g, &ts, &mut boys_soa[..=l_sum_g]);
+    let scale = -2.0 * g_eff;
+    let mut pwr = pr.prefac * theta;
+    for m in 0..=l_sum_g {
+        for c in 0..16 {
+            r_base[m][c] = pwr * boys_soa[m][c];
+        }
+        pwr *= scale;
+    }
+    md_downward_16(l_sum_g, &dx, &dy, &dz, &r_base[..=l_sum_g], &mut r_soa[..n_herm_g]);
+
+    if chunk == 16 {
+        let mut ab = 0usize;
+        while ab + 4 <= nab {
+            let d0 = &d_soa[ab];
+            let d1 = &d_soa[ab + 1];
+            let d2 = &d_soa[ab + 2];
+            let d3 = &d_soa[ab + 3];
+            let (m01, m23) = m_mat[(ab * n_herm_g)..((ab + 4) * n_herm_g)].split_at_mut(2 * n_herm_g);
+            let (m0, m1) = m01.split_at_mut(n_herm_g);
+            let (m2, m3) = m23.split_at_mut(n_herm_g);
+            for h in 0..n_herm_g {
+                let r_row = &r_soa[h];
+                let mut s0 = 0.0f64;
+                let mut s1 = 0.0f64;
+                let mut s2 = 0.0f64;
+                let mut s3 = 0.0f64;
+                for c in 0..16 {
+                    let rv = r_row[c];
+                    s0 += d0[c] * rv;
+                    s1 += d1[c] * rv;
+                    s2 += d2[c] * rv;
+                    s3 += d3[c] * rv;
+                }
+                m0[h] += s0;
+                m1[h] += s1;
+                m2[h] += s2;
+                m3[h] += s3;
+            }
+            ab += 4;
+        }
+        while ab < nab {
+            let d_row = &d_soa[ab];
+            let m_row = &mut m_mat[ab * n_herm_g..(ab + 1) * n_herm_g];
+            for h in 0..n_herm_g {
+                let r_row = &r_soa[h];
+                let mut sum = 0.0;
+                for c in 0..16 {
+                    sum += d_row[c] * r_row[c];
+                }
+                m_row[h] += sum;
+            }
+            ab += 1;
+        }
+    } else {
+        for ab in 0..nab {
+            let d_row = &d_soa[ab];
+            let m_row = &mut m_mat[ab * n_herm_g..(ab + 1) * n_herm_g];
+            for h in 0..n_herm_g {
+                let r_row = &r_soa[h];
+                let mut sum = 0.0;
+                for c in 0..chunk {
+                    sum += d_row[c] * r_row[c];
+                }
+                m_row[h] += sum;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn term_a_accum_m_block16_core(
+    l_sum_g: usize,
+    nab: usize,
+    n_herm_g: usize,
+    pr: &CosxPrimPair,
+    pts: &[[f64; 3]; 16],
+    d_soa: &[[f64; 16]],
+    chunk: usize,
+    omega: Option<f64>,
+    m_mat: &mut [f64],
+) {
+    term_a_accum_m_block16_impl(
+        l_sum_g,
+        nab,
+        n_herm_g,
+        pr,
+        pts,
+        d_soa,
+        chunk,
+        omega,
+        m_mat,
+        |m, ts, out| boys_batch_16(m, ts, out),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn term_a_accum_m_block16_avx512(
+    l_sum_g: usize,
+    nab: usize,
+    n_herm_g: usize,
+    pr: &CosxPrimPair,
+    pts: &[[f64; 3]; 16],
+    d_soa: &[[f64; 16]],
+    chunk: usize,
+    omega: Option<f64>,
+    boys_tbl: &[[f64; 24]],
+    m_mat: &mut [f64],
+) {
+    term_a_accum_m_block16_impl(
+        l_sum_g,
+        nab,
+        n_herm_g,
+        pr,
+        pts,
+        d_soa,
+        chunk,
+        omega,
+        m_mat,
+        |m, ts, out| unsafe { crate::boys::boys_batch_16_avx512(m, ts, boys_tbl, out) },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn term_a_accum_m_block16_avx2(
+    l_sum_g: usize,
+    nab: usize,
+    n_herm_g: usize,
+    pr: &CosxPrimPair,
+    pts: &[[f64; 3]; 16],
+    d_soa: &[[f64; 16]],
+    chunk: usize,
+    omega: Option<f64>,
+    m_mat: &mut [f64],
+) {
+    term_a_accum_m_block16_impl(
+        l_sum_g,
+        nab,
+        n_herm_g,
+        pr,
+        pts,
+        d_soa,
+        chunk,
+        omega,
+        m_mat,
+        |m, ts, out| boys_batch_16(m, ts, out),
+    );
 }
 
 /// Evaluates a single shell pair's three-center one-electron Coulomb matrix
@@ -537,9 +1894,11 @@ pub struct CosxGradientTerms {
 pub(crate) struct CosxSpatialBatch {
     pub(crate) cand_shell_indices: Vec<usize>,
     pub(crate) ao_indices: Vec<usize>,
-    /// Row-major `m_ao x n_pts`, $X_{\mu g} = \sqrt{w_g}\phi_\mu(\mathbf{r}_g)$.
+    /// Row-major `m_ao x n_pts`, fitted overlap grid basis $X_{\mu g}$.
     pub(crate) x_mat: Vec<f64>,
     pub(crate) coords: Vec<[f64; 3]>,
+    pub(crate) center: [f64; 3],
+    pub(crate) radius: f64,
     #[allow(dead_code)]
     pub(crate) weights: Vec<f64>,
     #[allow(dead_code)]
@@ -553,6 +1912,9 @@ pub(crate) struct CosxPrimPair {
     pub(crate) p: [f64; 3],
     pub(crate) prefac: f64,
     pub(crate) h_offset: usize,
+    pub(crate) nz_row_start: u32,
+    pub(crate) far_nz_row_start: u32,
+    pub(crate) q_sum: f64,
 }
 
 pub(crate) struct CosxShellPair {
@@ -569,19 +1931,52 @@ pub(crate) struct CosxShellPair {
     pub(crate) l_sum: usize,
     pub(crate) n_herm: usize,
     pub(crate) pair_bound: f64,
+    pub(crate) p_center: [f64; 3],
+    pub(crate) p_radius: f64,
+    pub(crate) q_multipole: [f64; 7],
     pub(crate) prim_start: usize,
     pub(crate) n_prims: usize,
+}
+
+impl CosxShellPair {
+    #[inline]
+    pub(crate) fn effective_bound(&self, box_center: [f64; 3], box_radius: f64) -> f64 {
+        let dx = self.p_center[0] - box_center[0];
+        let dy = self.p_center[1] - box_center[1];
+        let dz = self.p_center[2] - box_center[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let reach = self.p_radius + box_radius;
+        if d2 <= reach * reach {
+            return self.pair_bound;
+        }
+        let d_box = d2.sqrt() - reach;
+        if d_box <= 1e-6 || self.l_sum > 6 {
+            return self.pair_bound;
+        }
+        let inv_d = 1.0 / d_box;
+        let mut pwr = inv_d;
+        let mut mult_bound = 0.0f64;
+        for k in 0..=self.l_sum {
+            mult_bound += self.q_multipole[k] * pwr;
+            pwr *= inv_d;
+        }
+        mult_bound.min(self.pair_bound)
+    }
 }
 
 pub(crate) struct CosxEngineInner {
     pub(crate) n_ao: usize,
     pub(crate) n_shells: usize,
+    pub(crate) shell_ao_ranges: Vec<(usize, usize)>,
     pub(crate) use_gpu: bool,
     pub(crate) batches: Vec<CosxSpatialBatch>,
     pub(crate) total_pts: usize,
     pub(crate) pairs: Vec<CosxShellPair>,
     pub(crate) prims: Vec<CosxPrimPair>,
     pub(crate) h_coeff: Vec<f64>,
+    pub(crate) h_nz_offs: Vec<u32>,
+    pub(crate) h_nz_idx: Vec<u8>,
+    pub(crate) h_nz_val: Vec<f64>,
     pub(crate) s_exact: Vec<f64>,
     pub(crate) s_num: Vec<f64>,
     pub(crate) overlap_factors: Option<SymOverlapFitFactors>,
@@ -716,11 +2111,21 @@ impl CosxEngine {
                     }
                 }
 
+                let mut radius_sq = 0.0f64;
+                for c in &coords {
+                    let dx = c[0] - center[0];
+                    let dy = c[1] - center[1];
+                    let dz = c[2] - center[2];
+                    radius_sq = radius_sq.max(dx * dx + dy * dy + dz * dz);
+                }
+
                 Some(CosxSpatialBatch {
                     cand_shell_indices,
                     ao_indices,
                     x_mat,
                     coords,
+                    center,
+                    radius: radius_sq.sqrt(),
                     weights,
                     raw_weights,
                     host_atoms,
@@ -800,7 +2205,31 @@ impl CosxEngine {
             l_sum: usize,
             n_herm: usize,
             pair_bound: f64,
+            p_center: [f64; 3],
+            p_radius: f64,
+            q_multipole: [f64; 7],
             prims: Vec<(f64, [f64; 3], f64, Vec<f64>)>,
+        }
+
+        let herm_bound_table: [f64; 84] = {
+            let mut tbl = [0.0f64; 84];
+            for d in 0..=6usize {
+                for t in 0..=d {
+                    for u in 0..=(d - t) {
+                        let v = d - t - u;
+                        tbl[hermite_tuv_idx(t, u, v)] = hermite_r_bound_factor(t, u, v);
+                    }
+                }
+            }
+            tbl
+        };
+        let mut herm_degree = [0usize; 84];
+        for d in 0..=6usize {
+            let s = (d * (d + 1) * (d + 2)) / 6;
+            let e = ((d + 1) * (d + 2) * (d + 3)) / 6;
+            for item in &mut herm_degree[s..e] {
+                *item = d;
+            }
         }
 
         let mut built_pairs: Vec<BuiltPairData> = pair_specs
@@ -867,6 +2296,65 @@ impl CosxEngine {
                 if prim_vec.is_empty() {
                     return None;
                 }
+                let mut p_min = [f64::INFINITY; 3];
+                let mut p_max = [-f64::INFINITY; 3];
+                for &(_, p, _, _) in &prim_vec {
+                    for q in 0..3 {
+                        p_min[q] = p_min[q].min(p[q]);
+                        p_max[q] = p_max[q].max(p[q]);
+                    }
+                }
+                let p_center = [
+                    0.5 * (p_min[0] + p_max[0]),
+                    0.5 * (p_min[1] + p_max[1]),
+                    0.5 * (p_min[2] + p_max[2]),
+                ];
+                let mut p_r2 = 0.0f64;
+                for &(_, p, _, _) in &prim_vec {
+                    let dx = p[0] - p_center[0];
+                    let dy = p[1] - p_center[1];
+                    let dz = p[2] - p_center[2];
+                    p_r2 = p_r2.max(dx * dx + dy * dy + dz * dz);
+                }
+                let mut q_multipole = [f64::INFINITY; 7];
+                if l_sum <= 6 {
+                    q_multipole = [0.0f64; 7];
+                    let nab = na * nb;
+                    let mut ab_deg_sum = vec![0.0f64; nab * (l_sum + 1)];
+                    for (gamma, _, prefac, ht) in &prim_vec {
+                        let scale_g = prefac / gamma.sqrt();
+                        for ab in 0..nab {
+                            let h_row = &ht[ab * n_herm..(ab + 1) * n_herm];
+                            let dst = &mut ab_deg_sum[ab * (l_sum + 1)..(ab + 1) * (l_sum + 1)];
+                            for (h, &hv) in h_row.iter().enumerate() {
+                                if hv != 0.0 {
+                                    dst[herm_degree[h]] += hv.abs() * scale_g * herm_bound_table[h];
+                                }
+                            }
+                        }
+                    }
+                    for k in 0..=l_sum {
+                        let mut mx = 0.0f64;
+                        for ab in 0..nab {
+                            mx = mx.max(ab_deg_sum[ab * (l_sum + 1) + k]);
+                        }
+                        q_multipole[k] = mx;
+                    }
+                }
+                let exact_ss_bound = if l_sum == 0 {
+                    prim_vec
+                        .iter()
+                        .map(|&(_, _, prefac, ref ht)| (prefac * ht[0]).abs())
+                        .sum()
+                } else {
+                    let g_max = prim_vec
+                        .iter()
+                        .map(|&(g, _, _, _)| g)
+                        .fold(0.0f64, f64::max);
+                    // Schwarz is ~O(alpha^{1/4}) while 3c1e peak is ~O(alpha^{1/2}); scale safely by gamma_max^{1/4}
+                    let raw_schwarz = bound / 16.0;
+                    raw_schwarz * (3.0 * g_max.powf(0.25)).clamp(3.0, 16.0)
+                };
                 Some(BuiltPairData {
                     shell_a: a,
                     shell_b: b,
@@ -878,7 +2366,10 @@ impl CosxEngine {
                     nb,
                     l_sum,
                     n_herm,
-                    pair_bound: bound,
+                    pair_bound: bound.min(exact_ss_bound),
+                    p_center,
+                    p_radius: p_r2.sqrt(),
+                    q_multipole,
                     prims: prim_vec,
                 })
             })
@@ -899,10 +2390,96 @@ impl CosxEngine {
         let mut pairs = Vec::with_capacity(built_pairs.len());
         let mut prims = Vec::new();
         let mut h_coeff = Vec::new();
-        for bp in built_pairs {
+        let mut h_nz_offs = Vec::<u32>::new();
+        let mut h_nz_idx = Vec::<u8>::new();
+        let mut h_nz_val = Vec::<f64>::new();
+        let push_sparse_h = |ht: &[f64],
+                             nab: usize,
+                             n_herm: usize,
+                             offs: &mut Vec<u32>,
+                             idx: &mut Vec<u8>,
+                             val: &mut Vec<f64>|
+         -> u32 {
+            let row_start = offs.len() as u32;
+            for ab in 0..nab {
+                offs.push(idx.len() as u32);
+                let row = &ht[ab * n_herm..(ab + 1) * n_herm];
+                for (h, &v) in row.iter().enumerate() {
+                    if v.abs() > 1e-18 {
+                        idx.push(h as u8);
+                        val.push(v);
+                    }
+                }
+            }
+            offs.push(idx.len() as u32);
+            row_start
+        };
+        const SQRT_PI_HALF_INIT: f64 = 0.88622692545275801365_f64;
+        for mut bp in built_pairs {
             let prim_start = prims.len();
             let n_prims = bp.prims.len();
-            for (gamma, p, prefac, mut ht) in bp.prims {
+            let nab_n_herm = bp.na * bp.nb * bp.n_herm;
+            let build_sparse = bp.l_sum >= 1 && bp.l_sum <= 6 && bp.na * bp.nb <= 100;
+            let one_center_suffix = bp.atom_a == bp.atom_b && build_sparse && n_prims > 1;
+            let mut far_nz_starts = vec![u32::MAX; n_prims];
+            if one_center_suffix {
+                // Sort 1-center primitives by ascending gamma so far-field asymptotic sums form clean suffixes.
+                // Leave 2-center pairs in (pa, pb) order so Term A derivative tables align directly.
+                bp.prims.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut suffix = vec![0.0f64; nab_n_herm];
+                let mut acc_per_prim: Vec<Vec<f64>> = vec![Vec::new(); n_prims];
+                for k in (0..n_prims).rev() {
+                    let (gamma, _, prefac, ref ht) = bp.prims[k];
+                    let sc = SQRT_PI_HALF_INIT * prefac / gamma.sqrt();
+                    for idx in 0..nab_n_herm {
+                        suffix[idx] += sc * ht[idx];
+                    }
+                    acc_per_prim[k] = suffix.clone();
+                }
+                for (k, suf_vec) in acc_per_prim.into_iter().enumerate() {
+                    far_nz_starts[k] = push_sparse_h(
+                        &suf_vec,
+                        bp.na * bp.nb,
+                        bp.n_herm,
+                        &mut h_nz_offs,
+                        &mut h_nz_idx,
+                        &mut h_nz_val,
+                    );
+                }
+            }
+            for (k, (gamma, p, prefac, mut ht)) in bp.prims.into_iter().enumerate() {
+                let q_sum = if bp.l_sum <= 6 {
+                    let scale_g = prefac.abs() / gamma.sqrt();
+                    let nab = bp.na * bp.nb;
+                    let mut mx = 0.0f64;
+                    for ab in 0..nab {
+                        let h_row = &ht[ab * bp.n_herm..(ab + 1) * bp.n_herm];
+                        let mut s = 0.0f64;
+                        for (h, &hv) in h_row.iter().enumerate() {
+                            if hv != 0.0 {
+                                s += hv.abs() * scale_g * herm_bound_table[h];
+                            }
+                        }
+                        if s > mx {
+                            mx = s;
+                        }
+                    }
+                    mx
+                } else {
+                    f64::INFINITY
+                };
+                let nz_row_start = if build_sparse {
+                    push_sparse_h(
+                        &ht,
+                        bp.na * bp.nb,
+                        bp.n_herm,
+                        &mut h_nz_offs,
+                        &mut h_nz_idx,
+                        &mut h_nz_val,
+                    )
+                } else {
+                    u32::MAX
+                };
                 let h_offset = h_coeff.len();
                 h_coeff.append(&mut ht);
                 prims.push(CosxPrimPair {
@@ -910,6 +2487,9 @@ impl CosxEngine {
                     p,
                     prefac,
                     h_offset,
+                    nz_row_start,
+                    far_nz_row_start: far_nz_starts[k],
+                    q_sum,
                 });
             }
             pairs.push(CosxShellPair {
@@ -924,9 +2504,23 @@ impl CosxEngine {
                 l_sum: bp.l_sum,
                 n_herm: bp.n_herm,
                 pair_bound: bp.pair_bound,
+                p_center: bp.p_center,
+                p_radius: bp.p_radius,
+                q_multipole: bp.q_multipole,
                 prim_start,
                 n_prims,
             });
+        }
+        if std::env::var_os("CALCHEM_PROFILE").is_some() {
+            let one_c_pairs = pairs.iter().filter(|p| p.atom_a == p.atom_b).count();
+            let one_c_prims: usize = pairs.iter().filter(|p| p.atom_a == p.atom_b).map(|p| p.n_prims).sum();
+            let ss_pairs = pairs.iter().filter(|p| p.l_sum == 0).count();
+            eprintln!(
+                "[cosx_init] n_ao={n_ao} n_shells={n_shells} pts={total_pts} batches={} pairs={} prims={} one_center_pairs={one_c_pairs} one_center_prims={one_c_prims} ss_pairs={ss_pairs}",
+                batches.len(),
+                pairs.len(),
+                prims.len(),
+            );
         }
 
         let gpu_ctx = if use_gpu && n_ao > 0 && total_pts > 0 && !pairs.is_empty() && calchem_cuda::is_cuda_available() {
@@ -983,16 +2577,25 @@ impl CosxEngine {
             }
         }
 
+        let shell_ao_ranges: Vec<(usize, usize)> = ao_shells
+            .iter()
+            .map(|sh| (sh.ao_offset, sh.n_functions()))
+            .collect();
+
         Self {
             inner: Arc::new(CosxEngineInner {
                 n_ao,
                 n_shells,
+                shell_ao_ranges,
                 use_gpu,
                 batches,
                 total_pts,
                 pairs,
                 prims,
                 h_coeff,
+                h_nz_offs,
+                h_nz_idx,
+                h_nz_val,
                 s_exact,
                 s_num,
                 overlap_factors,
@@ -1029,12 +2632,19 @@ impl CosxEngine {
         self.inner.gpu_fallback_invocations.load(Ordering::Relaxed)
     }
 
-    /// Shared CPU 3c1e batch contraction across `1` or `2` spin channels using reusable scratch.
+    /// Shared CPU 3c1e batch contraction across `1..=K` spin/vector channels using
+    /// spatial bounding-sphere screening, zero-alloc stack buffering, and 16-point SIMD MD kernels
+    /// with optional fused standard + long-range (`std_weight`, `lr_weight`, `omega`) evaluation.
+    #[allow(clippy::too_many_arguments)]
     fn contract_a_cpu_chunk_slices(
         &self,
+        box_center: [f64; 3],
+        box_radius: f64,
         coords: &[[f64; 3]],
         f_spins: &[&[f64]],
         g_spins: &mut [&mut [f64]],
+        std_weight: f64,
+        lr_weight: f64,
         omega: Option<f64>,
         thresh: f64,
     ) {
@@ -1044,60 +2654,88 @@ impl CosxEngine {
         for g_out in g_spins.iter_mut() {
             g_out.fill(0.0);
         }
-        if b_len == 0 || self.inner.pairs.is_empty() || n_spins == 0 {
+        let lr_omega = if lr_weight != 0.0 {
+            omega.filter(|w| w.abs() > 1e-12)
+        } else {
+            None
+        };
+        let has_std = std_weight != 0.0;
+        if b_len == 0 || self.inner.pairs.is_empty() || n_spins == 0 || (!has_std && lr_omega.is_none()) {
             return;
         }
+        let w_abs_sum = std_weight.abs() + if lr_omega.is_some() { lr_weight.abs() } else { 0.0 };
+        let do_prof_detail = std::env::var_os("CALCHEM_PROFILE_DETAIL").is_some();
+        let t_fmax0 = if do_prof_detail { Some(std::time::Instant::now()) } else { None };
+        let mut prof_pairs_eval = 0usize;
+        let mut prof_prims_eval = 0usize;
+        let mut prof_pts_eval = 0usize;
+        let mut prof_ss_ns = 0u64;
+        let mut prof_md_ns = 0u64;
+        let mut prof_fg_ns = 0u64;
 
-        // Compute per-shell max |F| across all spin channels and points for O(N^2) pair skipping.
-        let n_sh = self.inner.n_shells;
-        let mut sh_f_max = vec![0.0f64; n_sh];
-        for sp in &self.inner.pairs {
-            if sh_f_max[sp.shell_a] == 0.0 {
-                let mut mx = 0.0f64;
-                for &f_in in f_spins {
-                    for ia in 0..sp.na {
-                        let row = &f_in[(sp.ao_off_a + ia) * b_len..(sp.ao_off_a + ia + 1) * b_len];
-                        for &v in row {
-                            mx = mx.max(v.abs());
+        // O(n_shells * b_len) per-point shell max |F| so each pair skips points in 2 loads.
+        // For multi-spin batches (TD-DFT), also track per-spin shell maxima so inactive vectors skip.
+        let mut sh_f_max = vec![0.0f64; self.inner.n_shells];
+        let mut sh_pt_fmax = vec![0.0f64; self.inner.n_shells * b_len];
+        let mut sh_f_max_spin = if n_spins > 1 {
+            vec![0.0f64; n_spins * self.inner.n_shells]
+        } else {
+            Vec::new()
+        };
+        for (sh_idx, &(ao_off, nf)) in self.inner.shell_ao_ranges.iter().enumerate() {
+            let pt_dst = &mut sh_pt_fmax[sh_idx * b_len..(sh_idx + 1) * b_len];
+            for (s, &f_in) in f_spins.iter().enumerate() {
+                let mut smx = 0.0f64;
+                for ic in 0..nf {
+                    let row = &f_in[(ao_off + ic) * b_len..(ao_off + ic + 1) * b_len];
+                    for g in 0..b_len {
+                        let av = row[g].abs();
+                        if av > pt_dst[g] {
+                            pt_dst[g] = av;
+                        }
+                        if av > smx {
+                            smx = av;
                         }
                     }
                 }
-                sh_f_max[sp.shell_a] = if mx == 0.0 { -1.0 } else { mx };
-            }
-            if sp.shell_a != sp.shell_b && sh_f_max[sp.shell_b] == 0.0 {
-                let mut mx = 0.0f64;
-                for &f_in in f_spins {
-                    for ib in 0..sp.nb {
-                        let row = &f_in[(sp.ao_off_b + ib) * b_len..(sp.ao_off_b + ib + 1) * b_len];
-                        for &v in row {
-                            mx = mx.max(v.abs());
-                        }
-                    }
+                if n_spins > 1 {
+                    sh_f_max_spin[s * self.inner.n_shells + sh_idx] = smx;
                 }
-                sh_f_max[sp.shell_b] = if mx == 0.0 { -1.0 } else { mx };
             }
-        }
-        for v in &mut sh_f_max {
-            if *v < 0.0 {
-                *v = 0.0;
+            let mut mx = 0.0f64;
+            for &v in pt_dst.iter() {
+                if v > mx {
+                    mx = v;
+                }
             }
+            sh_f_max[sh_idx] = mx;
         }
 
-        let mut r_buf = [0.0f64; 84];
-        let mut fa = [0.0f64; 10];
-        let mut fb = [0.0f64; 10];
         let mut act_g: Vec<usize> = Vec::with_capacity(b_len);
-        let mut fa_act: Vec<Vec<f64>> = vec![Vec::new(); n_spins];
-        let mut fb_act: Vec<Vec<f64>> = vec![Vec::new(); n_spins];
+        let mut spin_active = vec![true; n_spins];
+        let mut a_soa = [[0.0f64; 16]; 100];
+        let mut r_buf = [0.0f64; 220];
         let mut r_mat: Vec<f64> = Vec::new();
         let mut a_tmp: Vec<f64> = Vec::new();
         let mut a_mat: Vec<f64> = Vec::new();
 
+        #[cfg(target_arch = "x86_64")]
+        let use_avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = !use_avx512 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        let boys_tbl = crate::boys::boys_table_16_ref();
+        let prof_fmax_ns = t_fmax0.map(|t| t.elapsed().as_nanos() as u64).unwrap_or(0);
+
         for sp in &self.inner.pairs {
             let chunk_fmax = sh_f_max[sp.shell_a].max(sh_f_max[sp.shell_b]);
-            if sp.pair_bound * chunk_fmax < thresh {
+            if w_abs_sum * sp.pair_bound * chunk_fmax < thresh {
                 continue;
             }
+            let eff_bound = sp.effective_bound(box_center, box_radius);
+            if w_abs_sum * eff_bound * chunk_fmax < thresh {
+                continue;
+            }
+
             let off_a = sp.ao_off_a;
             let off_b = sp.ao_off_b;
             let off_diag = off_a != off_b;
@@ -1106,77 +2744,21 @@ impl CosxEngine {
             let n_herm = sp.n_herm;
             let prim_slice = &self.inner.prims[sp.prim_start..sp.prim_start + sp.n_prims];
 
-            if sp.l_sum == 0 {
-                for (g, &pt_c) in coords.iter().enumerate() {
-                    let mut pt_fmax = 0.0f64;
-                    for &f_in in f_spins {
-                        let fa0 = f_in[off_a * b_len + g].abs();
-                        let fb0 = if off_diag { f_in[off_b * b_len + g].abs() } else { fa0 };
-                        pt_fmax = pt_fmax.max(fa0).max(fb0);
-                    }
-                    if sp.pair_bound * pt_fmax < thresh {
-                        continue;
-                    }
-                    let mut val_sum = 0.0f64;
-                    let mut b0 = [0.0f64; 1];
-                    for pr in prim_slice {
-                        let dx = pr.p[0] - pt_c[0];
-                        let dy = pr.p[1] - pt_c[1];
-                        let dz = pr.p[2] - pt_c[2];
-                        let pc2 = dx * dx + dy * dy + dz * dz;
-                        let (theta, g_eff) = match omega {
-                            Some(w) if w.abs() > 1e-12 => {
-                                let th = w / (w * w + pr.gamma).sqrt();
-                                (th, pr.gamma * th * th)
-                            }
-                            _ => (1.0, pr.gamma),
-                        };
-                        boys_batch(0, g_eff * pc2, &mut b0);
-                        val_sum += pr.prefac * theta * b0[0] * self.inner.h_coeff[pr.h_offset];
-                    }
-                    for s in 0..n_spins {
-                        let fa0 = f_spins[s][off_a * b_len + g];
-                        let fb0 = if off_diag { f_spins[s][off_b * b_len + g] } else { fa0 };
-                        g_spins[s][off_a * b_len + g] += val_sum * fb0;
-                        if off_diag {
-                            g_spins[s][off_b * b_len + g] += val_sum * fa0;
-                        }
-                    }
-                }
-                continue;
-            }
-
             act_g.clear();
-            for s in 0..n_spins {
-                fa_act[s].clear();
-                fb_act[s].clear();
-            }
-            for g in 0..b_len {
-                let mut pt_fmax = 0.0f64;
-                for &f_in in f_spins {
-                    for ia in 0..na {
-                        pt_fmax = pt_fmax.max(f_in[(off_a + ia) * b_len + g].abs());
-                    }
-                    if off_diag {
-                        for ib in 0..nb {
-                            pt_fmax = pt_fmax.max(f_in[(off_b + ib) * b_len + g].abs());
-                        }
+            let eff_w_bound = w_abs_sum * eff_bound;
+            let pt_cutoff = thresh / eff_w_bound.max(1e-300);
+            let sa_row = &sh_pt_fmax[sp.shell_a * b_len..(sp.shell_a + 1) * b_len];
+            if sp.shell_a != sp.shell_b {
+                let sb_row = &sh_pt_fmax[sp.shell_b * b_len..(sp.shell_b + 1) * b_len];
+                for g in 0..b_len {
+                    if sa_row[g] >= pt_cutoff || sb_row[g] >= pt_cutoff {
+                        act_g.push(g);
                     }
                 }
-                if sp.pair_bound * pt_fmax >= thresh {
-                    act_g.push(g);
-                    for s in 0..n_spins {
-                        let f_in = f_spins[s];
-                        for ia in 0..na {
-                            fa[ia] = f_in[(off_a + ia) * b_len + g];
-                        }
-                        fa_act[s].extend_from_slice(&fa[..na]);
-                        if off_diag {
-                            for ib in 0..nb {
-                                fb[ib] = f_in[(off_b + ib) * b_len + g];
-                            }
-                            fb_act[s].extend_from_slice(&fb[..nb]);
-                        }
+            } else {
+                for g in 0..b_len {
+                    if sa_row[g] >= pt_cutoff {
+                        act_g.push(g);
                     }
                 }
             }
@@ -1184,11 +2766,320 @@ impl CosxEngine {
             if n_act == 0 {
                 continue;
             }
+            if n_spins > 1 {
+                let mut any_spin = false;
+                for s in 0..n_spins {
+                    let base_s = s * self.inner.n_shells;
+                    let sfmax = sh_f_max_spin[base_s + sp.shell_a].max(sh_f_max_spin[base_s + sp.shell_b]);
+                    let act = eff_w_bound * sfmax >= thresh;
+                    spin_active[s] = act;
+                    any_spin |= act;
+                }
+                if !any_spin {
+                    continue;
+                }
+            }
+            let full_batch = n_act == b_len;
+            let pair_pt_cutoff = if w_abs_sum * chunk_fmax > 0.0 {
+                ((thresh * 0.4) / (w_abs_sum * chunk_fmax)).min(1e100)
+            } else {
+                0.0
+            };
+            let pt_cutoff_sq = pair_pt_cutoff * pair_pt_cutoff;
+            if do_prof_detail {
+                prof_pairs_eval += 1;
+                prof_prims_eval += prim_slice.len();
+                prof_pts_eval += n_act;
+            }
+
+            if sp.l_sum == 0 {
+                let t_ss0 = if do_prof_detail { Some(std::time::Instant::now()) } else { None };
+                let mut boys_soa = [[0.0f64; 16]; 1];
+                let mut ts = [0.0f64; 16];
+                let mut pts = [[0.0f64; 3]; 16];
+                for blk_start in (0..n_act).step_by(16) {
+                    let blk_end = (blk_start + 16).min(n_act);
+                    let chunk = blk_end - blk_start;
+                    if full_batch {
+                        pts[..chunk].copy_from_slice(&coords[blk_start..blk_end]);
+                    } else {
+                        for c in 0..chunk {
+                            pts[c] = coords[act_g[blk_start + c]];
+                        }
+                    }
+                    for c in chunk..16 {
+                        pts[c] = pts[0];
+                    }
+                    let mut vals = [0.0f64; 16];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx512 {
+                        unsafe {
+                            eval_ss_block16_avx512(
+                                prim_slice,
+                                &self.inner.h_coeff,
+                                &pts,
+                                has_std,
+                                std_weight,
+                                lr_omega,
+                                lr_weight,
+                                pt_cutoff_sq,
+                                boys_tbl,
+                                &mut vals,
+                            );
+                        }
+                    } else {
+                        for pr in prim_slice {
+                            let w_h = pr.prefac * self.inner.h_coeff[pr.h_offset];
+                            let mut pc2 = [0.0f64; 16];
+                            for c in 0..16 {
+                                let dx = pr.p[0] - pts[c][0];
+                                let dy = pr.p[1] - pts[c][1];
+                                let dz = pr.p[2] - pts[c][2];
+                                pc2[c] = dx * dx + dy * dy + dz * dz;
+                            }
+                            if has_std {
+                                for c in 0..16 {
+                                    ts[c] = pr.gamma * pc2[c];
+                                }
+                                boys_batch_16(0, &ts, &mut boys_soa);
+                                let sc = std_weight * w_h;
+                                for c in 0..16 {
+                                    vals[c] += sc * boys_soa[0][c];
+                                }
+                            }
+                            if let Some(w) = lr_omega {
+                                let th = w / (w * w + pr.gamma).sqrt();
+                                let g_lr = pr.gamma * th * th;
+                                for c in 0..16 {
+                                    ts[c] = g_lr * pc2[c];
+                                }
+                                boys_batch_16(0, &ts, &mut boys_soa);
+                                let sc = lr_weight * w_h * th;
+                                for c in 0..16 {
+                                    vals[c] += sc * boys_soa[0][c];
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    for pr in prim_slice {
+                        let w_h = pr.prefac * self.inner.h_coeff[pr.h_offset];
+                        let mut pc2 = [0.0f64; 16];
+                        for c in 0..16 {
+                            let dx = pr.p[0] - pts[c][0];
+                            let dy = pr.p[1] - pts[c][1];
+                            let dz = pr.p[2] - pts[c][2];
+                            pc2[c] = dx * dx + dy * dy + dz * dz;
+                        }
+                        if has_std {
+                            for c in 0..16 {
+                                ts[c] = pr.gamma * pc2[c];
+                            }
+                            boys_batch_16(0, &ts, &mut boys_soa);
+                            let sc = std_weight * w_h;
+                            for c in 0..16 {
+                                vals[c] += sc * boys_soa[0][c];
+                            }
+                        }
+                        if let Some(w) = lr_omega {
+                            let th = w / (w * w + pr.gamma).sqrt();
+                            let g_lr = pr.gamma * th * th;
+                            for c in 0..16 {
+                                ts[c] = g_lr * pc2[c];
+                            }
+                            boys_batch_16(0, &ts, &mut boys_soa);
+                            let sc = lr_weight * w_h * th;
+                            for c in 0..16 {
+                                vals[c] += sc * boys_soa[0][c];
+                            }
+                        }
+                    }
+                    for s in 0..n_spins {
+                        if !spin_active[s] {
+                            continue;
+                        }
+                        let fa_row = &f_spins[s][off_a * b_len..];
+                        if off_diag {
+                            let fb_row = &f_spins[s][off_b * b_len..];
+                            let g_out = &mut *g_spins[s];
+                            if full_batch {
+                                for c in 0..chunk {
+                                    let g = blk_start + c;
+                                    let a_val = vals[c];
+                                    let fa0 = fa_row[g];
+                                    let fb0 = fb_row[g];
+                                    g_out[off_a * b_len + g] += a_val * fb0;
+                                    g_out[off_b * b_len + g] += a_val * fa0;
+                                }
+                            } else {
+                                for c in 0..chunk {
+                                    let g = act_g[blk_start + c];
+                                    let a_val = vals[c];
+                                    let fa0 = fa_row[g];
+                                    let fb0 = fb_row[g];
+                                    g_out[off_a * b_len + g] += a_val * fb0;
+                                    g_out[off_b * b_len + g] += a_val * fa0;
+                                }
+                            }
+                        } else {
+                            let g_out = &mut g_spins[s][off_a * b_len..];
+                            if full_batch {
+                                for c in 0..chunk {
+                                    let g = blk_start + c;
+                                    g_out[g] += vals[c] * fa_row[g];
+                                }
+                            } else {
+                                for c in 0..chunk {
+                                    let g = act_g[blk_start + c];
+                                    g_out[g] += vals[c] * fa_row[g];
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = t_ss0 {
+                    prof_ss_ns += t.elapsed().as_nanos() as u64;
+                }
+                continue;
+            }
+
             let nab = na * nb;
+            if sp.l_sum <= 6 && nab <= 100 {
+                let mut pts = [[0.0f64; 3]; 16];
+                let mut fa_blk = [[0.0f64; 16]; 10];
+                let mut fb_blk = [[0.0f64; 16]; 10];
+                for blk_start in (0..n_act).step_by(16) {
+                    let t_md0 = if do_prof_detail { Some(std::time::Instant::now()) } else { None };
+                    let blk_end = (blk_start + 16).min(n_act);
+                    let chunk = blk_end - blk_start;
+                    if full_batch {
+                        pts[..chunk].copy_from_slice(&coords[blk_start..blk_end]);
+                    } else {
+                        for c in 0..chunk {
+                            pts[c] = coords[act_g[blk_start + c]];
+                        }
+                    }
+                    for c in chunk..16 {
+                        pts[c] = pts[0];
+                    }
+
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if use_avx512 {
+                            unsafe {
+                                eval_md_and_accum_a_block16_avx512(
+                                    sp.l_sum,
+                                    nab,
+                                    n_herm,
+                                    prim_slice,
+                                    &self.inner.h_nz_offs,
+                                    &self.inner.h_nz_idx,
+                                    &self.inner.h_nz_val,
+                                    &pts,
+                                    std_weight,
+                                    lr_weight,
+                                    lr_omega,
+                                    pt_cutoff_sq,
+                                    boys_tbl,
+                                    &mut a_soa[..nab],
+                                );
+                            }
+                        } else if use_avx2 {
+                            unsafe {
+                                eval_md_and_accum_a_block16_avx2(
+                                    sp.l_sum,
+                                    nab,
+                                    n_herm,
+                                    prim_slice,
+                                    &self.inner.h_nz_offs,
+                                    &self.inner.h_nz_idx,
+                                    &self.inner.h_nz_val,
+                                    &pts,
+                                    std_weight,
+                                    lr_weight,
+                                    lr_omega,
+                                    pt_cutoff_sq,
+                                    &mut a_soa[..nab],
+                                );
+                            }
+                        } else {
+                            eval_md_and_accum_a_block16_core(
+                                sp.l_sum,
+                                nab,
+                                n_herm,
+                                prim_slice,
+                                &self.inner.h_nz_offs,
+                                &self.inner.h_nz_idx,
+                                &self.inner.h_nz_val,
+                                &pts,
+                                std_weight,
+                                lr_weight,
+                                lr_omega,
+                                pt_cutoff_sq,
+                                &mut a_soa[..nab],
+                            );
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        eval_md_and_accum_a_block16_core(
+                            sp.l_sum,
+                            nab,
+                            n_herm,
+                            prim_slice,
+                            &self.inner.h_nz_offs,
+                            &self.inner.h_nz_idx,
+                            &self.inner.h_nz_val,
+                            &pts,
+                            std_weight,
+                            lr_weight,
+                            lr_omega,
+                            pt_cutoff_sq,
+                            &mut a_soa[..nab],
+                        );
+                    }
+
+                    let t_fg0 = if do_prof_detail {
+                        if let Some(t) = t_md0 {
+                            prof_md_ns += t.elapsed().as_nanos() as u64;
+                        }
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
+
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx512 {
+                        unsafe {
+                            accum_fg_block16_avx512(
+                                na, nb, off_a, off_b, off_diag, full_batch, b_len, blk_start, chunk,
+                                &act_g, &a_soa[..nab], f_spins, g_spins, &spin_active, &mut fa_blk, &mut fb_blk,
+                            );
+                        }
+                    } else {
+                        accum_fg_block16_core(
+                            na, nb, off_a, off_b, off_diag, full_batch, b_len, blk_start, chunk,
+                            &act_g, &a_soa[..nab], f_spins, g_spins, &spin_active, &mut fa_blk, &mut fb_blk,
+                        );
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    accum_fg_block16_core(
+                        na, nb, off_a, off_b, off_diag, full_batch, b_len, blk_start, chunk,
+                        &act_g, &a_soa[..nab], f_spins, g_spins, &spin_active, &mut fa_blk, &mut fb_blk,
+                    );
+                    if let Some(t) = t_fg0 {
+                        prof_fg_ns += t.elapsed().as_nanos() as u64;
+                    }
+                }
+                continue;
+            }
+
+            // General fallback for l_sum > 6 (g/h+ shells)
             r_mat.resize(n_herm * n_act, 0.0);
             a_tmp.resize(nab * n_act, 0.0);
             a_mat.resize(nab * n_act, 0.0);
             a_mat.fill(0.0);
+            let mut r_lr_tmp = [0.0f64; 220];
 
             for pr in prim_slice {
                 for (k, &g) in act_g.iter().enumerate() {
@@ -1198,7 +3089,17 @@ impl CosxEngine {
                         pr.p[1] - pt_c[1],
                         pr.p[2] - pt_c[2],
                     ];
-                    eval_md_r0(sp.l_sum, pr.gamma, pr.prefac, pc, omega, &mut r_buf[..n_herm]);
+                    if has_std {
+                        eval_md_r0(sp.l_sum, pr.gamma, pr.prefac * std_weight, pc, None, &mut r_buf[..n_herm]);
+                    } else {
+                        r_buf[..n_herm].fill(0.0);
+                    }
+                    if let Some(w) = lr_omega {
+                        eval_md_r0(sp.l_sum, pr.gamma, pr.prefac * lr_weight, pc, Some(w), &mut r_lr_tmp[..n_herm]);
+                        for u in 0..n_herm {
+                            r_buf[u] += r_lr_tmp[u];
+                        }
+                    }
                     for u in 0..n_herm {
                         r_mat[u * n_act + k] = r_buf[u];
                     }
@@ -1211,16 +3112,16 @@ impl CosxEngine {
             }
 
             for s in 0..n_spins {
+                let f_in = f_spins[s];
                 let g_out = &mut *g_spins[s];
-                let fa_s = &fa_act[s];
                 if off_diag {
-                    let fb_s = &fb_act[s];
                     for ia in 0..na {
                         let g_row_a = &mut g_out[(off_a + ia) * b_len..(off_a + ia + 1) * b_len];
                         for ib in 0..nb {
                             let a_row = &a_mat[(ia * nb + ib) * n_act..(ia * nb + ib + 1) * n_act];
+                            let f_row_b = &f_in[(off_b + ib) * b_len..(off_b + ib + 1) * b_len];
                             for (k, &g) in act_g.iter().enumerate() {
-                                g_row_a[g] += a_row[k] * fb_s[k * nb + ib];
+                                g_row_a[g] += a_row[k] * f_row_b[g];
                             }
                         }
                     }
@@ -1228,8 +3129,9 @@ impl CosxEngine {
                         let g_row_b = &mut g_out[(off_b + ib) * b_len..(off_b + ib + 1) * b_len];
                         for ia in 0..na {
                             let a_row = &a_mat[(ia * nb + ib) * n_act..(ia * nb + ib + 1) * n_act];
+                            let f_row_a = &f_in[(off_a + ia) * b_len..(off_a + ia + 1) * b_len];
                             for (k, &g) in act_g.iter().enumerate() {
-                                g_row_b[g] += a_row[k] * fa_s[k * na + ia];
+                                g_row_b[g] += a_row[k] * f_row_a[g];
                             }
                         }
                     }
@@ -1238,30 +3140,64 @@ impl CosxEngine {
                         let g_row_a = &mut g_out[(off_a + ia) * b_len..(off_a + ia + 1) * b_len];
                         for ib in 0..nb {
                             let a_row = &a_mat[(ia * nb + ib) * n_act..(ia * nb + ib + 1) * n_act];
+                            let f_row_b = &f_in[(off_a + ib) * b_len..(off_a + ib + 1) * b_len];
                             for (k, &g) in act_g.iter().enumerate() {
-                                g_row_a[g] += a_row[k] * fa_s[k * na + ib];
+                                g_row_a[g] += a_row[k] * f_row_b[g];
                             }
                         }
                     }
                 }
             }
         }
+        if do_prof_detail && prof_pairs_eval > 0 {
+            static PRINT_CNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if PRINT_CNT.fetch_add(1, Ordering::Relaxed) < 8 {
+                eprintln!(
+                    "[cosx_chunk_detail] b_len={} n_spins={} pairs={}/{} prims={} pts_eval={} fmax={:.3}ms ss={:.3}ms md={:.3}ms fg={:.3}ms",
+                    b_len,
+                    n_spins,
+                    prof_pairs_eval,
+                    self.inner.pairs.len(),
+                    prof_prims_eval,
+                    prof_pts_eval,
+                    prof_fmax_ns as f64 * 1e-6,
+                    prof_ss_ns as f64 * 1e-6,
+                    prof_md_ns as f64 * 1e-6,
+                    prof_fg_ns as f64 * 1e-6,
+                );
+            }
+        }
     }
 
     fn contract_a_cpu_chunk(
         &self,
+        box_center: [f64; 3],
+        box_radius: f64,
         coords: &[[f64; 3]],
         f_in: &[f64],
         g_out: &mut [f64],
         omega: Option<f64>,
         thresh: f64,
     ) {
-        self.contract_a_cpu_chunk_slices(coords, &[f_in], &mut [g_out], omega, thresh);
+        let (std_w, lr_w) = if omega.is_some() { (0.0, 1.0) } else { (1.0, 0.0) };
+        self.contract_a_cpu_chunk_slices(
+            box_center,
+            box_radius,
+            coords,
+            &[f_in],
+            &mut [g_out],
+            std_w,
+            lr_w,
+            omega,
+            thresh,
+        );
     }
 
     #[allow(dead_code)]
     fn contract_a_cpu_chunk_pair(
         &self,
+        box_center: [f64; 3],
+        box_radius: f64,
         coords: &[[f64; 3]],
         fa_in: &[f64],
         fb_in: &[f64],
@@ -1270,7 +3206,18 @@ impl CosxEngine {
         omega: Option<f64>,
         thresh: f64,
     ) {
-        self.contract_a_cpu_chunk_slices(coords, &[fa_in, fb_in], &mut [ga_out, gb_out], omega, thresh);
+        let (std_w, lr_w) = if omega.is_some() { (0.0, 1.0) } else { (1.0, 0.0) };
+        self.contract_a_cpu_chunk_slices(
+            box_center,
+            box_radius,
+            coords,
+            &[fa_in, fb_in],
+            &mut [ga_out, gb_out],
+            std_w,
+            lr_w,
+            omega,
+            thresh,
+        );
     }
 
     fn finalize_cosx_k(&self, k_hat: &[f64]) -> Vec<f64> {
@@ -1303,10 +3250,13 @@ impl CosxEngine {
         k_out
     }
 
-    fn build_k_cpu_batches_multi(
+    #[allow(clippy::too_many_arguments)]
+    fn build_k_cpu_batches_multi_weighted(
         &self,
         batches: &[CosxSpatialBatch],
         m_eff_list: &[Vec<f64>],
+        std_weight: f64,
+        lr_weight: f64,
         omega: Option<f64>,
         thresh: f64,
     ) -> Vec<Vec<f64>> {
@@ -1315,19 +3265,18 @@ impl CosxEngine {
         if n_vecs == 0 || n == 0 {
             return vec![vec![0.0f64; n * n]; n_vecs];
         }
-        batches
-            .par_iter()
-            .fold(
-                || {
-                    (
-                        vec![vec![0.0f64; n * n]; n_vecs],
-                        Vec::<f64>::new(),
-                        vec![Vec::<f64>::new(); n_vecs],
-                        vec![Vec::<f64>::new(); n_vecs],
-                        Vec::<f64>::new(),
-                    )
-                },
-                |(mut accs, mut p_sub, mut f_vecs, mut g_vecs, mut k_sub), batch| {
+        let workers = rayon::current_num_threads().max(1);
+        let n_tasks = (workers * 2).min(batches.len()).max(1);
+        (0..n_tasks)
+            .into_par_iter()
+            .map(|tid| {
+                let mut accs = vec![vec![0.0f64; n * n]; n_vecs];
+                let mut p_sub = Vec::<f64>::new();
+                let mut f_vecs = vec![Vec::<f64>::new(); n_vecs];
+                let mut g_vecs = vec![Vec::<f64>::new(); n_vecs];
+                let mut k_sub = Vec::<f64>::new();
+                for batch_idx in (tid..batches.len()).step_by(n_tasks) {
+                    let batch = &batches[batch_idx];
                     let m = batch.ao_indices.len();
                     let b_len = batch.coords.len();
                     p_sub.resize(n * m, 0.0);
@@ -1346,7 +3295,17 @@ impl CosxEngine {
                     }
                     let f_slices: Vec<&[f64]> = f_vecs.iter().map(|v| v.as_slice()).collect();
                     let mut g_slices: Vec<&mut [f64]> = g_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
-                    self.contract_a_cpu_chunk_slices(&batch.coords, &f_slices, &mut g_slices, omega, thresh);
+                    self.contract_a_cpu_chunk_slices(
+                        batch.center,
+                        batch.radius,
+                        &batch.coords,
+                        &f_slices,
+                        &mut g_slices,
+                        std_weight,
+                        lr_weight,
+                        omega,
+                        thresh,
+                    );
 
                     k_sub.resize(n * m, 0.0);
                     for v in 0..n_vecs {
@@ -1360,10 +3319,9 @@ impl CosxEngine {
                             }
                         }
                     }
-                    (accs, p_sub, f_vecs, g_vecs, k_sub)
-                },
-            )
-            .map(|(accs, _, _, _, _)| accs)
+                }
+                accs
+            })
             .reduce(
                 || vec![vec![0.0f64; n * n]; n_vecs],
                 |mut a0, a1| {
@@ -1377,32 +3335,51 @@ impl CosxEngine {
             )
     }
 
-    fn build_k_cpu_batches(
+    fn build_k_cpu_batches_multi(
+        &self,
+        batches: &[CosxSpatialBatch],
+        m_eff_list: &[Vec<f64>],
+        omega: Option<f64>,
+        thresh: f64,
+    ) -> Vec<Vec<f64>> {
+        let (std_w, lr_w) = if omega.is_some() { (0.0, 1.0) } else { (1.0, 0.0) };
+        self.build_k_cpu_batches_multi_weighted(batches, m_eff_list, std_w, lr_w, omega, thresh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_k_cpu_batches_weighted(
         &self,
         batches: &[CosxSpatialBatch],
         p_eff_a: &[f64],
         p_eff_b: Option<&[f64]>,
+        std_weight: f64,
+        lr_weight: f64,
         omega: Option<f64>,
         thresh: f64,
     ) -> (Vec<f64>, Option<Vec<f64>>) {
         let n = self.inner.n_ao;
         let has_b = p_eff_b.is_some();
-        batches
-            .par_iter()
-            .fold(
-                || {
-                    (
-                        vec![0.0f64; n * n],
-                        has_b.then(|| vec![0.0f64; n * n]),
-                        Vec::<f64>::new(),
-                        Vec::<f64>::new(),
-                        Vec::<f64>::new(),
-                        Vec::<f64>::new(),
-                        Vec::<f64>::new(),
-                        Vec::<f64>::new(),
-                    )
-                },
-                |(mut acc_a, mut acc_b, mut p_sub, mut f_a, mut f_b, mut g_a, mut g_b, mut k_sub), batch| {
+        let do_prof = std::env::var_os("CALCHEM_PROFILE").is_some();
+        let t_all = std::time::Instant::now();
+        let gf_ns = std::sync::atomic::AtomicU64::new(0);
+        let ca_ns = std::sync::atomic::AtomicU64::new(0);
+        let gk_ns = std::sync::atomic::AtomicU64::new(0);
+        let workers = rayon::current_num_threads().max(1);
+        let n_tasks = (workers * 2).min(batches.len()).max(1);
+        let res = (0..n_tasks)
+            .into_par_iter()
+            .map(|tid| {
+                let mut acc_a = vec![0.0f64; n * n];
+                let mut acc_b = has_b.then(|| vec![0.0f64; n * n]);
+                let mut p_sub = Vec::<f64>::new();
+                let mut f_a = Vec::<f64>::new();
+                let mut f_b = Vec::<f64>::new();
+                let mut g_a = Vec::<f64>::new();
+                let mut g_b = Vec::<f64>::new();
+                let mut k_sub = Vec::<f64>::new();
+                for batch_idx in (tid..batches.len()).step_by(n_tasks) {
+                    let batch = &batches[batch_idx];
+                    let t0 = if do_prof { Some(std::time::Instant::now()) } else { None };
                     let m = batch.ao_indices.len();
                     let b_len = batch.coords.len();
                     p_sub.resize(n * m, 0.0);
@@ -1426,16 +3403,28 @@ impl CosxEngine {
                         }
                         f_b.resize(n * b_len, 0.0);
                         gemm_nn_into(n, b_len, m, &p_sub, &batch.x_mat, &mut f_b);
+                        if let Some(t) = t0 {
+                            gf_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        let t1 = if do_prof { Some(std::time::Instant::now()) } else { None };
 
                         g_a.resize(n * b_len, 0.0);
                         g_b.resize(n * b_len, 0.0);
                         self.contract_a_cpu_chunk_slices(
+                            batch.center,
+                            batch.radius,
                             &batch.coords,
                             &[&f_a, &f_b],
                             &mut [&mut g_a, &mut g_b],
+                            std_weight,
+                            lr_weight,
                             omega,
                             thresh,
                         );
+                        if let Some(t) = t1 {
+                            ca_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        let t2 = if do_prof { Some(std::time::Instant::now()) } else { None };
                         k_sub.resize(n * m, 0.0);
                         gemm_nt_into(n, m, b_len, &g_a, &batch.x_mat, &mut k_sub);
                         for row in 0..n {
@@ -1453,9 +3442,30 @@ impl CosxEngine {
                                 dst[mu] += src[j];
                             }
                         }
+                        if let Some(t) = t2 {
+                            gk_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                     } else {
+                        if let Some(t) = t0 {
+                            gf_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        let t1 = if do_prof { Some(std::time::Instant::now()) } else { None };
                         g_a.resize(n * b_len, 0.0);
-                        self.contract_a_cpu_chunk_slices(&batch.coords, &[&f_a], &mut [&mut g_a], omega, thresh);
+                        self.contract_a_cpu_chunk_slices(
+                            batch.center,
+                            batch.radius,
+                            &batch.coords,
+                            &[&f_a],
+                            &mut [&mut g_a],
+                            std_weight,
+                            lr_weight,
+                            omega,
+                            thresh,
+                        );
+                        if let Some(t) = t1 {
+                            ca_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        let t2 = if do_prof { Some(std::time::Instant::now()) } else { None };
                         k_sub.resize(n * m, 0.0);
                         gemm_nt_into(n, m, b_len, &g_a, &batch.x_mat, &mut k_sub);
                         for row in 0..n {
@@ -1465,11 +3475,13 @@ impl CosxEngine {
                                 dst[mu] += src[j];
                             }
                         }
+                        if let Some(t) = t2 {
+                            gk_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                     }
-                    (acc_a, acc_b, p_sub, f_a, f_b, g_a, g_b, k_sub)
-                },
-            )
-            .map(|(acc_a, acc_b, _, _, _, _, _, _)| (acc_a, acc_b))
+                }
+                (acc_a, acc_b)
+            })
             .reduce(
                 || (vec![0.0f64; n * n], has_b.then(|| vec![0.0f64; n * n])),
                 |(mut a0, mut b0), (a1, b1)| {
@@ -1483,7 +3495,30 @@ impl CosxEngine {
                     }
                     (a0, b0)
                 },
-            )
+            );
+        if do_prof {
+            eprintln!(
+                "[cosx_scf_iter] pts={} wall={:.3}s | cpu_sum: gf={:.3}s ca={:.3}s gk={:.3}s",
+                batches.iter().map(|b| b.coords.len()).sum::<usize>(),
+                t_all.elapsed().as_secs_f64(),
+                gf_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+                ca_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+                gk_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+            );
+        }
+        res
+    }
+
+    fn build_k_cpu_batches(
+        &self,
+        batches: &[CosxSpatialBatch],
+        p_eff_a: &[f64],
+        p_eff_b: Option<&[f64]>,
+        omega: Option<f64>,
+        thresh: f64,
+    ) -> (Vec<f64>, Option<Vec<f64>>) {
+        let (std_w, lr_w) = if omega.is_some() { (0.0, 1.0) } else { (1.0, 0.0) };
+        self.build_k_cpu_batches_weighted(batches, p_eff_a, p_eff_b, std_w, lr_w, omega, thresh)
     }
 
     fn build_k_pair_internal(
@@ -1768,6 +3803,119 @@ impl CosxEngine {
         (ka, kb_opt.expect("build_k_pair must return spin-beta matrix"))
     }
 
+    /// Fused range-separated hybrid exchange contraction `alpha * K_std[P] + beta * K_lr[P; omega]`.
+    /// On CPU, shares a single `P*R`, `P_eff*X`, Boys/MD downward pass, and `G*X^T` across both terms.
+    pub fn build_k_rsh(
+        &self,
+        p: &[f64],
+        alpha: f64,
+        beta: f64,
+        omega: f64,
+        thresh: f64,
+    ) -> Vec<f64> {
+        self.build_k_pair_rsh_internal(p, None, alpha, beta, omega, thresh).0
+    }
+
+    /// Fused dual-spin RSH COSX contraction `alpha * K_std + beta * K_lr` for UKS/UHF.
+    pub fn build_k_pair_rsh(
+        &self,
+        pa: &[f64],
+        pb: &[f64],
+        alpha: f64,
+        beta: f64,
+        omega: f64,
+        thresh: f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let (ka, kb_opt) = self.build_k_pair_rsh_internal(pa, Some(pb), alpha, beta, omega, thresh);
+        (ka, kb_opt.expect("build_k_pair_rsh must return spin-beta matrix"))
+    }
+
+    fn build_k_pair_rsh_internal(
+        &self,
+        pa: &[f64],
+        pb_opt: Option<&[f64]>,
+        alpha: f64,
+        beta: f64,
+        omega: f64,
+        thresh: f64,
+    ) -> (Vec<f64>, Option<Vec<f64>>) {
+        if beta.abs() < 1e-14 || omega.abs() < 1e-12 {
+            let (mut ka, mut kb) = self.build_k_pair_internal(pa, pb_opt, None, thresh);
+            for v in &mut ka {
+                *v *= alpha;
+            }
+            if let Some(ref mut b) = kb {
+                for v in b.iter_mut() {
+                    *v *= alpha;
+                }
+            }
+            return (ka, kb);
+        }
+        if alpha.abs() < 1e-14 {
+            let (mut ka, mut kb) = self.build_k_pair_internal(pa, pb_opt, Some(omega), thresh);
+            for v in &mut ka {
+                *v *= beta;
+            }
+            if let Some(ref mut b) = kb {
+                for v in b.iter_mut() {
+                    *v *= beta;
+                }
+            }
+            return (ka, kb);
+        }
+        if self.inner.gpu_ctx.is_some() {
+            let (mut ka, mut kb) = self.build_k_pair_internal(pa, pb_opt, None, thresh);
+            let (kla, klb) = self.build_k_pair_internal(pa, pb_opt, Some(omega), thresh);
+            for (a, &la) in ka.iter_mut().zip(kla.iter()) {
+                *a = alpha * *a + beta * la;
+            }
+            if let (Some(ref mut b), Some(lb)) = (&mut kb, klb) {
+                for (bv, &lv) in b.iter_mut().zip(lb.iter()) {
+                    *bv = alpha * *bv + beta * lv;
+                }
+            }
+            return (ka, kb);
+        }
+        let n = self.inner.n_ao;
+        if n == 0 {
+            return (Vec::new(), pb_opt.map(|_| Vec::new()));
+        }
+        assert_eq!(pa.len(), n * n, "Density matrix A length mismatch in CosxEngine");
+        if let Some(pb) = pb_opt {
+            assert_eq!(pb.len(), n * n, "Density matrix B length mismatch in CosxEngine");
+        }
+        if self.inner.batches.is_empty() || self.inner.pairs.is_empty() {
+            return (vec![0.0f64; n * n], pb_opt.map(|_| vec![0.0f64; n * n]));
+        }
+        let pa_max_abs = pa.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let pb_max_abs = pb_opt
+            .map(|pb| pb.iter().map(|v| v.abs()).fold(0.0f64, f64::max))
+            .unwrap_or(0.0);
+        if pa_max_abs.max(pb_max_abs) < 1e-16 {
+            return (vec![0.0f64; n * n], pb_opt.map(|_| vec![0.0f64; n * n]));
+        }
+
+        let mut p_eff_a = vec![0.0f64; n * n];
+        gemm_nn_into(n, n, n, pa, &self.inner.r_fit, &mut p_eff_a);
+        let p_eff_b = pb_opt.map(|pb| {
+            let mut peb = vec![0.0f64; n * n];
+            gemm_nn_into(n, n, n, pb, &self.inner.r_fit, &mut peb);
+            peb
+        });
+        let (k_hat_a, k_hat_b) = self.build_k_cpu_batches_weighted(
+            &self.inner.batches,
+            &p_eff_a,
+            p_eff_b.as_deref(),
+            alpha,
+            beta,
+            Some(omega),
+            thresh,
+        );
+        let ka = self.finalize_cosx_k(&k_hat_a);
+        let kb = k_hat_b.map(|kh| self.finalize_cosx_k(&kh));
+        (ka, kb)
+    }
+
     /// Batched general (symmetric and/or antisymmetric) COSX exchange contraction
     /// $K_{\mu\nu}[M_b] = \sum_{\lambda\sigma} (\mu\lambda|\nu\sigma) M_{b,\lambda\sigma}$
     /// for TD-DFT / TDA linear-response transition densities (`is_anti[b] = true` antisymmetrizes,
@@ -2047,7 +4195,7 @@ impl CosxEngine {
         } else {
             let max_vecs_cpu = ((128usize << 20)
                 / (n.saturating_mul(COSX_BATCH_SIZE).saturating_mul(16).max(1)))
-            .clamp(1, 16)
+            .clamp(1, 8)
             .min(n_act);
             for v_start in (0..n_act).step_by(max_vecs_cpu) {
                 let v_end = (v_start + max_vecs_cpu).min(n_act);
@@ -2063,6 +4211,100 @@ impl CosxEngine {
             }
         }
 
+        for (act_i, &orig_idx) in active_indices.iter().enumerate() {
+            out[orig_idx] = self.finalize_cosx_k_general(&k_hats[act_i], is_anti[orig_idx]);
+        }
+        out
+    }
+
+    /// Fused RSH batched general exchange contraction `alpha * K_std[M_b] + beta * K_lr[M_b; omega]`.
+    pub fn build_k_batch_general_rsh(
+        &self,
+        mats: &[&[f64]],
+        is_anti: &[bool],
+        alpha: f64,
+        beta: f64,
+        omega: f64,
+        thresh: f64,
+    ) -> Vec<Vec<f64>> {
+        if beta.abs() < 1e-14 || omega.abs() < 1e-12 {
+            let mut out = self.build_k_batch_general(mats, is_anti, None, thresh);
+            for mat in &mut out {
+                for v in mat.iter_mut() {
+                    *v *= alpha;
+                }
+            }
+            return out;
+        }
+        if alpha.abs() < 1e-14 {
+            let mut out = self.build_k_batch_general(mats, is_anti, Some(omega), thresh);
+            for mat in &mut out {
+                for v in mat.iter_mut() {
+                    *v *= beta;
+                }
+            }
+            return out;
+        }
+        if self.inner.gpu_ctx.is_some() {
+            let mut std_k = self.build_k_batch_general(mats, is_anti, None, thresh);
+            let lr_k = self.build_k_batch_general(mats, is_anti, Some(omega), thresh);
+            for (s_m, l_m) in std_k.iter_mut().zip(lr_k.iter()) {
+                for (sv, &lv) in s_m.iter_mut().zip(l_m.iter()) {
+                    *sv = alpha * *sv + beta * lv;
+                }
+            }
+            return std_k;
+        }
+
+        let n = self.inner.n_ao;
+        let n_total = mats.len();
+        assert_eq!(n_total, is_anti.len());
+        if n_total == 0 {
+            return Vec::new();
+        }
+        if n == 0 || self.inner.batches.is_empty() || self.inner.pairs.is_empty() {
+            return vec![vec![0.0f64; n * n]; n_total];
+        }
+        let mut active_indices = Vec::with_capacity(n_total);
+        for (idx, &m) in mats.iter().enumerate() {
+            assert_eq!(m.len(), n * n);
+            let max_abs = m.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            if max_abs >= 1e-16 {
+                active_indices.push(idx);
+            }
+        }
+        let mut out = vec![vec![0.0f64; n * n]; n_total];
+        if active_indices.is_empty() {
+            return out;
+        }
+        let m_eff_all: Vec<Vec<f64>> = active_indices
+            .par_iter()
+            .map(|&idx| {
+                let mut m_eff = vec![0.0f64; n * n];
+                gemm_nn_into(n, n, n, mats[idx], &self.inner.r_fit, &mut m_eff);
+                m_eff
+            })
+            .collect();
+        let n_act = active_indices.len();
+        let mut k_hats = vec![vec![0.0f64; n * n]; n_act];
+        let max_vecs_cpu = ((128usize << 20)
+            / (n.saturating_mul(COSX_BATCH_SIZE).saturating_mul(16).max(1)))
+        .clamp(1, 16)
+        .min(n_act);
+        for v_start in (0..n_act).step_by(max_vecs_cpu) {
+            let v_end = (v_start + max_vecs_cpu).min(n_act);
+            let cpu_chunk = self.build_k_cpu_batches_multi_weighted(
+                &self.inner.batches,
+                &m_eff_all[v_start..v_end],
+                alpha,
+                beta,
+                Some(omega),
+                thresh,
+            );
+            for (vi, ks) in cpu_chunk.into_iter().enumerate() {
+                k_hats[v_start + vi] = ks;
+            }
+        }
         for (act_i, &orig_idx) in active_indices.iter().enumerate() {
             out[orig_idx] = self.finalize_cosx_k_general(&k_hats[act_i], is_anti[orig_idx]);
         }
@@ -2134,20 +4376,33 @@ impl CosxEngine {
             }
         }
 
+        let do_profile = std::env::var_os("CALCHEM_PROFILE").is_some();
+        let t_grad0 = std::time::Instant::now();
+        let mut herm_bound_g = [0.0f64; 120];
+        let mut herm_deg_g = [0usize; 120];
+        for d in 0..=7usize {
+            for t in 0..=d {
+                for u in 0..=(d - t) {
+                    let v = d - t - u;
+                    let h = hermite_tuv_idx(t, u, v);
+                    herm_bound_g[h] = hermite_r_bound_factor(t, u, v);
+                    herm_deg_g[h] = d;
+                }
+            }
+        }
+
         // Precompute center-A derivative Hermite tensors ONLY for 2-center pairs (atom_a != atom_b)
+        // along with rigorous gradient multipole bounds q_grad[0..=l_sum+1] for Term A screening.
         struct PrimDaTable {
             hx: Vec<f64>,
             hy: Vec<f64>,
             hz: Vec<f64>,
         }
-        let pair_da_tables: Vec<Option<Vec<PrimDaTable>>> = self
+        let pair_da_and_bounds: Vec<(Option<Vec<PrimDaTable>>, [f64; 8])> = self
             .inner
             .pairs
             .par_iter()
             .map(|sp| {
-                if sp.atom_a == sp.atom_b {
-                    return None;
-                }
                 let sh_a = &basis.shells[sp.shell_a];
                 let sh_b = &basis.shells[sp.shell_b];
                 let comps_a = sh_a.components();
@@ -2156,11 +4411,59 @@ impl CosxEngine {
                 let nb = comps_b.len();
                 let la = sh_a.shell_type.angular_momentum() as usize;
                 let lb = sh_b.shell_type.angular_momentum() as usize;
+                let n_herm = sp.n_herm;
                 let n_herm_g = n_hermite_terms(sp.l_sum + 1);
                 let stride_t = sp.l_sum + 2;
                 let stride_j = lb + 1;
 
+                let prim_slice = &self.inner.prims[sp.prim_start..sp.prim_start + sp.n_prims];
+                let mut q_grad = if sp.l_sum + 1 <= 7 {
+                    [0.0f64; 8]
+                } else {
+                    [f64::INFINITY; 8]
+                };
+
+                if sp.l_sum + 1 <= 7 {
+                    let nab = na * nb;
+                    let max_d = sp.l_sum + 1;
+                    let mut ab_deg = vec![0.0f64; nab * (max_d + 1)];
+                    for pr in prim_slice {
+                        let scale_g = pr.prefac / pr.gamma.sqrt();
+                        let hc_base = &self.inner.h_coeff[pr.h_offset..];
+                        for ab in 0..nab {
+                            let hc = &hc_base[ab * n_herm..(ab + 1) * n_herm];
+                            let dst = &mut ab_deg[ab * (max_d + 1)..(ab + 1) * (max_d + 1)];
+                            for h in 0..n_herm {
+                                let w = hc[h].abs() * scale_g;
+                                if w != 0.0 {
+                                    let sx = shift_x[h];
+                                    let sy = shift_y[h];
+                                    let sz = shift_z[h];
+                                    let bm = herm_bound_g[sx].max(herm_bound_g[sy]).max(herm_bound_g[sz]);
+                                    dst[herm_deg_g[sx]] += w * bm;
+                                }
+                            }
+                        }
+                    }
+                    for k in 0..=max_d {
+                        let mut mx = 0.0f64;
+                        for ab in 0..nab {
+                            mx = mx.max(ab_deg[ab * (max_d + 1) + k]);
+                        }
+                        q_grad[k] += mx;
+                    }
+                }
+
+                if sp.atom_a == sp.atom_b {
+                    return (None, q_grad);
+                }
+
                 let mut prim_tables = Vec::with_capacity(sp.n_prims);
+                let mut ab_deg_da = if sp.l_sum + 1 <= 7 {
+                    vec![0.0f64; na * nb * (sp.l_sum + 2)]
+                } else {
+                    Vec::new()
+                };
                 for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
                     let alpha_a = pa.exponent;
                     let two_a = 2.0 * alpha_a;
@@ -2173,6 +4476,8 @@ impl CosxEngine {
                         if gp.kab < 1e-18 {
                             continue;
                         }
+                        let pr_i = prim_tables.len();
+                        let scale_g = prim_slice[pr_i].prefac / prim_slice[pr_i].gamma.sqrt();
                         let mut wb = [0.0f64; 10];
                         for (ib, &cb) in comps_b.iter().enumerate() {
                             wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
@@ -2258,15 +4563,40 @@ impl CosxEngine {
                                         }
                                     }
                                 }
+
+                                if sp.l_sum + 1 <= 7 {
+                                    let max_d = sp.l_sum + 1;
+                                    let dst = &mut ab_deg_da[(ia * nb + ib) * (max_d + 1)..(ia * nb + ib + 1) * (max_d + 1)];
+                                    for h in 0..n_herm_g {
+                                        let m_da = hx[dst_off + h].abs().max(hy[dst_off + h].abs()).max(hz[dst_off + h].abs());
+                                        if m_da != 0.0 {
+                                            dst[herm_deg_g[h]] += m_da * scale_g * herm_bound_g[h];
+                                        }
+                                    }
+                                }
                             }
                         }
                         prim_tables.push(PrimDaTable { hx, hy, hz });
                     }
                 }
+                if sp.l_sum + 1 <= 7 {
+                    let max_d = sp.l_sum + 1;
+                    for k in 0..=max_d {
+                        let mut mx = 0.0f64;
+                        for ab in 0..(na * nb) {
+                            mx = mx.max(ab_deg_da[ab * (max_d + 1) + k]);
+                        }
+                        q_grad[k] += mx;
+                    }
+                }
                 debug_assert_eq!(prim_tables.len(), sp.n_prims);
-                Some(prim_tables)
+                (Some(prim_tables), q_grad)
             })
             .collect();
+
+        let dt_da = t_grad0.elapsed().as_secs_f64();
+        let mut dt_fg = 0.0f64;
+        let mut dt_term_a = 0.0f64;
 
         // Batch point offsets across all batches
         let mut batch_pt_base = Vec::with_capacity(self.inner.batches.len());
@@ -2293,7 +4623,11 @@ impl CosxEngine {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        let max_pts_by_mem = ((64usize << 20) / (n * 16 + 24).max(1)).clamp(256, 8192);
+        let max_pts_by_mem = if gpu_ctx.is_some() {
+            ((64usize << 20) / (n * 16 + 24).max(1)).clamp(256, 8192)
+        } else {
+            ((384usize << 20) / (n * 16 + 24).max(1)).clamp(512, 200_000)
+        };
         let mut b_idx = 0usize;
         while b_idx < self.inner.batches.len() {
             let start_b = b_idx;
@@ -2309,45 +4643,41 @@ impl CosxEngine {
             let batch_slice = &self.inner.batches[start_b..b_idx];
             let chunk_pt_base = batch_pt_base[start_b];
 
-            let mut flat_coords = Vec::with_capacity(chunk_pts * 3);
-            let mut flat_hosts = Vec::with_capacity(chunk_pts);
+            let mut flat_coords: Vec<[f64; 3]> = Vec::new();
             let mut batch_local_offsets = Vec::with_capacity(batch_slice.len());
             let mut cur_off = 0usize;
             for batch in batch_slice {
                 batch_local_offsets.push(cur_off);
-                for (&c, &h) in batch.coords.iter().zip(batch.host_atoms.iter()) {
-                    flat_coords.push(c);
-                    flat_hosts.push(h);
+                if gpu_ctx.is_some() {
+                    flat_coords.extend_from_slice(&batch.coords);
                 }
                 cur_off += batch.coords.len();
             }
 
-            // Group local point indices [0..chunk_pts) by host atom for Term A
-            let mut host_buckets: Vec<Vec<usize>> = vec![Vec::new(); n_atoms];
-            for (g_loc, &h) in flat_hosts.iter().enumerate() {
-                host_buckets[h].push(g_loc);
-            }
-            let host_groups: Vec<(usize, Vec<usize>)> = host_buckets
-                .into_iter()
-                .enumerate()
-                .filter(|(_, v)| !v.is_empty())
-                .collect();
+            // Pre-pack flat_coords as f64 array ONLY for GPU contract_chunk
+            let flat_coords_f64: Vec<f64> = if gpu_ctx.is_some() {
+                flat_coords.iter().flat_map(|c| c.iter().copied()).collect()
+            } else {
+                Vec::new()
+            };
 
-            // Pre-pack flat_coords as f64 array for GPU contract_chunk
-            let flat_coords_f64: Vec<f64> = flat_coords.iter().flat_map(|c| c.iter().copied()).collect();
+            let n_shells = self.inner.n_shells;
+            let shell_ranges = &self.inner.shell_ao_ranges;
 
             for &(etas, omega) in &passes {
-                // F_chunk for active spins in this chunk (each n x chunk_pts)
-                let mut f_spins: Vec<Option<Vec<f64>>> = Vec::with_capacity(n_spins);
+                // (f_b, sh_fmax, sh_pt_fmax) per batch for active spins in this chunk
+                let mut f_spins: Vec<Option<Vec<(Vec<f64>, Vec<f64>, Vec<f64>)>>> =
+                    Vec::with_capacity(n_spins);
 
                 for s in 0..n_spins {
+                    let t_fg0 = std::time::Instant::now();
                     let eta = etas[s];
                     if eta.abs() <= 1e-15 {
                         f_spins.push(None);
                         continue;
                     }
                     let m_s = &m_mats[s];
-                    let batch_f_mats: Vec<Vec<f64>> = batch_slice
+                    let batch_f_mats: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = batch_slice
                         .par_iter()
                         .map(|batch| {
                             let m = batch.ao_indices.len();
@@ -2362,25 +4692,45 @@ impl CosxEngine {
                             }
                             let mut f_b = vec![0.0f64; n * b_len];
                             gemm_nn_into(n, b_len, m, &m_sub, &batch.x_mat, &mut f_b);
-                            f_b
+                            let mut sh_fmax = vec![0.0f64; n_shells];
+                            let mut sh_pt_fmax = vec![0.0f64; n_shells * b_len];
+                            for (sh_idx, &(ao_off, nf)) in shell_ranges.iter().enumerate() {
+                                let pt_dst = &mut sh_pt_fmax[sh_idx * b_len..(sh_idx + 1) * b_len];
+                                for ao in ao_off..(ao_off + nf) {
+                                    let row_s = &f_b[ao * b_len..(ao + 1) * b_len];
+                                    for g in 0..b_len {
+                                        let av = row_s[g].abs();
+                                        if av > pt_dst[g] {
+                                            pt_dst[g] = av;
+                                        }
+                                    }
+                                }
+                                let mut mx = 0.0f64;
+                                for &v in pt_dst.iter() {
+                                    if v > mx {
+                                        mx = v;
+                                    }
+                                }
+                                sh_fmax[sh_idx] = mx;
+                            }
+                            (f_b, sh_fmax, sh_pt_fmax)
                         })
                         .collect();
 
-                    let mut f_chunk = vec![0.0f64; n * chunk_pts];
-                    for ((batch, f_b), &off) in batch_slice
-                        .iter()
-                        .zip(batch_f_mats.iter())
-                        .zip(batch_local_offsets.iter())
-                    {
-                        let b_len = batch.coords.len();
-                        for row in 0..n {
-                            f_chunk[row * chunk_pts + off..row * chunk_pts + off + b_len]
-                                .copy_from_slice(&f_b[row * b_len..(row + 1) * b_len]);
-                        }
-                    }
-
                     // Evaluate G_b = sum_lam A(r_g) F_b per batch (GPU chunk if available, else CPU)
                     let batch_g_mats: Vec<Vec<f64>> = if let Some(gpu) = gpu_ctx {
+                        let mut f_chunk = vec![0.0f64; n * chunk_pts];
+                        for ((batch, (f_b, _, _)), &off) in batch_slice
+                            .iter()
+                            .zip(batch_f_mats.iter())
+                            .zip(batch_local_offsets.iter())
+                        {
+                            let b_len = batch.coords.len();
+                            for row in 0..n {
+                                f_chunk[row * chunk_pts + off..row * chunk_pts + off + b_len]
+                                    .copy_from_slice(&f_b[row * b_len..(row + 1) * b_len]);
+                            }
+                        }
                         let ao_max: Vec<f64> = f_chunk
                             .par_chunks(chunk_pts)
                             .map(|row_slice| row_slice.iter().map(|v| v.abs()).fold(0.0f64, f64::max))
@@ -2410,9 +4760,17 @@ impl CosxEngine {
                             batch_slice
                                 .par_iter()
                                 .zip(batch_f_mats.par_iter())
-                                .map(|(batch, f_b)| {
+                                .map(|(batch, (f_b, _, _))| {
                                     let mut g_b = vec![0.0f64; n * batch.coords.len()];
-                                    self.contract_a_cpu_chunk(&batch.coords, f_b, &mut g_b, omega, thresh);
+                                    self.contract_a_cpu_chunk(
+                                        batch.center,
+                                        batch.radius,
+                                        &batch.coords,
+                                        f_b,
+                                        &mut g_b,
+                                        omega,
+                                        thresh,
+                                    );
                                     g_b
                                 })
                                 .collect()
@@ -2421,98 +4779,130 @@ impl CosxEngine {
                         batch_slice
                             .par_iter()
                             .zip(batch_f_mats.par_iter())
-                            .map(|(batch, f_b)| {
+                            .map(|(batch, (f_b, _, _))| {
                                 let mut g_b = vec![0.0f64; n * batch.coords.len()];
-                                self.contract_a_cpu_chunk(&batch.coords, f_b, &mut g_b, omega, thresh);
+                                self.contract_a_cpu_chunk(
+                                    batch.center,
+                                    batch.radius,
+                                    &batch.coords,
+                                    f_b,
+                                    &mut g_b,
+                                    omega,
+                                    thresh,
+                                );
                                 g_b
                             })
                             .collect()
                     };
 
-                    // Per-batch: K_hat += G_b * X_b^T, H_sub = M_sub^T * G_b, moving-grid AO grad & f_tot
-                    let batch_results: Vec<(Vec<f64>, Vec<[f64; 3]>, Vec<f64>)> = batch_slice
+                    // Per-batch: accumulate K_hat directly per worker (zero per-batch n*n matrix alloc),
+                    // H_sub = M_sub^T * G_b, moving-grid AO grad & f_tot
+                    let (k_hat_s, batch_local_grad, local_fs) = batch_slice
                         .par_iter()
+                        .enumerate()
                         .zip(batch_g_mats.par_iter())
-                        .map(|(batch, g_b)| {
-                            let m = batch.ao_indices.len();
-                            let b_len = batch.coords.len();
+                        .fold(
+                            || {
+                                (
+                                    vec![0.0f64; n * n],
+                                    vec![[0.0f64; 3]; n_atoms],
+                                    Vec::<(usize, Vec<f64>)>::new(),
+                                    Vec::<f64>::new(),
+                                    Vec::<f64>::new(),
+                                    Vec::<f64>::new(),
+                                )
+                            },
+                            |(mut k_hat_acc, mut local_g, mut local_fs, mut k_sub, mut m_sub_t, mut h_sub),
+                             ((local_b, batch), g_b)| {
+                                let m = batch.ao_indices.len();
+                                let b_len = batch.coords.len();
 
-                            let mut k_hat_b = vec![0.0f64; n * n];
-                            let mut k_sub = vec![0.0f64; n * m];
-                            gemm_nt_into(n, m, b_len, g_b, &batch.x_mat, &mut k_sub);
-                            for row in 0..n {
-                                let dst = &mut k_hat_b[row * n..(row + 1) * n];
-                                let src = &k_sub[row * m..(row + 1) * m];
-                                for (j, &mu) in batch.ao_indices.iter().enumerate() {
-                                    dst[mu] += src[j];
-                                }
-                            }
-
-                            // M_sub_T is (m x n) so gemm_nn_into(m, b_len, n, &m_sub_t, g_b, &mut h_sub)
-                            let mut m_sub_t = vec![0.0f64; m * n];
-                            for (j, &mu) in batch.ao_indices.iter().enumerate() {
-                                let dst = &mut m_sub_t[j * n..(j + 1) * n];
+                                k_sub.resize(n * m, 0.0);
+                                gemm_nt_into(n, m, b_len, g_b, &batch.x_mat, &mut k_sub);
                                 for row in 0..n {
-                                    dst[row] = m_s[row * n + mu];
-                                }
-                            }
-                            let mut h_sub = vec![0.0f64; m * b_len];
-                            gemm_nn_into(m, b_len, n, &m_sub_t, g_b, &mut h_sub);
-
-                            let mut local_f = vec![0.0f64; b_len];
-                            let mut local_g = vec![[0.0f64; 3]; n_atoms];
-                            let mut dphi = [[0.0f64; 3]; 10];
-                            for g in 0..b_len {
-                                let w_g = batch.weights[g];
-                                let sqrt_w = w_g.sqrt();
-                                let host = batch.host_atoms[g];
-                                let coords_g = batch.coords[g];
-                                let mut hx_sum = 0.0f64;
-                                for local_a in 0..m {
-                                    hx_sum += h_sub[local_a * b_len + g] * batch.x_mat[local_a * b_len + g];
-                                }
-                                local_f[g] = (eta / w_g) * hx_sum;
-
-                                let mut local_a = 0usize;
-                                for &sh_idx in &batch.cand_shell_indices {
-                                    let sh = &ao_shells[sh_idx];
-                                    let nf = sh.n_functions();
-                                    let at = sh.atom_index;
-                                    if at == host {
-                                        local_a += nf;
-                                        continue;
+                                    let dst = &mut k_hat_acc[row * n..(row + 1) * n];
+                                    let src = &k_sub[row * m..(row + 1) * m];
+                                    for (j, &mu) in batch.ao_indices.iter().enumerate() {
+                                        dst[mu] += src[j];
                                     }
-                                    eval_shell_grad_at_point(sh, coords_g, &mut dphi[..nf]);
-                                    for ic in 0..nf {
-                                        let vh = 2.0 * eta * sqrt_w * h_sub[(local_a + ic) * b_len + g];
-                                        if vh.abs() > 1e-18 {
-                                            for q in 0..3 {
-                                                let dv = vh * dphi[ic][q];
-                                                local_g[at][q] -= dv;
-                                                local_g[host][q] += dv;
+                                }
+
+                                // M_sub_T is (m x n) so gemm_nn_into(m, b_len, n, &m_sub_t, g_b, &mut h_sub)
+                                m_sub_t.resize(m * n, 0.0);
+                                for (j, &mu) in batch.ao_indices.iter().enumerate() {
+                                    let dst = &mut m_sub_t[j * n..(j + 1) * n];
+                                    for row in 0..n {
+                                        dst[row] = m_s[row * n + mu];
+                                    }
+                                }
+                                h_sub.resize(m * b_len, 0.0);
+                                gemm_nn_into(m, b_len, n, &m_sub_t, g_b, &mut h_sub);
+
+                                let mut local_f = vec![0.0f64; b_len];
+                                let mut dphi = [[0.0f64; 3]; 10];
+                                for g in 0..b_len {
+                                    let w_g = batch.weights[g];
+                                    let sqrt_w = w_g.sqrt();
+                                    let host = batch.host_atoms[g];
+                                    let coords_g = batch.coords[g];
+                                    let mut hx_sum = 0.0f64;
+                                    for local_a in 0..m {
+                                        hx_sum += h_sub[local_a * b_len + g] * batch.x_mat[local_a * b_len + g];
+                                    }
+                                    local_f[g] = (eta / w_g) * hx_sum;
+
+                                    let mut local_a = 0usize;
+                                    for &sh_idx in &batch.cand_shell_indices {
+                                        let sh = &ao_shells[sh_idx];
+                                        let nf = sh.n_functions();
+                                        let at = sh.atom_index;
+                                        if at == host {
+                                            local_a += nf;
+                                            continue;
+                                        }
+                                        eval_shell_grad_at_point(sh, coords_g, &mut dphi[..nf]);
+                                        for ic in 0..nf {
+                                            let vh = 2.0 * eta * sqrt_w * h_sub[(local_a + ic) * b_len + g];
+                                            if vh.abs() > 1e-18 {
+                                                for q in 0..3 {
+                                                    let dv = vh * dphi[ic][q];
+                                                    local_g[at][q] -= dv;
+                                                    local_g[host][q] += dv;
+                                                }
                                             }
                                         }
+                                        local_a += nf;
                                     }
-                                    local_a += nf;
                                 }
-                            }
-                            (k_hat_b, local_g, local_f)
-                        })
-                        .collect();
+                                local_fs.push((local_b, local_f));
+                                (k_hat_acc, local_g, local_fs, k_sub, m_sub_t, h_sub)
+                            },
+                        )
+                        .map(|(k_hat_acc, local_g, local_fs, _, _, _)| (k_hat_acc, local_g, local_fs))
+                        .reduce(
+                            || (vec![0.0f64; n * n], vec![[0.0f64; 3]; n_atoms], Vec::new()),
+                            |(mut ka, mut ga, mut fa), (kb, gb, mut fb)| {
+                                for (x, &y) in ka.iter_mut().zip(kb.iter()) {
+                                    *x += y;
+                                }
+                                for a in 0..n_atoms {
+                                    for q in 0..3 {
+                                        ga[a][q] += gb[a][q];
+                                    }
+                                }
+                                fa.append(&mut fb);
+                                (ka, ga, fa)
+                            },
+                        );
 
-                    let mut k_hat_s = vec![0.0f64; n * n];
-                    for (local_off, (k_hat_b, local_g, local_f)) in
-                        batch_local_offsets.iter().zip(batch_results.into_iter())
-                    {
-                        for (x, &y) in k_hat_s.iter_mut().zip(k_hat_b.iter()) {
-                            *x += y;
+                    for a in 0..n_atoms {
+                        for q in 0..3 {
+                            grad_atoms[a][q] += batch_local_grad[a][q];
                         }
-                        for a in 0..n_atoms {
-                            for q in 0..3 {
-                                grad_atoms[a][q] += local_g[a][q];
-                            }
-                        }
-                        let dst_f = &mut becke_f_tot[chunk_pt_base + *local_off..chunk_pt_base + *local_off + local_f.len()];
+                    }
+                    for (local_b, local_f) in local_fs {
+                        let local_off = batch_local_offsets[local_b];
+                        let dst_f = &mut becke_f_tot[chunk_pt_base + local_off..chunk_pt_base + local_off + local_f.len()];
                         for (d, &v) in dst_f.iter_mut().zip(local_f.iter()) {
                             *d += v;
                         }
@@ -2526,20 +4916,46 @@ impl CosxEngine {
                         *rb += two_eta * pk;
                     }
 
-                    f_spins.push(Some(f_chunk));
+                    f_spins.push(Some(batch_f_mats));
+                    dt_fg += t_fg0.elapsed().as_secs_f64();
                 }
 
-                // Term A: 3c1e potential derivative summed over active spins in this pass
+                let t_ta0 = std::time::Instant::now();
+                let ta_screen_ns = std::sync::atomic::AtomicU64::new(0);
+                let ta_kernel_ns = std::sync::atomic::AtomicU64::new(0);
+                let ta_act_pts = std::sync::atomic::AtomicU64::new(0);
+                let ta_blocks = std::sync::atomic::AtomicU64::new(0);
+                let ta_groups = std::sync::atomic::AtomicU64::new(0);
+
+                // Term A: batch-screened 3c1e potential derivative using contiguous batch_f_mats
                 let term_a_grad: Vec<[f64; 3]> = self
                     .inner
                     .pairs
                     .par_iter()
                     .enumerate()
                     .fold(
-                        || vec![[0.0f64; 3]; n_atoms],
-                        |mut local_grad, (pair_idx, sp)| {
+                        || {
+                            (
+                                vec![[0.0f64; 3]; n_atoms],
+                                vec![Vec::<[f64; 3]>::new(); n_atoms],
+                                vec![Vec::<f64>::new(); n_atoms],
+                                Vec::<f64>::new(),
+                                Vec::<f64>::new(),
+                                Vec::<f64>::new(),
+                            )
+                        },
+                        |(
+                            mut local_grad,
+                            mut host_pts,
+                            mut host_d_act,
+                            mut d_row,
+                            mut r_mat,
+                            mut m_mat,
+                        ),
+                         (pair_idx, sp)| {
                             let same_ab = sp.atom_a == sp.atom_b;
-                            let da_tables_opt = pair_da_tables[pair_idx].as_ref();
+                            let (ref da_tables_ref, ref q_grad) = pair_da_and_bounds[pair_idx];
+                            let da_tables_opt = da_tables_ref.as_ref();
                             let off_a = sp.ao_off_a;
                             let off_b = sp.ao_off_b;
                             let na = sp.na;
@@ -2551,48 +4967,255 @@ impl CosxEngine {
                             let prim_slice = &self.inner.prims[sp.prim_start..sp.prim_start + sp.n_prims];
 
                             let mut r_col = [0.0f64; 120];
-                            let mut active_pts = Vec::new();
-                            let mut d_row = vec![0.0f64; nab];
-                            let mut d_act = Vec::new();
-                            let mut r_mat = Vec::new();
-                            let mut m_mat = vec![0.0f64; nab * n_herm_g];
+                            d_row.resize(nab, 0.0);
+                            m_mat.resize(nab * n_herm_g, 0.0);
+                            for h in 0..n_atoms {
+                                host_pts[h].clear();
+                                host_d_act[h].clear();
+                            }
 
-                            for (host_atom, pt_idxs) in &host_groups {
-                                if same_ab && sp.atom_a == *host_atom {
+                            let t_s0 = if do_profile { Some(std::time::Instant::now()) } else { None };
+                            for (local_b, batch) in batch_slice.iter().enumerate() {
+                                let dx = sp.p_center[0] - batch.center[0];
+                                let dy = sp.p_center[1] - batch.center[1];
+                                let dz = sp.p_center[2] - batch.center[2];
+                                let d2 = dx * dx + dy * dy + dz * dz;
+                                let reach = sp.p_radius + batch.radius;
+                                let eff_grad_box = if d2 > reach * reach && sp.l_sum + 1 <= 7 {
+                                    let d_box = d2.sqrt() - reach;
+                                    if d_box > 1e-6 {
+                                        let inv_d = 1.0 / d_box;
+                                        let mut pwr = inv_d;
+                                        let mut mb = 0.0f64;
+                                        for k in 0..=(sp.l_sum + 1) {
+                                            mb += q_grad[k] * pwr;
+                                            pwr *= inv_d;
+                                        }
+                                        mb
+                                    } else {
+                                        f64::INFINITY
+                                    }
+                                } else {
+                                    f64::INFINITY
+                                };
+
+                                let mut sum_box = 0.0f64;
+                                for s in 0..n_spins {
+                                    let Some(ref bf) = f_spins[s] else {
+                                        continue;
+                                    };
+                                    let fmax = &bf[local_b].1;
+                                    sum_box += etas[s].abs() * mult_ab * fmax[sp.shell_a] * fmax[sp.shell_b];
+                                }
+                                if sum_box == 0.0 || sum_box * eff_grad_box < thresh || sum_box * sp.pair_bound < thresh {
                                     continue;
                                 }
-                                active_pts.clear();
-                                d_act.clear();
-                                for &g_loc in pt_idxs {
+
+                                let b_len = batch.coords.len();
+                                let bound_pt = eff_grad_box.min(sp.pair_bound);
+                                let pt_thresh_eff = thresh / (bound_pt.max(1e-300) * mult_ab);
+                                for g in 0..b_len {
+                                    let h_atom = batch.host_atoms[g];
+                                    if same_ab && sp.atom_a == h_atom {
+                                        continue;
+                                    }
+                                    {
+                                        let mut pt_sum = 0.0f64;
+                                        for s in 0..n_spins {
+                                            let Some(ref bf) = f_spins[s] else {
+                                                continue;
+                                            };
+                                            let pt_fmax = &bf[local_b].2;
+                                            pt_sum += etas[s].abs()
+                                                * pt_fmax[sp.shell_a * b_len + g]
+                                                * pt_fmax[sp.shell_b * b_len + g];
+                                        }
+                                        if pt_sum < pt_thresh_eff {
+                                            continue;
+                                        }
+                                    }
                                     d_row.fill(0.0);
                                     for s in 0..n_spins {
-                                        let Some(ref f_chunk) = f_spins[s] else {
+                                        let Some(ref bf) = f_spins[s] else {
                                             continue;
                                         };
+                                        let f_b = &bf[local_b].0;
                                         let w_s = etas[s] * mult_ab;
                                         for ia in 0..na {
-                                            let fa_v = w_s * f_chunk[(off_a + ia) * chunk_pts + g_loc];
+                                            let fa_v = w_s * f_b[(off_a + ia) * b_len + g];
                                             if fa_v == 0.0 {
                                                 continue;
                                             }
                                             for ib in 0..nb {
                                                 d_row[ia * nb + ib] +=
-                                                    fa_v * f_chunk[(off_b + ib) * chunk_pts + g_loc];
+                                                    fa_v * f_b[(off_b + ib) * b_len + g];
                                             }
                                         }
                                     }
                                     let max_d = d_row.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
-                                    if sp.pair_bound * max_d >= thresh {
-                                        active_pts.push(flat_coords[g_loc]);
-                                        d_act.extend_from_slice(&d_row);
+                                    if sp.pair_bound * max_d >= thresh && eff_grad_box * max_d >= thresh {
+                                        host_pts[h_atom].push(batch.coords[g]);
+                                        host_d_act[h_atom].extend_from_slice(&d_row);
                                     }
                                 }
+                            }
+
+                            if let Some(ts) = t_s0 {
+                                ta_screen_ns.fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
+                            let t_k0 = if do_profile { Some(std::time::Instant::now()) } else { None };
+                            for h_atom in 0..n_atoms {
+                                let active_pts = &host_pts[h_atom];
                                 let n_act = active_pts.len();
                                 if n_act == 0 {
                                     continue;
                                 }
+                                if do_profile {
+                                    ta_act_pts.fetch_add(n_act as u64, Ordering::Relaxed);
+                                    ta_blocks.fetch_add(n_act.div_ceil(16) as u64, Ordering::Relaxed);
+                                    ta_groups.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let d_act = &host_d_act[h_atom];
 
-                                // Transpose d_act from [n_act x nab] into [nab x n_act]
+                                if sp.l_sum + 1 <= 7 {
+                                    #[cfg(target_arch = "x86_64")]
+                                    let use_avx512 = std::is_x86_feature_detected!("avx512f")
+                                        && std::is_x86_feature_detected!("fma");
+                                    #[cfg(target_arch = "x86_64")]
+                                    let use_avx2 = !use_avx512
+                                        && std::is_x86_feature_detected!("avx2")
+                                        && std::is_x86_feature_detected!("fma");
+                                    let boys_tbl = crate::boys::boys_table_16_ref();
+
+                                    let n_blocks = n_act.div_ceil(16);
+                                    let mut d_blocks = vec![[0.0f64; 16]; n_blocks * nab];
+                                    let mut blk_pts: Vec<[[f64; 3]; 16]> = Vec::with_capacity(n_blocks);
+                                    let mut blk_chunks: Vec<usize> = Vec::with_capacity(n_blocks);
+                                    for b in 0..n_blocks {
+                                        let start = b * 16;
+                                        let end = (start + 16).min(n_act);
+                                        let chunk = end - start;
+                                        let mut pts16 = [[0.0f64; 3]; 16];
+                                        for c in 0..chunk {
+                                            pts16[c] = active_pts[start + c];
+                                            let src = &d_act[(start + c) * nab..(start + c + 1) * nab];
+                                            for ab in 0..nab {
+                                                d_blocks[b * nab + ab][c] = src[ab];
+                                            }
+                                        }
+                                        for c in chunk..16 {
+                                            pts16[c] = pts16[0];
+                                        }
+                                        blk_pts.push(pts16);
+                                        blk_chunks.push(chunk);
+                                    }
+
+                                    for (pr_i, pr) in prim_slice.iter().enumerate() {
+                                        m_mat.fill(0.0);
+                                        for b in 0..n_blocks {
+                                            let d_slice = &d_blocks[b * nab..(b + 1) * nab];
+                                            let pts16 = &blk_pts[b];
+                                            let chunk = blk_chunks[b];
+                                            #[cfg(target_arch = "x86_64")]
+                                            {
+                                                if use_avx512 {
+                                                    unsafe {
+                                                        term_a_accum_m_block16_avx512(
+                                                            sp.l_sum + 1,
+                                                            nab,
+                                                            n_herm_g,
+                                                            pr,
+                                                            pts16,
+                                                            d_slice,
+                                                            chunk,
+                                                            omega,
+                                                            boys_tbl,
+                                                            &mut m_mat,
+                                                        );
+                                                    }
+                                                } else if use_avx2 {
+                                                    unsafe {
+                                                        term_a_accum_m_block16_avx2(
+                                                            sp.l_sum + 1,
+                                                            nab,
+                                                            n_herm_g,
+                                                            pr,
+                                                            pts16,
+                                                            d_slice,
+                                                            chunk,
+                                                            omega,
+                                                            &mut m_mat,
+                                                        );
+                                                    }
+                                                } else {
+                                                    term_a_accum_m_block16_core(
+                                                        sp.l_sum + 1,
+                                                        nab,
+                                                        n_herm_g,
+                                                        pr,
+                                                        pts16,
+                                                        d_slice,
+                                                        chunk,
+                                                        omega,
+                                                        &mut m_mat,
+                                                    );
+                                                }
+                                            }
+                                            #[cfg(not(target_arch = "x86_64"))]
+                                            {
+                                                term_a_accum_m_block16_core(
+                                                    sp.l_sum + 1,
+                                                    nab,
+                                                    n_herm_g,
+                                                    pr,
+                                                    pts16,
+                                                    d_slice,
+                                                    chunk,
+                                                    omega,
+                                                    &mut m_mat,
+                                                );
+                                            }
+                                        }
+
+                                        let hc_base = &self.inner.h_coeff[pr.h_offset..];
+                                        let mut gr = [0.0f64; 3];
+                                        for ab in 0..nab {
+                                            let hc = &hc_base[ab * n_herm..(ab + 1) * n_herm];
+                                            let mr = &m_mat[ab * n_herm_g..(ab + 1) * n_herm_g];
+                                            for h in 0..n_herm {
+                                                let w = hc[h];
+                                                gr[0] -= w * mr[shift_x[h]];
+                                                gr[1] -= w * mr[shift_y[h]];
+                                                gr[2] -= w * mr[shift_z[h]];
+                                            }
+                                        }
+
+                                        if same_ab {
+                                            for q in 0..3 {
+                                                local_grad[sp.atom_a][q] -= gr[q];
+                                                local_grad[h_atom][q] += gr[q];
+                                            }
+                                        } else if let Some(da_tables) = da_tables_opt {
+                                            let da = &da_tables[pr_i];
+                                            let mut ga = [0.0f64; 3];
+                                            for idx in 0..(nab * n_herm_g) {
+                                                let mv = m_mat[idx];
+                                                ga[0] += da.hx[idx] * mv;
+                                                ga[1] += da.hy[idx] * mv;
+                                                ga[2] += da.hz[idx] * mv;
+                                            }
+                                            for q in 0..3 {
+                                                let gb = -(ga[q] + gr[q]);
+                                                local_grad[sp.atom_a][q] += ga[q];
+                                                local_grad[sp.atom_b][q] += gb;
+                                                local_grad[h_atom][q] += gr[q];
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                // Fallback for l_sum + 1 > 7
                                 let mut d_mat = vec![0.0f64; nab * n_act];
                                 for k in 0..n_act {
                                     let src = &d_act[k * nab..(k + 1) * nab];
@@ -2639,7 +5262,7 @@ impl CosxEngine {
                                     if same_ab {
                                         for q in 0..3 {
                                             local_grad[sp.atom_a][q] -= gr[q];
-                                            local_grad[*host_atom][q] += gr[q];
+                                            local_grad[h_atom][q] += gr[q];
                                         }
                                     } else if let Some(da_tables) = da_tables_opt {
                                         let da = &da_tables[pr_i];
@@ -2654,14 +5277,18 @@ impl CosxEngine {
                                             let gb = -(ga[q] + gr[q]);
                                             local_grad[sp.atom_a][q] += ga[q];
                                             local_grad[sp.atom_b][q] += gb;
-                                            local_grad[*host_atom][q] += gr[q];
+                                            local_grad[h_atom][q] += gr[q];
                                         }
                                     }
                                 }
                             }
-                            local_grad
+                            if let Some(tk) = t_k0 {
+                                ta_kernel_ns.fetch_add(tk.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
+                            (local_grad, host_pts, host_d_act, d_row, r_mat, m_mat)
                         },
                     )
+                    .map(|(g, _, _, _, _, _)| g)
                     .reduce(
                         || vec![[0.0; 3]; n_atoms],
                         |mut a, b| {
@@ -2678,12 +5305,27 @@ impl CosxEngine {
                         grad_atoms[a][q] += term_a_grad[a][q];
                     }
                 }
+                dt_term_a += t_ta0.elapsed().as_secs_f64();
+                if do_profile {
+                    eprintln!(
+                        "[cosx_term_a] wall={:.3}s screen_cpu={:.3}s kernel_cpu={:.3}s groups={} blocks={} act_pts={}",
+                        t_ta0.elapsed().as_secs_f64(),
+                        ta_screen_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+                        ta_kernel_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+                        ta_groups.load(Ordering::Relaxed),
+                        ta_blocks.load(Ordering::Relaxed),
+                        ta_act_pts.load(Ordering::Relaxed),
+                    );
+                }
             }
         }
 
+        let t_sym0 = std::time::Instant::now();
         // Exact symmetric Loewner overlap-fitting adjoint -> (s_bar, s_num_bar)
         let (s_bar, s_num_bar) =
             sym_overlap_fit_adjoint(&r_bar, self.inner.overlap_factors.as_ref(), n);
+        let dt_sym = t_sym0.elapsed().as_secs_f64();
+        let t_tb0 = std::time::Instant::now();
 
         // Add s_num_bar contributions to moving-grid AO gradient and Becke f_tot
         if !s_num_bar.is_empty() {
@@ -2769,6 +5411,13 @@ impl CosxEngine {
             }
         }
 
+        if do_profile {
+            eprintln!(
+                "[cosx_grad_profile] da_tbl={dt_da:.3}s pass_fg={dt_fg:.3}s term_a={dt_term_a:.3}s sym={dt_sym:.3}s term_b={:.3}s",
+                t_tb0.elapsed().as_secs_f64()
+            );
+        }
+
         CosxGradientTerms {
             grad_atoms,
             s_bar,
@@ -2782,6 +5431,11 @@ mod tests {
     use super::*;
     use crate::one_electron::shell_nuclear_block_with_charges;
     use calchem_model::{Atom, Molecule};
+
+    fn gpu_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static GPU_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        GPU_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn test_cosx_3c1e_matches_nuclear_vrr() {
@@ -2896,6 +5550,7 @@ mod tests {
         let k_cpu_lr = cpu.build_k(&p, Some(0.33), 1e-12);
 
         if calchem_cuda::is_cuda_available() {
+            let _gpu_guard = gpu_env_lock();
             let gpu = CosxEngine::new(&bs, &pts, true);
             let k_gpu = gpu.build_k(&p, None, 1e-12);
             let k_gpu_lr = gpu.build_k(&p, Some(0.33), 1e-12);
@@ -2987,6 +5642,7 @@ mod tests {
         assert!(cpu_diff < 1e-12, "CPU build_k_pair mismatch: {cpu_diff}");
 
         if calchem_cuda::is_cuda_available() {
+            let _gpu_guard = gpu_env_lock();
             let gpu = CosxEngine::new(&bs, &pts, true);
             let (ka_gpu, kb_gpu) = gpu.build_k_pair(&pa, &pb, None, 1e-12);
             let (ka_lr_gpu, kb_lr_gpu) = gpu.build_k_pair(&pa, &pb, Some(0.33), 1e-12);
@@ -3262,6 +5918,7 @@ mod tests {
         let is_anti = [false, true, false, true];
 
         let eng_cpu = CosxEngine::new(&bs, &pts, false);
+        let _gpu_guard = gpu_env_lock();
         let eng_gpu = CosxEngine::new(&bs, &pts, true);
 
         for omega in [None, Some(0.33)] {
@@ -3415,5 +6072,127 @@ mod tests {
             err_s < 5e-3 && err_a < 1e-3,
             "H2 COSX batch vs exact Direct-4c mismatch: err_s={err_s:.3e}, err_a={err_a:.3e}"
         );
+    }
+
+    #[test]
+    fn test_cosx_multipole_bound_and_rsh_fusion_parity() {
+        let mol = Molecule::new(
+            vec![
+                Atom::from_angstrom("C", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_angstrom("F", [1.35, 0.25, -0.15]).unwrap(),
+                Atom::from_angstrom("H", [-0.6, 0.9, 0.4]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let basis = BasisSet::from_name("6-311+g(d,p)", &mol).unwrap();
+        let n = basis.n_ao;
+        let mut pts = Vec::new();
+        let h = 0.7f64;
+        let dv = h * h * h;
+        for ix in -4..=6 {
+            for iy in -3..=5 {
+                for iz in -3..=4 {
+                    pts.push(CosxGridPoint {
+                        coords: [ix as f64 * h, iy as f64 * h, iz as f64 * h],
+                        weight: dv,
+                        raw_weight: dv,
+                        host_atom: 0,
+                    });
+                }
+            }
+        }
+        let eng = CosxEngine::new(&basis, &pts, false);
+
+        // 1) Verify unconditional multipole bound holds across all batches and both omega regimes
+        for sp in &eng.inner.pairs {
+            let sh_a = &basis.shells[sp.shell_a];
+            let sh_b = &basis.shells[sp.shell_b];
+            for batch in &eng.inner.batches {
+                let bnd = sp.effective_bound(batch.center, batch.radius);
+                let pt = batch.coords[0];
+                for &om in &[None, Some(0.2)] {
+                    let a_exact = eval_3c1e_shell_pair(sh_a, sh_b, pt, om);
+                    let max_val = a_exact.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+                    assert!(
+                        max_val <= bnd * (1.0 + 1e-11) + 1e-15,
+                        "COSX box bound violated: pair=({},{}), l_sum={}, omega={:?}, max={:.6e} > bound={:.6e}",
+                        sp.shell_a,
+                        sp.shell_b,
+                        sp.l_sum,
+                        om,
+                        max_val,
+                        bnd
+                    );
+                }
+            }
+        }
+
+        // 2) Verify fused RSH matches separate std + lr calls to < 1e-12
+        let mut pa = vec![0.0f64; n * n];
+        let mut pb = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let va = ((i * 7 + j * 3 + 1) % 13) as f64 * 0.02 - 0.1;
+                let vb = ((i * 5 + j * 11 + 2) % 17) as f64 * 0.015 - 0.08;
+                pa[i * n + j] = va;
+                pa[j * n + i] = va;
+                pb[i * n + j] = vb;
+                pb[j * n + i] = vb;
+            }
+        }
+        let mut anti = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..i {
+                let v = ((i + j) % 5) as f64 * 0.03;
+                anti[i * n + j] = v;
+                anti[j * n + i] = -v;
+            }
+        }
+
+        let alpha = 0.222036;
+        let beta = 0.777964;
+        let omega = 0.20;
+        let thresh = 1e-11;
+
+        let k_std = eng.build_k(&pa, None, thresh);
+        let k_lr = eng.build_k(&pa, Some(omega), thresh);
+        let k_rsh = eng.build_k_rsh(&pa, alpha, beta, omega, thresh);
+        let err_rsh = k_rsh
+            .iter()
+            .zip(k_std.iter().zip(k_lr.iter()))
+            .map(|(&r, (&s, &l))| (r - (alpha * s + beta * l)).abs())
+            .fold(0.0f64, f64::max);
+        assert!(err_rsh < 1e-12, "build_k_rsh mismatch: {err_rsh:.3e}");
+
+        let (kb_std, kbb_std) = eng.build_k_pair(&pa, &pb, None, thresh);
+        let (kb_lr, kbb_lr) = eng.build_k_pair(&pa, &pb, Some(omega), thresh);
+        let (kb_rsh, kbb_rsh) = eng.build_k_pair_rsh(&pa, &pb, alpha, beta, omega, thresh);
+        let err_pair_a = kb_rsh
+            .iter()
+            .zip(kb_std.iter().zip(kb_lr.iter()))
+            .map(|(&r, (&s, &l))| (r - (alpha * s + beta * l)).abs())
+            .fold(0.0f64, f64::max);
+        let err_pair_b = kbb_rsh
+            .iter()
+            .zip(kbb_std.iter().zip(kbb_lr.iter()))
+            .map(|(&r, (&s, &l))| (r - (alpha * s + beta * l)).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            err_pair_a < 1e-12 && err_pair_b < 1e-12,
+            "build_k_pair_rsh mismatch: a={err_pair_a:.3e}, b={err_pair_b:.3e}"
+        );
+
+        let bg_std = eng.build_k_batch_general(&[&pa, &anti], &[false, true], None, thresh);
+        let bg_lr = eng.build_k_batch_general(&[&pa, &anti], &[false, true], Some(omega), thresh);
+        let bg_rsh = eng.build_k_batch_general_rsh(&[&pa, &anti], &[false, true], alpha, beta, omega, thresh);
+        for v in 0..2 {
+            let err_g = bg_rsh[v]
+                .iter()
+                .zip(bg_std[v].iter().zip(bg_lr[v].iter()))
+                .map(|(&r, (&s, &l))| (r - (alpha * s + beta * l)).abs())
+                .fold(0.0f64, f64::max);
+            assert!(err_g < 1e-12, "build_k_batch_general_rsh vec={v} mismatch: {err_g:.3e}");
+        }
     }
 }

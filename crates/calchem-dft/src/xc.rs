@@ -350,6 +350,16 @@ fn vwn_c(ra: f64, rb: f64, params: &VwnParams) -> XcPointOut {
     }
     let rs = (3.0 / (4.0 * PI * rho)).cbrt();
     let x = rs.sqrt();
+    if (ra - rb).abs() == 0.0 {
+        let (ep, rs_dep) = vwn_channel_eval(x, &params.para);
+        let base_v = ep - (1.0 / 3.0) * rs_dep;
+        return XcPointOut {
+            f_xc: rho * ep,
+            v_rho_a: base_v,
+            v_rho_b: base_v,
+            ..Default::default()
+        };
+    }
     let zeta = ((ra - rb) / rho).clamp(-1.0, 1.0);
 
     let (ep, rs_dep) = vwn_channel_eval(x, &params.para);
@@ -411,6 +421,17 @@ fn b88_delta_one_spin(rho_s: f64, gamma_ss: f64) -> (f64, f64, f64) {
 
 #[inline]
 fn becke88_delta_x(ra: f64, rb: f64, gaa: f64, gbb: f64) -> XcPointOut {
+    if ra == rb && gaa == gbb {
+        let (f, vr, vg) = b88_delta_one_spin(ra, gaa);
+        return XcPointOut {
+            f_xc: 2.0 * f,
+            v_rho_a: vr,
+            v_rho_b: vr,
+            v_gamma_aa: vg,
+            v_gamma_ab: 0.0,
+            v_gamma_bb: vg,
+        };
+    }
     let (fa, vra, vgaa) = b88_delta_one_spin(ra, gaa);
     let (fb, vrb, vgbb) = b88_delta_one_spin(rb, gbb);
     XcPointOut {
@@ -441,12 +462,29 @@ fn lyp_bracket_and_dra(
 ) -> (f64, f64, f64, f64, f64) {
     let rho = ra + rb;
     let rho2 = rho * rho;
-    let cf = 0.3 * (3.0 * PI * PI).powf(2.0 / 3.0);
-    let k0 = 2.0_f64.powf(11.0 / 3.0) * cf;
+    // CF = 0.3 * (3 * pi^2)^{2/3}, K0 = 2^{11/3} * CF
+    const CF: f64 = 2.871234000188191_f64;
+    const K0: f64 = 36.46239897876477_f64;
+    let _ = CF;
+    let k0 = K0;
 
     // S_TF = k0 * ra * rb * (ra^{8/3} + rb^{8/3})
-    let ra_83 = if ra > 0.0 { ra.powf(8.0 / 3.0) } else { 0.0 };
-    let rb_83 = if rb > 0.0 { rb.powf(8.0 / 3.0) } else { 0.0 };
+    let ra_83 = if ra > 0.0 {
+        let rc = ra.cbrt();
+        (ra * ra) * (rc * rc)
+    } else {
+        0.0
+    };
+    let rb_83 = if rb > 0.0 {
+        if ra == rb {
+            ra_83
+        } else {
+            let rc = rb.cbrt();
+            (rb * rb) * (rc * rc)
+        }
+    } else {
+        0.0
+    };
     let s_tf = k0 * ra * rb * (ra_83 + rb_83);
     let ds_tf_dra = k0 * ((11.0 / 3.0) * ra_83 * rb + rb * rb_83);
 
@@ -500,7 +538,7 @@ fn lyp_c(ra: f64, rb: f64, gaa: f64, gab: f64, gbb: f64) -> XcPointOut {
     const C: f64 = 0.2533;
     const D: f64 = 0.349;
 
-    let r13 = rho.powf(-1.0 / 3.0);
+    let r13 = 1.0 / rho.cbrt();
     // Avoid exp(-c * rho^{-1/3}) underflowing into NaN ratios at ultra-tiny density tails:
     if C * r13 > 500.0 {
         // omega -> 0 exponentially; only T0 survives.
@@ -522,14 +560,19 @@ fn lyp_c(ra: f64, rb: f64, gaa: f64, gab: f64, gbb: f64) -> XcPointOut {
     let dt0_dra = dg0 * ra * rb + g0 * rb;
     let dt0_drb = dg0 * ra * rb + g0 * ra;
 
-    let omega = (-C * r13).exp() / den * rho.powf(-11.0 / 3.0);
+    let rho_inv3 = 1.0 / (rho * rho * rho);
+    let omega = (-C * r13).exp() / den * (r13 * r13) * rho_inv3;
     let delta = C * r13 + D * r13 / den;
     let domega = omega * (delta - 11.0) / (3.0 * rho);
     let r43_inv = r13 / rho;
     let ddelta = -(1.0 / 3.0) * r43_inv * (C + D / (den * den));
 
     let (s, ds_dra, a_aa, a_ab, a_bb) = lyp_bracket_and_dra(ra, rb, delta, ddelta, gaa, gab, gbb);
-    let (_s_sym, ds_drb, _, _, _) = lyp_bracket_and_dra(rb, ra, delta, ddelta, gbb, gab, gaa);
+    let ds_drb = if ra == rb && gaa == gbb {
+        ds_dra
+    } else {
+        lyp_bracket_and_dra(rb, ra, delta, ddelta, gbb, gab, gaa).1
+    };
 
     let ab = A * B;
     let f_xc = t0 - ab * omega * s;
@@ -606,6 +649,17 @@ fn pbe_x_one_spin_params(rho_s: f64, gamma_ss: f64, kappa: f64, mu: f64) -> (f64
 
 #[inline]
 fn pbe_x_params(ra: f64, rb: f64, gaa: f64, gbb: f64, kappa: f64, mu: f64) -> XcPointOut {
+    if ra == rb && gaa == gbb {
+        let (f, vr, vg) = pbe_x_one_spin_params(ra, gaa, kappa, mu);
+        return XcPointOut {
+            f_xc: 2.0 * f,
+            v_rho_a: vr,
+            v_rho_b: vr,
+            v_gamma_aa: vg,
+            v_gamma_ab: 0.0,
+            v_gamma_bb: vg,
+        };
+    }
     let (fa, vra, vgaa) = pbe_x_one_spin_params(ra, gaa, kappa, mu);
     let (fb, vrb, vgbb) = pbe_x_one_spin_params(rb, gbb, kappa, mu);
     XcPointOut {

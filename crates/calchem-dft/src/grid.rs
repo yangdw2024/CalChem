@@ -919,11 +919,11 @@ impl MolecularGrid {
                         }
                         CosxGridLevel::Medium => {
                             if atom.z <= 2 {
-                                28
+                                30
                             } else if atom.z <= 10 {
-                                42
+                                44
                             } else {
-                                52
+                                54
                             }
                         }
                         CosxGridLevel::Tight => {
@@ -962,23 +962,19 @@ impl MolecularGrid {
                             }
                             CosxGridLevel::Medium => {
                                 if atom.z <= 2 {
-                                    if ratio < 0.45 {
+                                    if ratio < 0.40 {
                                         LebedevDegree::N26
-                                    } else if ratio < 2.50 {
-                                        LebedevDegree::N50
+                                    } else if ratio < 2.40 {
+                                        LebedevDegree::N110
                                     } else {
-                                        LebedevDegree::N26
+                                        LebedevDegree::N50
                                     }
                                 } else if ratio < 0.35 {
                                     LebedevDegree::N26
                                 } else if ratio < 0.85 {
-                                    LebedevDegree::N50
-                                } else if ratio < 1.15 {
                                     LebedevDegree::N110
-                                } else if ratio < 2.80 {
+                                } else if ratio < 2.85 {
                                     LebedevDegree::N194
-                                } else if ratio < 4.50 {
-                                    LebedevDegree::N110
                                 } else {
                                     LebedevDegree::N50
                                 }

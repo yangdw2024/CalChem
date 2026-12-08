@@ -34,7 +34,7 @@ impl PrecomputedAoShell {
             .map(|p| p.exponent)
             .fold(f64::INFINITY, f64::min)
             .max(1e-12);
-        let r2_cutoff = (40.0 + 4.0 * l) / alpha_min;
+        let r2_cutoff = (23.0 + 2.0 * l) / alpha_min;
         let r_cutoff = r2_cutoff.sqrt();
 
         let prims = sh
@@ -295,6 +295,628 @@ pub fn eval_aos_hess(shells: &[PrecomputedAoShell], r: [f64; 3], out: &mut Vec<A
                 hess: [h_xx, h_xy, h_xz, h_yy, h_yz, h_zz],
             });
         }
+    }
+}
+
+#[inline(always)]
+fn fill_pow_d0_d1_16(x: &[f64; 16], l: u8, p: &mut [f64; 16], dp: &mut [f64; 16]) {
+    match l {
+        0 => {
+            *p = [1.0; 16];
+            *dp = [0.0; 16];
+        }
+        1 => {
+            *p = *x;
+            *dp = [1.0; 16];
+        }
+        2 => {
+            for c in 0..16 {
+                let xc = x[c];
+                p[c] = xc * xc;
+                dp[c] = 2.0 * xc;
+            }
+        }
+        3 => {
+            for c in 0..16 {
+                let xc = x[c];
+                let x2 = xc * xc;
+                p[c] = x2 * xc;
+                dp[c] = 3.0 * x2;
+            }
+        }
+        _ => {
+            let lf = l as f64;
+            for c in 0..16 {
+                let xc = x[c];
+                let xp = xc.powi((l - 1) as i32);
+                p[c] = xp * xc;
+                dp[c] = lf * xp;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[inline]
+unsafe fn accum_prim_exp_16_avx512(
+    alpha: f64,
+    wn: f64,
+    prim_cut2: f64,
+    r2: &[f64; 16],
+    need_grad: bool,
+    r0: &mut [f64; 16],
+    r1: &mut [f64; 16],
+) {
+    use std::arch::x86_64::*;
+    let valpha = _mm512_set1_pd(alpha);
+    let vwn = _mm512_set1_pd(wn);
+    let vtwo_a = _mm512_set1_pd(-2.0 * alpha);
+    let vcut = _mm512_set1_pd(prim_cut2);
+    let vmax_x = _mm512_set1_pd(48.0);
+    let vinv_ln2 = _mm512_set1_pd(1.44269504088896340736_f64);
+    let vln2_hi = _mm512_set1_pd(6.93147180369123816490e-01_f64);
+    let vln2_lo = _mm512_set1_pd(1.90821469736590643151e-10_f64);
+    let vc1 = _mm512_set1_pd(1.0);
+    let vc2 = _mm512_set1_pd(0.5);
+    let vc3 = _mm512_set1_pd(1.0 / 6.0);
+    let vc4 = _mm512_set1_pd(1.0 / 24.0);
+    let vc5 = _mm512_set1_pd(1.0 / 120.0);
+    let vc6 = _mm512_set1_pd(1.0 / 720.0);
+    let vc7 = _mm512_set1_pd(1.0 / 5040.0);
+    let vc8 = _mm512_set1_pd(1.0 / 40320.0);
+    let vc9 = _mm512_set1_pd(1.0 / 362880.0);
+    let vc10 = _mm512_set1_pd(1.0 / 3628800.0);
+    let vc11 = _mm512_set1_pd(1.0 / 39916800.0);
+    let vc12 = _mm512_set1_pd(1.0 / 479001600.0);
+
+    for half in 0..2 {
+        let off = half * 8;
+        let vr2 = _mm512_loadu_pd(r2.as_ptr().add(off));
+        let mask = _mm512_cmp_pd_mask(vr2, vcut, _CMP_LE_OQ);
+        if mask == 0 {
+            continue;
+        }
+        let vx = _mm512_min_pd(_mm512_mul_pd(valpha, vr2), vmax_x);
+        let vk = _mm512_roundscale_pd(
+            _mm512_mul_pd(vx, vinv_ln2),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
+        let r_base = _mm512_fnmadd_pd(vx, _mm512_set1_pd(1.0), _mm512_mul_pd(vk, vln2_hi));
+        let vr = _mm512_fmadd_pd(vk, vln2_lo, r_base);
+        let mut vp = _mm512_fmadd_pd(vc12, vr, vc11);
+        vp = _mm512_fmadd_pd(vp, vr, vc10);
+        vp = _mm512_fmadd_pd(vp, vr, vc9);
+        vp = _mm512_fmadd_pd(vp, vr, vc8);
+        vp = _mm512_fmadd_pd(vp, vr, vc7);
+        vp = _mm512_fmadd_pd(vp, vr, vc6);
+        vp = _mm512_fmadd_pd(vp, vr, vc5);
+        vp = _mm512_fmadd_pd(vp, vr, vc4);
+        vp = _mm512_fmadd_pd(vp, vr, vc3);
+        vp = _mm512_fmadd_pd(vp, vr, vc2);
+        vp = _mm512_fmadd_pd(vp, vr, vc1);
+        vp = _mm512_fmadd_pd(vp, vr, vc1);
+        let vneg_k = _mm512_sub_pd(_mm512_setzero_pd(), vk);
+        let vexp = _mm512_scalef_pd(vp, vneg_k);
+        let ve = _mm512_maskz_mul_pd(mask, vwn, vexp);
+        let vr0_old = _mm512_loadu_pd(r0.as_ptr().add(off));
+        _mm512_storeu_pd(r0.as_mut_ptr().add(off), _mm512_add_pd(vr0_old, ve));
+        if need_grad {
+            let vr1_old = _mm512_loadu_pd(r1.as_ptr().add(off));
+            _mm512_storeu_pd(
+                r1.as_mut_ptr().add(off),
+                _mm512_fmadd_pd(vtwo_a, ve, vr1_old),
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn accum_prim_exp_16_avx2(
+    alpha: f64,
+    wn: f64,
+    prim_cut2: f64,
+    r2: &[f64; 16],
+    need_grad: bool,
+    r0: &mut [f64; 16],
+    r1: &mut [f64; 16],
+) {
+    use std::arch::x86_64::*;
+    let valpha = _mm256_set1_pd(alpha);
+    let vwn = _mm256_set1_pd(wn);
+    let vtwo_a = _mm256_set1_pd(-2.0 * alpha);
+    let vcut = _mm256_set1_pd(prim_cut2);
+    let vmax_x = _mm256_set1_pd(48.0);
+    let vinv_ln2 = _mm256_set1_pd(1.44269504088896340736_f64);
+    let vln2_hi = _mm256_set1_pd(6.93147180369123816490e-01_f64);
+    let vln2_lo = _mm256_set1_pd(1.90821469736590643151e-10_f64);
+    let v1023 = _mm256_set1_epi64x(1023);
+    let vzero = _mm256_setzero_pd();
+    let vc1 = _mm256_set1_pd(1.0);
+    let vc2 = _mm256_set1_pd(0.5);
+    let vc3 = _mm256_set1_pd(1.0 / 6.0);
+    let vc4 = _mm256_set1_pd(1.0 / 24.0);
+    let vc5 = _mm256_set1_pd(1.0 / 120.0);
+    let vc6 = _mm256_set1_pd(1.0 / 720.0);
+    let vc7 = _mm256_set1_pd(1.0 / 5040.0);
+    let vc8 = _mm256_set1_pd(1.0 / 40320.0);
+    let vc9 = _mm256_set1_pd(1.0 / 362880.0);
+    let vc10 = _mm256_set1_pd(1.0 / 3628800.0);
+    let vc11 = _mm256_set1_pd(1.0 / 39916800.0);
+    let vc12 = _mm256_set1_pd(1.0 / 479001600.0);
+
+    for q in 0..4 {
+        let off = q * 4;
+        let vr2 = _mm256_loadu_pd(r2.as_ptr().add(off));
+        let vmask = _mm256_cmp_pd(vr2, vcut, _CMP_LE_OQ);
+        if _mm256_movemask_pd(vmask) == 0 {
+            continue;
+        }
+        let vx = _mm256_min_pd(_mm256_mul_pd(valpha, vr2), vmax_x);
+        let vk = _mm256_round_pd(
+            _mm256_mul_pd(vx, vinv_ln2),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
+        let vr = _mm256_fmadd_pd(vk, vln2_lo, _mm256_fmsub_pd(vk, vln2_hi, vx));
+        let mut vp = _mm256_fmadd_pd(vc12, vr, vc11);
+        vp = _mm256_fmadd_pd(vp, vr, vc10);
+        vp = _mm256_fmadd_pd(vp, vr, vc9);
+        vp = _mm256_fmadd_pd(vp, vr, vc8);
+        vp = _mm256_fmadd_pd(vp, vr, vc7);
+        vp = _mm256_fmadd_pd(vp, vr, vc6);
+        vp = _mm256_fmadd_pd(vp, vr, vc5);
+        vp = _mm256_fmadd_pd(vp, vr, vc4);
+        vp = _mm256_fmadd_pd(vp, vr, vc3);
+        vp = _mm256_fmadd_pd(vp, vr, vc2);
+        vp = _mm256_fmadd_pd(vp, vr, vc1);
+        vp = _mm256_fmadd_pd(vp, vr, vc1);
+        let ki32 = _mm256_cvtpd_epi32(vk);
+        let ki64 = _mm256_cvtepi32_epi64(ki32);
+        let exp_bits = _mm256_slli_epi64(_mm256_sub_epi64(v1023, ki64), 52);
+        let vpow2 = _mm256_castsi256_pd(exp_bits);
+        let ve = _mm256_blendv_pd(vzero, _mm256_mul_pd(vwn, _mm256_mul_pd(vp, vpow2)), vmask);
+        let vr0_old = _mm256_loadu_pd(r0.as_ptr().add(off));
+        _mm256_storeu_pd(r0.as_mut_ptr().add(off), _mm256_add_pd(vr0_old, ve));
+        if need_grad {
+            let vr1_old = _mm256_loadu_pd(r1.as_ptr().add(off));
+            _mm256_storeu_pd(
+                r1.as_mut_ptr().add(off),
+                _mm256_fmadd_pd(vtwo_a, ve, vr1_old),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_shells_grad_batch_impl<F>(
+    shells: &[&PrecomputedAoShell],
+    coords: &[[f64; 3]],
+    phi: &mut [f64],
+    mut dphi_x: Option<&mut [f64]>,
+    mut dphi_y: Option<&mut [f64]>,
+    mut dphi_z: Option<&mut [f64]>,
+    mut exp_fn: F,
+) where
+    F: FnMut(f64, f64, f64, &[f64; 16], bool, &mut [f64; 16], &mut [f64; 16]),
+{
+    let g_len = coords.len();
+    let m: usize = shells.iter().map(|s| s.n_functions()).sum();
+    let total = m * g_len;
+    phi[..total].fill(0.0);
+    let need_grad = dphi_x.is_some() && dphi_y.is_some() && dphi_z.is_some();
+    if let Some(ref mut dx) = dphi_x {
+        dx[..total].fill(0.0);
+    }
+    if let Some(ref mut dy) = dphi_y {
+        dy[..total].fill(0.0);
+    }
+    if let Some(ref mut dz) = dphi_z {
+        dz[..total].fill(0.0);
+    }
+    if g_len == 0 || m == 0 {
+        return;
+    }
+
+    let mut local_row = 0usize;
+    let mut dx = [0.0f64; 16];
+    let mut dy = [0.0f64; 16];
+    let mut dz = [0.0f64; 16];
+    let mut r2 = [0.0f64; 16];
+    let mut r1 = [0.0f64; 16];
+    let mut px = [0.0f64; 16];
+    let mut py = [0.0f64; 16];
+    let mut pz = [0.0f64; 16];
+    let mut dpx = [0.0f64; 16];
+    let mut dpy = [0.0f64; 16];
+    let mut dpz = [0.0f64; 16];
+
+    for sh in shells {
+        let nf = sh.n_functions();
+        let cutoff2 = sh.r2_cutoff;
+        let cx = sh.center[0];
+        let cy = sh.center[1];
+        let cz = sh.center[2];
+
+        for blk_start in (0..g_len).step_by(16) {
+            let blk_end = (blk_start + 16).min(g_len);
+            let chunk = blk_end - blk_start;
+            let mut min_r2 = f64::INFINITY;
+            if chunk == 16 {
+                for c in 0..16 {
+                    let pt = coords[blk_start + c];
+                    let x = pt[0] - cx;
+                    let y = pt[1] - cy;
+                    let z = pt[2] - cz;
+                    let d2 = x * x + y * y + z * z;
+                    dx[c] = x;
+                    dy[c] = y;
+                    dz[c] = z;
+                    r2[c] = d2;
+                    if d2 < min_r2 {
+                        min_r2 = d2;
+                    }
+                }
+            } else {
+                for c in 0..chunk {
+                    let pt = coords[blk_start + c];
+                    let x = pt[0] - cx;
+                    let y = pt[1] - cy;
+                    let z = pt[2] - cz;
+                    let d2 = x * x + y * y + z * z;
+                    dx[c] = x;
+                    dy[c] = y;
+                    dz[c] = z;
+                    r2[c] = d2;
+                    if d2 < min_r2 {
+                        min_r2 = d2;
+                    }
+                }
+                for c in chunk..16 {
+                    dx[c] = 0.0;
+                    dy[c] = 0.0;
+                    dz[c] = 0.0;
+                    r2[c] = 1e30;
+                }
+            }
+            if min_r2 > cutoff2 {
+                continue;
+            }
+
+            let mut r0 = [0.0; 16];
+            if need_grad {
+                r1 = [0.0; 16];
+            }
+            for p in &sh.prims {
+                let alpha = p.exponent;
+                let prim_cut2 = cutoff2.min(44.0 / alpha);
+                if min_r2 > prim_cut2 {
+                    continue;
+                }
+                exp_fn(alpha, p.weighted_norm, prim_cut2, &r2, need_grad, &mut r0, &mut r1);
+            }
+
+            let mut any_rad = false;
+            if need_grad {
+                for c in 0..chunk {
+                    if r0[c].abs() >= 1e-18 || r1[c].abs() >= 1e-18 {
+                        any_rad = true;
+                        break;
+                    }
+                }
+            } else {
+                for c in 0..chunk {
+                    if r0[c].abs() >= 1e-18 {
+                        any_rad = true;
+                        break;
+                    }
+                }
+            }
+            if !any_rad {
+                continue;
+            }
+
+            for (ic, &comp) in sh.comps.iter().enumerate() {
+                let scale = sh.comp_scales[ic];
+                let row_off = (local_row + ic) * g_len + blk_start;
+                fill_pow_d0_d1_16(&dx, comp[0], &mut px, &mut dpx);
+                fill_pow_d0_d1_16(&dy, comp[1], &mut py, &mut dpy);
+                fill_pow_d0_d1_16(&dz, comp[2], &mut pz, &mut dpz);
+                if need_grad {
+                    let p_dst = &mut phi[row_off..row_off + chunk];
+                    let dx_dst = &mut dphi_x.as_deref_mut().unwrap()[row_off..row_off + chunk];
+                    let dy_dst = &mut dphi_y.as_deref_mut().unwrap()[row_off..row_off + chunk];
+                    let dz_dst = &mut dphi_z.as_deref_mut().unwrap()[row_off..row_off + chunk];
+                    if chunk == 16 {
+                        for c in 0..16 {
+                            let mv = px[c] * py[c] * pz[c];
+                            let sc_r0 = scale * r0[c];
+                            let sc_r1 = scale * r1[c];
+                            let m_r1 = mv * sc_r1;
+                            p_dst[c] = mv * sc_r0;
+                            dx_dst[c] = dpx[c] * py[c] * pz[c] * sc_r0 + dx[c] * m_r1;
+                            dy_dst[c] = px[c] * dpy[c] * pz[c] * sc_r0 + dy[c] * m_r1;
+                            dz_dst[c] = px[c] * py[c] * dpz[c] * sc_r0 + dz[c] * m_r1;
+                        }
+                    } else {
+                        for c in 0..chunk {
+                            let mv = px[c] * py[c] * pz[c];
+                            let sc_r0 = scale * r0[c];
+                            let sc_r1 = scale * r1[c];
+                            let m_r1 = mv * sc_r1;
+                            p_dst[c] = mv * sc_r0;
+                            dx_dst[c] = dpx[c] * py[c] * pz[c] * sc_r0 + dx[c] * m_r1;
+                            dy_dst[c] = px[c] * dpy[c] * pz[c] * sc_r0 + dy[c] * m_r1;
+                            dz_dst[c] = px[c] * py[c] * dpz[c] * sc_r0 + dz[c] * m_r1;
+                        }
+                    }
+                } else {
+                    let p_dst = &mut phi[row_off..row_off + chunk];
+                    if chunk == 16 {
+                        for c in 0..16 {
+                            p_dst[c] = scale * px[c] * py[c] * pz[c] * r0[c];
+                        }
+                    } else {
+                        for c in 0..chunk {
+                            p_dst[c] = scale * px[c] * py[c] * pz[c] * r0[c];
+                        }
+                    }
+                }
+            }
+        }
+        local_row += nf;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_shells_grad_batch_avx512(
+    shells: &[&PrecomputedAoShell],
+    coords: &[[f64; 3]],
+    phi: &mut [f64],
+    dphi_x: Option<&mut [f64]>,
+    dphi_y: Option<&mut [f64]>,
+    dphi_z: Option<&mut [f64]>,
+) {
+    eval_shells_grad_batch_impl(
+        shells,
+        coords,
+        phi,
+        dphi_x,
+        dphi_y,
+        dphi_z,
+        |alpha, wn, prim_cut2, r2, need_grad, r0, r1| unsafe {
+            accum_prim_exp_16_avx512(alpha, wn, prim_cut2, r2, need_grad, r0, r1);
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_shells_grad_batch_avx2(
+    shells: &[&PrecomputedAoShell],
+    coords: &[[f64; 3]],
+    phi: &mut [f64],
+    dphi_x: Option<&mut [f64]>,
+    dphi_y: Option<&mut [f64]>,
+    dphi_z: Option<&mut [f64]>,
+) {
+    eval_shells_grad_batch_impl(
+        shells,
+        coords,
+        phi,
+        dphi_x,
+        dphi_y,
+        dphi_z,
+        |alpha, wn, prim_cut2, r2, need_grad, r0, r1| unsafe {
+            accum_prim_exp_16_avx2(alpha, wn, prim_cut2, r2, need_grad, r0, r1);
+        },
+    );
+}
+
+#[inline]
+fn accum_prim_exp_16_scalar(
+    alpha: f64,
+    wn: f64,
+    prim_cut2: f64,
+    r2: &[f64; 16],
+    need_grad: bool,
+    r0: &mut [f64; 16],
+    r1: &mut [f64; 16],
+) {
+    if need_grad {
+        let two_a = -2.0 * alpha;
+        for c in 0..16 {
+            if r2[c] <= prim_cut2 {
+                let e = wn * (-alpha * r2[c]).exp();
+                r0[c] += e;
+                r1[c] += two_a * e;
+            }
+        }
+    } else {
+        for c in 0..16 {
+            if r2[c] <= prim_cut2 {
+                r0[c] += wn * (-alpha * r2[c]).exp();
+            }
+        }
+    }
+}
+
+/// Evaluates batched AO values `phi` (`m x g_len`, row-major) and optional gradients
+/// `(dphi_x, dphi_y, dphi_z)` (`m x g_len` each) using a shell-outer, 16-point-block
+/// cache-local layout with zero heap allocations and AVX-512/AVX2 SIMD exponentials.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_shells_grad_batch_into(
+    shells: &[&PrecomputedAoShell],
+    coords: &[[f64; 3]],
+    phi: &mut [f64],
+    dphi_x: Option<&mut [f64]>,
+    dphi_y: Option<&mut [f64]>,
+    dphi_z: Option<&mut [f64]>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
+            unsafe {
+                eval_shells_grad_batch_avx512(shells, coords, phi, dphi_x, dphi_y, dphi_z);
+            }
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe {
+                eval_shells_grad_batch_avx2(shells, coords, phi, dphi_x, dphi_y, dphi_z);
+            }
+            return;
+        }
+    }
+    eval_shells_grad_batch_impl(
+        shells,
+        coords,
+        phi,
+        dphi_x,
+        dphi_y,
+        dphi_z,
+        accum_prim_exp_16_scalar,
+    );
+}
+
+/// Evaluates batched AO values & gradients in packed `ao_4b` (`m x (4 * g_len)` row-major,
+/// per row: `[phi | dx | dy | dz]`) alongside separate `(hxx, hxy, hxz, hyy, hyz, hzz)` (`m x g_len` each).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_shells_hess_batch_into(
+    shells: &[&PrecomputedAoShell],
+    coords: &[[f64; 3]],
+    ao_4b: &mut [f64],
+    hxx: &mut [f64],
+    hxy: &mut [f64],
+    hxz: &mut [f64],
+    hyy: &mut [f64],
+    hyz: &mut [f64],
+    hzz: &mut [f64],
+) {
+    let g_len = coords.len();
+    let m: usize = shells.iter().map(|s| s.n_functions()).sum();
+    let total = m * g_len;
+    ao_4b[..m * 4 * g_len].fill(0.0);
+    hxx[..total].fill(0.0);
+    hxy[..total].fill(0.0);
+    hxz[..total].fill(0.0);
+    hyy[..total].fill(0.0);
+    hyz[..total].fill(0.0);
+    hzz[..total].fill(0.0);
+    if g_len == 0 || m == 0 {
+        return;
+    }
+
+    let stride4 = 4 * g_len;
+    let mut local_row = 0usize;
+    let mut dx = [0.0f64; 16];
+    let mut dy = [0.0f64; 16];
+    let mut dz = [0.0f64; 16];
+    let mut r2 = [0.0f64; 16];
+    let mut r0 = [0.0f64; 16];
+    let mut r1 = [0.0f64; 16];
+    let mut r2_rad = [0.0f64; 16];
+
+    for sh in shells {
+        let nf = sh.n_functions();
+        let cutoff2 = sh.r2_cutoff;
+        let cx = sh.center[0];
+        let cy = sh.center[1];
+        let cz = sh.center[2];
+
+        for blk_start in (0..g_len).step_by(16) {
+            let blk_end = (blk_start + 16).min(g_len);
+            let chunk = blk_end - blk_start;
+            let mut any_in_cut = false;
+            for c in 0..chunk {
+                let pt = coords[blk_start + c];
+                let x = pt[0] - cx;
+                let y = pt[1] - cy;
+                let z = pt[2] - cz;
+                let d2 = x * x + y * y + z * z;
+                dx[c] = x;
+                dy[c] = y;
+                dz[c] = z;
+                r2[c] = d2;
+                if d2 <= cutoff2 {
+                    any_in_cut = true;
+                }
+            }
+            if !any_in_cut {
+                continue;
+            }
+
+            r0[..chunk].fill(0.0);
+            r1[..chunk].fill(0.0);
+            r2_rad[..chunk].fill(0.0);
+            for p in &sh.prims {
+                let alpha = p.exponent;
+                let wn = p.weighted_norm;
+                let two_a = -2.0 * alpha;
+                let four_a2 = 4.0 * alpha * alpha;
+                for c in 0..chunk {
+                    if r2[c] <= cutoff2 {
+                        let e = wn * (-alpha * r2[c]).exp();
+                        r0[c] += e;
+                        r1[c] += two_a * e;
+                        r2_rad[c] += four_a2 * e;
+                    }
+                }
+            }
+
+            let mut any_rad = false;
+            for c in 0..chunk {
+                if r0[c].abs() >= 1e-18 || r1[c].abs() >= 1e-18 || r2_rad[c].abs() >= 1e-18 {
+                    any_rad = true;
+                    break;
+                }
+            }
+            if !any_rad {
+                continue;
+            }
+
+            for (ic, &comp) in sh.comps.iter().enumerate() {
+                let row = local_row + ic;
+                let scale = sh.comp_scales[ic];
+                let row4_off = row * stride4 + blk_start;
+                let row1_off = row * g_len + blk_start;
+                for c in 0..chunk {
+                    let x = dx[c];
+                    let y = dy[c];
+                    let z = dz[c];
+                    let rad0 = r0[c];
+                    let rad1 = r1[c];
+                    let rad2 = r2_rad[c];
+                    let (px, dpx, d2px) = pow_d0_d1_d2(x, comp[0]);
+                    let (py, dpy, d2py) = pow_d0_d1_d2(y, comp[1]);
+                    let (pz, dpz, d2pz) = pow_d0_d1_d2(z, comp[2]);
+
+                    let m_v = px * py * pz;
+                    let dmx = dpx * py * pz;
+                    let dmy = px * dpy * pz;
+                    let dmz = px * py * dpz;
+
+                    ao_4b[row4_off + c] = scale * m_v * rad0;
+                    ao_4b[row4_off + g_len + c] = scale * (dmx * rad0 + m_v * x * rad1);
+                    ao_4b[row4_off + 2 * g_len + c] = scale * (dmy * rad0 + m_v * y * rad1);
+                    ao_4b[row4_off + 3 * g_len + c] = scale * (dmz * rad0 + m_v * z * rad1);
+
+                    let idx1 = row1_off + c;
+                    hxx[idx1] = scale * (d2px * py * pz * rad0 + (2.0 * dmx * x + m_v) * rad1 + m_v * x * x * rad2);
+                    hxy[idx1] = scale * (dpx * dpy * pz * rad0 + (dmx * y + dmy * x) * rad1 + m_v * x * y * rad2);
+                    hxz[idx1] = scale * (dpx * py * dpz * rad0 + (dmx * z + dmz * x) * rad1 + m_v * x * z * rad2);
+                    hyy[idx1] = scale * (px * d2py * pz * rad0 + (2.0 * dmy * y + m_v) * rad1 + m_v * y * y * rad2);
+                    hyz[idx1] = scale * (px * dpy * dpz * rad0 + (dmy * z + dmz * y) * rad1 + m_v * y * z * rad2);
+                    hzz[idx1] = scale * (px * py * d2pz * rad0 + (2.0 * dmz * z + m_v) * rad1 + m_v * z * z * rad2);
+                }
+            }
+        }
+        local_row += nf;
     }
 }
 

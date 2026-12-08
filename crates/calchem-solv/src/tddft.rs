@@ -4,14 +4,17 @@ use calchem_basis::BasisSet;
 use calchem_dft::{MolecularGrid, XcFunctional};
 use calchem_model::{CalcError, Molecule, ScfWavefunction};
 use calchem_tddft::{
-    run_tddft_from_scf_with_grid_and_response, SingletResponseKernel, TddftOptions, TddftResult,
+    run_tddft_from_scf_with_grid_and_engines, SingletResponseKernel, TddftOptions, TddftResult,
 };
 use calchem_tensor::Matrix2D;
 use serde::{Deserialize, Serialize};
 
 use crate::matrix::BoundaryMatrix;
 use crate::potential::CavityPotentialEngine;
-use crate::scrf::{run_scrf_rhf_inner, run_scrf_rks_inner, ReactionFieldSolver, SolvationOptions};
+use crate::scrf::{
+    run_scrf_rhf_inner_with_engines, run_scrf_rks_inner_with_engines, ReactionFieldSolver,
+    SolvationOptions,
+};
 
 /// Dielectric response regime used for dynamic solvation charges in LR-PCM TD-DFT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -160,15 +163,15 @@ pub fn run_scrf_tddft(
     let _ = basis.validate_rhf_valence(mol)?;
 
     let rf = ReactionFieldSolver::build(mol, basis, solv_opts)?;
-    let (scrf_res, grid_opt) = match xc {
+    let ((scrf_res, scf_engines), grid_opt) = match xc {
         None => (
-            run_scrf_rhf_inner(mol, basis, &td_opts.scf_options, solv_opts, &rf, false)?,
+            run_scrf_rhf_inner_with_engines(mol, basis, &td_opts.scf_options, solv_opts, &rf, false)?,
             None,
         ),
         Some(func) => {
             func.validate_native()?;
             let grid = MolecularGrid::build_for_basis(mol, basis, td_opts.grid_level);
-            let res = run_scrf_rks_inner(
+            let res = run_scrf_rks_inner_with_engines(
                 mol,
                 basis,
                 &td_opts.scf_options,
@@ -184,13 +187,14 @@ pub fn run_scrf_tddft(
 
     let (kernel, response_epsilon) = rf.into_lr_pcm_kernel(solv_opts, response_mode)?;
     let xc_and_grid_ref = grid_opt.as_ref().map(|(f, g)| (*f, g));
-    let tddft = run_tddft_from_scf_with_grid_and_response(
+    let tddft = run_tddft_from_scf_with_grid_and_engines(
         mol,
         basis,
         &scrf_res.wavefunction,
         xc_and_grid_ref,
         td_opts,
         Some(&kernel),
+        Some(&scf_engines),
     )?;
 
     Ok(SolvatedTddftResult {

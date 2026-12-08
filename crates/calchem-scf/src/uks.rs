@@ -128,6 +128,19 @@ pub fn uks_with_grid_and_guess(
     opts: &ScfOptions,
     guess: Option<&crate::guess::InitialGuess>,
 ) -> Result<UhfWavefunction, CalcError> {
+    uks_with_grid_and_guess_with_engines(mol, basis, xc, grid, opts, guess).map(|(wf, _)| wf)
+}
+
+/// Runs an Unrestricted Kohn-Sham (UKS) DFT calculation on a prebuilt [`MolecularGrid`]
+/// and returns reusable 2e engines for downstream analytical gradients.
+pub fn uks_with_grid_and_guess_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: XcFunctional,
+    grid: &MolecularGrid,
+    opts: &ScfOptions,
+    guess: Option<&crate::guess::InitialGuess>,
+) -> Result<(UhfWavefunction, crate::ScfReusableEngines), CalcError> {
     let use_direct = crate::should_use_direct(basis, opts);
     if use_direct {
         crate::validate_direct_resources_for_method(basis, opts, true)?;
@@ -443,7 +456,7 @@ pub fn uks_with_grid_and_guess(
                 let ex = d
                     .try_push_and_extrapolate(&f_stacked, &err)
                     .map_err(|e| CalcError::Internal(format!("DIIS disk spill I/O error: {e}")))?;
-                if fp_step >= 2 {
+                if fp_step >= 1 {
                     unstack(&ex, n)
                 } else {
                     (fa.clone(), fb.clone())
@@ -537,6 +550,7 @@ pub fn uks_with_grid_and_guess(
     }
 
     let s2 = uhf_s_squared(&pa, &pb, &s, n_alpha, n_beta);
+    let engines = fock_builder.reusable_engines();
     let (f_gpu_k, f_gpu_fb, rij_metric_truncated_modes) = fock_builder.telemetry();
     let (vxc_gpu_k, vxc_gpu_fb) = vxc_engine.telemetry();
     let (cv_k, cv_fb) = coarse_mg
@@ -547,7 +561,7 @@ pub fn uks_with_grid_and_guess(
     let gpu_fallback_invocations = f_gpu_fb + vxc_gpu_fb + cv_fb;
     let diis_disk_backed = diis.is_disk_backed();
 
-    Ok(UhfWavefunction {
+    Ok((UhfWavefunction {
         density_fitting: opts.density_fitting,
         use_cosx: opts.use_cosx,
         cosx_grid: opts.cosx_grid,
@@ -579,5 +593,5 @@ pub fn uks_with_grid_and_guess(
             jfit_basis: opts.jfit_basis,
             lindep_dropped_modes,
         },
-    })
+    }, engines))
 }

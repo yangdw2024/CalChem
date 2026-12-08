@@ -12,35 +12,6 @@ use calchem_model::{CalcError, Molecule, ScfDiagnostics, ScfOptions, ScfWavefunc
 use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, Matrix2D};
 use std::time::{Duration, Instant};
 
-fn assemble_rks_fock_and_energy(
-    h_core: &Matrix2D,
-    p: &Matrix2D,
-    builder: &RksFockBuilder,
-    vxc_engine: &RksVxcEngine,
-    basis: &BasisSet,
-    grid: &MolecularGrid,
-    xc: XcFunctional,
-    base_thresh: f64,
-) -> (Matrix2D, f64, f64) {
-    let n = h_core.rows;
-    let g_2e = builder.build_2e_with_thresh(
-        basis,
-        p,
-        xc.exact_exchange_fraction(),
-        xc.range_separated_params(),
-        base_thresh,
-    );
-    let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, p);
-
-    let mut f = Matrix2D::zeros(n, n);
-    let mut e_1e_2e = 0.0;
-    for i in 0..n * n {
-        f.data[i] = h_core.data[i] + g_2e.data[i] + v_xc.data[i];
-        e_1e_2e += p.data[i] * (h_core.data[i] + 0.5 * g_2e.data[i]);
-    }
-    (f, e_1e_2e + e_xc, e_xc)
-}
-
 fn diagonalize_fock_with_shift(
     fock: &Matrix2D,
     x: &Matrix2D,
@@ -138,6 +109,19 @@ pub fn rks_with_grid_and_guess(
     opts: &ScfOptions,
     guess: Option<&crate::guess::InitialGuess>,
 ) -> Result<ScfWavefunction, CalcError> {
+    rks_with_grid_and_guess_with_engines(mol, basis, xc, grid, opts, guess).map(|(wf, _)| wf)
+}
+
+/// Runs a closed-shell RKS calculation on a prebuilt [`MolecularGrid`] and also returns
+/// reusable 2e engines (`Arc<CosxEngine>`, `Arc<RiJEngine>`) for downstream gradients/TD-DFT.
+pub fn rks_with_grid_and_guess_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: XcFunctional,
+    grid: &MolecularGrid,
+    opts: &ScfOptions,
+    guess: Option<&crate::guess::InitialGuess>,
+) -> Result<(ScfWavefunction, crate::ScfReusableEngines), CalcError> {
     let use_direct = crate::should_use_direct(basis, opts);
     if use_direct {
         crate::validate_direct_resources_and_options(basis, opts)?;
@@ -410,19 +394,38 @@ pub fn rks_with_grid_and_guess(
     }
 
     // Gradient-grade fixed-point verification: 1 clean full tight rebuild at P,
-    // skipping Build #2 when commutator and candidate density step already satisfy tolerances.
+    // seeding acc so any tiny follow-up polish step evaluates only K(delta_P) without drift.
     let t_pol0 = Instant::now();
-    let tight_base = acc.tight_base();
-    let (mut final_f, mut e_elec_final, _) = assemble_rks_fock_and_energy(
-        &h_core,
-        &p,
-        &fock_builder,
-        &vxc_engine,
-        basis,
-        grid,
-        xc,
-        tight_base,
-    );
+    let exx_frac = xc.exact_exchange_fraction();
+    let range_sep = xc.range_separated_params();
+    let mut rebuild_with_acc = |p_cur: &Matrix2D, force_full: bool| -> (Matrix2D, f64) {
+        if force_full {
+            acc.request_tight_pass();
+        }
+        let g_2e = acc.update(
+            &fock_builder,
+            basis,
+            p_cur,
+            exx_frac,
+            range_sep,
+            if force_full { 1 } else { 2 },
+            use_direct,
+            0.0,
+            0.0,
+        );
+        let mut f_mat = Matrix2D::zeros(n, n);
+        let mut e_1e_2e = 0.0;
+        for i in 0..n * n {
+            f_mat.data[i] = h_core.data[i] + g_2e.data[i];
+            e_1e_2e += p_cur.data[i] * (h_core.data[i] + 0.5 * g_2e.data[i]);
+        }
+        let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, p_cur);
+        for i in 0..n * n {
+            f_mat.data[i] += v_xc.data[i];
+        }
+        (f_mat, e_1e_2e + e_xc)
+    };
+    let (mut final_f, mut e_elec_final) = rebuild_with_acc(&p, true);
     let mut final_p = p.clone();
     let fp_density_tol = opts.conv_density;
     let comm_scale = ((n as f64) / 25.0).sqrt().max(1.0);
@@ -435,7 +438,7 @@ pub fn rks_with_grid_and_guess(
     let mut final_eps = eps_cand;
     let mut final_c = c_cand;
 
-    if !(comm_norm_0 <= fp_comm_tol && diff_cand < fp_density_tol) {
+    if !(comm_norm_0 <= fp_comm_tol && diff_cand < (fp_density_tol * 50.0).max(1e-7)) {
         let mut fp_diis = opts.use_diis.then(|| DiisState::new(opts.diis_max_vecs.max(6)));
         if let Some(ref mut d) = fp_diis {
             let _ = d
@@ -443,16 +446,7 @@ pub fn rks_with_grid_and_guess(
                 .map_err(|e| CalcError::Internal(format!("DIIS disk spill I/O error: {e}")))?;
         }
         final_p = p_cand;
-        let (f_1, e_1, _) = assemble_rks_fock_and_energy(
-            &h_core,
-            &final_p,
-            &fock_builder,
-            &vxc_engine,
-            basis,
-            grid,
-            xc,
-            tight_base,
-        );
+        let (f_1, e_1) = rebuild_with_acc(&final_p, false);
         final_f = f_1;
         e_elec_final = e_1;
 
@@ -472,7 +466,7 @@ pub fn rks_with_grid_and_guess(
                 let ex = d
                     .try_push_and_extrapolate(&final_f, &comm)
                     .map_err(|e| CalcError::Internal(format!("DIIS disk spill I/O error: {e}")))?;
-                if fp_step >= 2 {
+                if fp_step >= 1 {
                     ex
                 } else {
                     final_f.clone()
@@ -496,16 +490,7 @@ pub fn rks_with_grid_and_guess(
             final_p = p_new;
             final_eps = eps_new;
             final_c = c_new;
-            let (f_rebuilt, e_rebuilt, _) = assemble_rks_fock_and_energy(
-                &h_core,
-                &final_p,
-                &fock_builder,
-                &vxc_engine,
-                basis,
-                grid,
-                xc,
-                tight_base,
-            );
+            let (f_rebuilt, e_rebuilt) = rebuild_with_acc(&final_p, false);
             final_f = f_rebuilt;
             e_elec_final = e_rebuilt;
 
@@ -520,16 +505,7 @@ pub fn rks_with_grid_and_guess(
                 final_eps = eps_exact;
                 final_c = c_exact;
                 final_p = p_exact;
-                let (f_exact, e_exact, _) = assemble_rks_fock_and_energy(
-                    &h_core,
-                    &final_p,
-                    &fock_builder,
-                    &vxc_engine,
-                    basis,
-                    grid,
-                    xc,
-                    tight_base,
-                );
+                let (f_exact, e_exact) = rebuild_with_acc(&final_p, false);
                 final_f = f_exact;
                 e_elec_final = e_exact;
                 let comm_exact = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
@@ -575,6 +551,7 @@ pub fn rks_with_grid_and_guess(
         *slot = 2.0;
     }
 
+    let engines = fock_builder.reusable_engines();
     let (f_gpu_k, f_gpu_fb, rij_metric_truncated_modes) = fock_builder.telemetry();
     let (vxc_gpu_k, vxc_gpu_fb) = vxc_engine.telemetry();
     let (cv_k, cv_fb) = coarse_mg
@@ -585,7 +562,7 @@ pub fn rks_with_grid_and_guess(
     let gpu_fallback_invocations = f_gpu_fb + vxc_gpu_fb + cv_fb;
     let diis_disk_backed = diis.is_disk_backed();
 
-    Ok(ScfWavefunction {
+    Ok((ScfWavefunction {
         density_fitting: opts.density_fitting,
         use_cosx: opts.use_cosx,
         cosx_grid: opts.cosx_grid,
@@ -616,5 +593,5 @@ pub fn rks_with_grid_and_guess(
             jfit_basis: opts.jfit_basis,
             lindep_dropped_modes,
         },
-    })
+    }, engines))
 }

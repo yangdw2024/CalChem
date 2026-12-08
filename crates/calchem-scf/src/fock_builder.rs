@@ -224,7 +224,13 @@ impl RksFockBuilder {
                 let cosx = cosx_stages.select(use_coarse_cosx);
                 let mut data = engine.build_rks(basis, &p.data, 0.0, base_thresh);
                 if let Some((alpha, beta, omega)) = range_sep {
-                    if alpha.abs() >= 1e-15 {
+                    if alpha.abs() >= 1e-15 && beta.abs() >= 1e-15 {
+                        let t_rsh = direct_k_thresh_with_base(base_thresh, alpha.abs().min(beta.abs()));
+                        let k_rsh = cosx.build_k_rsh(&p.data, alpha, beta, omega, t_rsh);
+                        for i in 0..n * n {
+                            data[i] -= 0.5 * k_rsh[i];
+                        }
+                    } else if alpha.abs() >= 1e-15 {
                         let k_std = cosx.build_k(
                             &p.data,
                             None,
@@ -234,8 +240,7 @@ impl RksFockBuilder {
                         for i in 0..n * n {
                             data[i] -= half_alpha * k_std[i];
                         }
-                    }
-                    if beta.abs() >= 1e-15 {
+                    } else if beta.abs() >= 1e-15 {
                         let k_lr = cosx.build_k(
                             &p.data,
                             Some(omega),
@@ -335,6 +340,16 @@ impl RksFockBuilder {
         if let Some(cosx_stages) = cosx_opt {
             let cosx = cosx_stages.select(use_coarse_cosx);
             if let Some((alpha, beta, omega)) = range_sep {
+                if alpha.abs() >= 1e-15 && beta.abs() >= 1e-15 {
+                    let t_rsh = direct_k_thresh_with_base(base_thresh, alpha.abs().min(beta.abs()));
+                    let k_weighted =
+                        cosx.build_k_rsh(&p.data, 0.5 * alpha, 0.5 * beta, omega, t_rsh);
+                    return Some(Matrix2D {
+                        rows: n,
+                        cols: n,
+                        data: k_weighted,
+                    });
+                }
                 let mut k_weighted = vec![0.0f64; n * n];
                 if alpha.abs() >= 1e-15 {
                     let k_std = cosx.build_k(
@@ -469,6 +484,22 @@ impl RksFockBuilder {
             f.data[idx] = h_core.data[idx] + g.data[idx];
         }
         f
+    }
+
+    pub fn reusable_engines(&self) -> crate::ScfReusableEngines {
+        match self {
+            Self::Direct(_, cosx_opt) => crate::ScfReusableEngines {
+                cosx: cosx_opt.as_ref().map(|c| c.target.clone()),
+                cosx_coarse: cosx_opt.as_ref().and_then(|c| c.coarse.clone()),
+                rij: None,
+            },
+            Self::DensityFitting(rij, _, cosx_opt) => crate::ScfReusableEngines {
+                cosx: cosx_opt.as_ref().map(|c| c.target.clone()),
+                cosx_coarse: cosx_opt.as_ref().and_then(|c| c.coarse.clone()),
+                rij: Some(rij.clone()),
+            },
+            Self::Stored(_, _) => crate::ScfReusableEngines::default(),
+        }
     }
 
     pub fn telemetry(&self) -> (usize, usize, usize) {
@@ -735,19 +766,25 @@ impl UksFockBuilder {
                 let cosx = cosx_stages.select(use_coarse_cosx);
                 let (mut da, mut db) = engine.build_uks(basis, &pa.data, &pb.data, 0.0, base_thresh);
                 if let Some((alpha, beta, omega)) = range_sep {
-                    if alpha.abs() >= 1e-15 {
+                    if alpha.abs() >= 1e-15 && beta.abs() >= 1e-15 {
+                        let t_rsh =
+                            direct_k_thresh_with_base(base_thresh, alpha.abs().min(beta.abs()));
+                        let (ka, kb) =
+                            cosx.build_k_pair_rsh(&pa.data, &pb.data, alpha, beta, omega, t_rsh);
+                        for i in 0..n * n {
+                            da[i] -= ka[i];
+                            db[i] -= kb[i];
+                        }
+                    } else if alpha.abs() >= 1e-15 {
                         let t_a = direct_k_thresh_with_base(base_thresh, alpha);
-                        let ka = cosx.build_k(&pa.data, None, t_a);
-                        let kb = cosx.build_k(&pb.data, None, t_a);
+                        let (ka, kb) = cosx.build_k_pair(&pa.data, &pb.data, None, t_a);
                         for i in 0..n * n {
                             da[i] -= alpha * ka[i];
                             db[i] -= alpha * kb[i];
                         }
-                    }
-                    if beta.abs() >= 1e-15 {
+                    } else if beta.abs() >= 1e-15 {
                         let t_b = direct_k_thresh_with_base(base_thresh, beta);
-                        let ka = cosx.build_k(&pa.data, Some(omega), t_b);
-                        let kb = cosx.build_k(&pb.data, Some(omega), t_b);
+                        let (ka, kb) = cosx.build_k_pair(&pa.data, &pb.data, Some(omega), t_b);
                         for i in 0..n * n {
                             da[i] -= beta * ka[i];
                             db[i] -= beta * kb[i];
@@ -755,8 +792,7 @@ impl UksFockBuilder {
                     }
                 } else if exx_fraction.abs() >= 1e-15 {
                     let t_e = direct_k_thresh_with_base(base_thresh, exx_fraction);
-                    let ka = cosx.build_k(&pa.data, None, t_e);
-                    let kb = cosx.build_k(&pb.data, None, t_e);
+                    let (ka, kb) = cosx.build_k_pair(&pa.data, &pb.data, None, t_e);
                     for i in 0..n * n {
                         da[i] -= exx_fraction * ka[i];
                         db[i] -= exx_fraction * kb[i];
@@ -870,6 +906,16 @@ impl UksFockBuilder {
         if let Some(cosx_stages) = cosx_opt {
             let cosx = cosx_stages.select(use_coarse_cosx);
             if let Some((alpha, beta, omega)) = range_sep {
+                if alpha.abs() >= 1e-15 && beta.abs() >= 1e-15 {
+                    let t_rsh =
+                        direct_k_thresh_with_base(base_thresh, alpha.abs().min(beta.abs()));
+                    let (ka_w, kb_w) =
+                        cosx.build_k_pair_rsh(&pa.data, &pb.data, alpha, beta, omega, t_rsh);
+                    return Some((
+                        Matrix2D { rows: n, cols: n, data: ka_w },
+                        Matrix2D { rows: n, cols: n, data: kb_w },
+                    ));
+                }
                 let mut ka_w = vec![0.0f64; n * n];
                 let mut kb_w = vec![0.0f64; n * n];
                 if alpha.abs() >= 1e-15 {
@@ -989,6 +1035,22 @@ impl UksFockBuilder {
         }
     }
 
+    pub fn reusable_engines(&self) -> crate::ScfReusableEngines {
+        match self {
+            Self::Direct(_, cosx_opt) => crate::ScfReusableEngines {
+                cosx: cosx_opt.as_ref().map(|c| c.target.clone()),
+                cosx_coarse: cosx_opt.as_ref().and_then(|c| c.coarse.clone()),
+                rij: None,
+            },
+            Self::DensityFitting(rij, _, cosx_opt) => crate::ScfReusableEngines {
+                cosx: cosx_opt.as_ref().map(|c| c.target.clone()),
+                cosx_coarse: cosx_opt.as_ref().and_then(|c| c.coarse.clone()),
+                rij: Some(rij.clone()),
+            },
+            Self::Stored(_, _) => crate::ScfReusableEngines::default(),
+        }
+    }
+
     pub fn telemetry(&self) -> (usize, usize, usize) {
         use std::sync::atomic::Ordering;
         match self {
@@ -1092,7 +1154,7 @@ impl RksFockAccumulator {
         last_rms_d: f64,
         prev_diis_err: f64,
     ) -> &Matrix2D {
-        if self.pass == 0 && iter >= 2 && last_rms_d < 3e-4 && prev_diis_err < 5e-3 {
+        if self.pass == 0 && iter >= 2 && last_rms_d < 1.5e-4 && prev_diis_err < 3e-3 {
             self.pass = 1;
             self.pending_tight_rebuild = true;
         }
@@ -1175,7 +1237,7 @@ impl RksFockAccumulator {
                 (base_thresh * dp_max.min(1.0).max(1e-2)).max(1e-12)
             };
             match builder {
-                RksFockBuilder::DensityFitting(rij, _, _) => {
+                RksFockBuilder::DensityFitting(rij, _, cosx_opt) => {
                     let j_cur = if rij.has_cached_tensor() {
                         rij.build_coulomb(basis, p)
                     } else {
@@ -1185,12 +1247,21 @@ impl RksFockAccumulator {
                         }
                         self.j_ri_cur.clone()
                     };
+                    let k_thresh = if cosx_opt.is_some() {
+                        if self.pass == 1 {
+                            (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(2e-14)
+                        } else {
+                            (base_thresh * dp_max.sqrt().min(1.0).max(1e-2)).max(1e-12)
+                        }
+                    } else {
+                        inc_thresh
+                    };
                     if let Some(dk) = builder.build_df_k_weighted_stage(
                         basis,
                         &delta_p,
                         exx,
                         range_sep,
-                        inc_thresh,
+                        k_thresh,
                         use_coarse_cosx,
                     ) {
                         for idx in 0..n * n {
@@ -1297,7 +1368,7 @@ impl UksFockAccumulator {
         last_rms_d: f64,
         prev_diis_err: f64,
     ) -> (&Matrix2D, &Matrix2D) {
-        if self.pass == 0 && iter >= 2 && last_rms_d < 3e-4 && prev_diis_err < 5e-3 {
+        if self.pass == 0 && iter >= 2 && last_rms_d < 1.5e-4 && prev_diis_err < 3e-3 {
             self.pass = 1;
             self.pending_tight_rebuild = true;
         }
@@ -1393,7 +1464,7 @@ impl UksFockAccumulator {
                 (base_thresh * dp_max.min(1.0).max(1e-2)).max(1e-12)
             };
             match builder {
-                UksFockBuilder::DensityFitting(rij, _, _) => {
+                UksFockBuilder::DensityFitting(rij, _, cosx_opt) => {
                     let j_cur = if rij.has_cached_tensor() {
                         let mut p_tot = Matrix2D::zeros(n, n);
                         for idx in 0..n * n {
@@ -1411,13 +1482,22 @@ impl UksFockAccumulator {
                         }
                         self.j_ri_cur.clone()
                     };
+                    let k_thresh = if cosx_opt.is_some() {
+                        if self.pass == 1 {
+                            (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(2e-14)
+                        } else {
+                            (base_thresh * dp_max.sqrt().min(1.0).max(1e-2)).max(1e-12)
+                        }
+                    } else {
+                        inc_thresh
+                    };
                     if let Some((dka, dkb)) = builder.build_df_k_weighted_stage(
                         basis,
                         &dpa,
                         &dpb,
                         exx_fraction,
                         range_sep,
-                        inc_thresh,
+                        k_thresh,
                         use_coarse_cosx,
                     ) {
                         for idx in 0..n * n {

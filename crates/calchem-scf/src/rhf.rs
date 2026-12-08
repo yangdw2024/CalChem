@@ -54,6 +54,15 @@ pub fn rhf_with_guess(
     opts: &ScfOptions,
     guess: Option<&crate::guess::InitialGuess>,
 ) -> Result<ScfWavefunction, CalcError> {
+    rhf_with_guess_with_engines(mol, basis, opts, guess).map(|(wf, _)| wf)
+}
+
+pub fn rhf_with_guess_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    opts: &ScfOptions,
+    guess: Option<&crate::guess::InitialGuess>,
+) -> Result<(ScfWavefunction, crate::ScfReusableEngines), CalcError> {
     let use_direct = crate::should_use_direct(basis, opts);
     if use_direct {
         crate::validate_direct_resources_and_options(basis, opts)?;
@@ -354,11 +363,12 @@ pub fn rhf_with_guess(
         *slot = 2.0;
     }
 
+    let engines = fock_builder.reusable_engines();
     let (gpu_kernel_invocations, gpu_fallback_invocations, rij_metric_truncated_modes) =
         fock_builder.telemetry();
     let diis_disk_backed = diis.is_disk_backed();
 
-    Ok(ScfWavefunction {
+    Ok((ScfWavefunction {
         density_fitting: opts.density_fitting,
         use_cosx: opts.use_cosx,
         cosx_grid: opts.cosx_grid,
@@ -389,5 +399,5 @@ pub fn rhf_with_guess(
             jfit_basis: opts.jfit_basis,
             lindep_dropped_modes,
         },
-    })
+    }, engines))
 }

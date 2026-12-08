@@ -26,3 +26,6 @@ pub use vxc::{
     RksVxcEngine, UksVxcEngine,
 };
 pub use xc::{eval_xc_spin, XcFunctional, XcPointOut};
+
+#[cfg(test)]
+pub(crate) static GPU_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

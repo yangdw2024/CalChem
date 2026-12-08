@@ -474,6 +474,17 @@ pub(crate) fn run_scrf_rhf_inner(
     rf: &ReactionFieldSolver,
     compute_gas: bool,
 ) -> Result<SolvationResult, CalcError> {
+    run_scrf_rhf_inner_with_engines(mol, basis, scf_opts, opts, rf, compute_gas).map(|(r, _)| r)
+}
+
+pub(crate) fn run_scrf_rhf_inner_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    scf_opts: &ScfOptions,
+    opts: &SolvationOptions,
+    rf: &ReactionFieldSolver,
+    compute_gas: bool,
+) -> Result<(SolvationResult, calchem_scf::ScfReusableEngines), CalcError> {
     opts.model.validate_native()?;
     let use_direct = should_use_direct(basis, scf_opts);
     if use_direct {
@@ -703,7 +714,7 @@ pub(crate) fn run_scrf_rhf_inner(
             let f_step = if let Some(ref mut d) = fp_diis {
                 let ex = d.try_push_and_extrapolate(&final_fock, &comm)
                     .map_err(|e| CalcError::Internal(format!("SCRF DIIS disk spill I/O error: {e}")))?;
-                if fp_step >= 2 { ex } else { final_fock.clone() }
+                if fp_step >= 1 { ex } else { final_fock.clone() }
             } else {
                 final_fock.clone()
             };
@@ -764,6 +775,7 @@ pub(crate) fn run_scrf_rhf_inner(
     } else {
         (0.0, 0.0, e_solv_elec_final * HARTREE_TO_KCAL_MOL)
     };
+    let engines = fock_builder.reusable_engines();
     let (gpu_k, gpu_fb, rij_trunc) = fock_builder.telemetry();
 
     let diag = ScfDiagnostics {
@@ -808,7 +820,7 @@ pub(crate) fn run_scrf_rhf_inner(
 
     let total_q: f64 = q_converged.iter().sum();
 
-    Ok(SolvationResult {
+    Ok((SolvationResult {
         solvated_energy,
         gas_energy,
         delta_g_solv: delta_g_solv_hartree,
@@ -822,7 +834,7 @@ pub(crate) fn run_scrf_rhf_inner(
         scf_iterations: used_iter,
         converged,
         wavefunction: wf,
-    })
+    }, engines))
 }
 
 /// Executes full closed-shell Restricted Kohn-Sham (RKS) SCRF in solution using `GridLevel::Fine`.
@@ -863,6 +875,21 @@ pub(crate) fn run_scrf_rks_inner(
     rf: &ReactionFieldSolver,
     compute_gas: bool,
 ) -> Result<SolvationResult, CalcError> {
+    run_scrf_rks_inner_with_engines(mol, basis, scf_opts, opts, xc, grid, rf, compute_gas)
+        .map(|(r, _)| r)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_scrf_rks_inner_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    scf_opts: &ScfOptions,
+    opts: &SolvationOptions,
+    xc: XcFunctional,
+    grid: &MolecularGrid,
+    rf: &ReactionFieldSolver,
+    compute_gas: bool,
+) -> Result<(SolvationResult, calchem_scf::ScfReusableEngines), CalcError> {
     opts.model.validate_native()?;
     let use_direct = should_use_direct(basis, scf_opts);
     if use_direct {
@@ -1108,7 +1135,7 @@ pub(crate) fn run_scrf_rks_inner(
             let f_step = if let Some(ref mut d) = fp_diis {
                 let ex = d.try_push_and_extrapolate(&final_fock, &comm)
                     .map_err(|e| CalcError::Internal(format!("SCRF DIIS disk spill I/O error: {e}")))?;
-                if fp_step >= 2 { ex } else { final_fock.clone() }
+                if fp_step >= 1 { ex } else { final_fock.clone() }
             } else {
                 final_fock.clone()
             };
@@ -1170,6 +1197,7 @@ pub(crate) fn run_scrf_rks_inner(
     } else {
         (0.0, 0.0, e_solv_elec_final * HARTREE_TO_KCAL_MOL)
     };
+    let engines = fock_builder.reusable_engines();
     let (f_gpu_k, f_gpu_fb, rij_trunc) = fock_builder.telemetry();
     let (vxc_gpu_k, vxc_gpu_fb) = vxc_engine.telemetry();
     let gpu_k = f_gpu_k + vxc_gpu_k;
@@ -1217,7 +1245,7 @@ pub(crate) fn run_scrf_rks_inner(
 
     let total_q: f64 = q_converged.iter().sum();
 
-    Ok(SolvationResult {
+    Ok((SolvationResult {
         solvated_energy,
         gas_energy,
         delta_g_solv: delta_g_solv_hartree,
@@ -1231,7 +1259,7 @@ pub(crate) fn run_scrf_rks_inner(
         scf_iterations: used_iter,
         converged,
         wavefunction: wf,
-    })
+    }, engines))
 }
 
 /// Runs a Self-Consistent Reaction Field (SCRF) unrestricted UHF (`xc = None`) or UKS (`xc = Some(...)`)
@@ -1570,7 +1598,7 @@ pub fn run_scrf_unrestricted_with_grid(
             let (fa_step, fb_step) = if let Some(ref mut d) = fp_diis {
                 let ex = d.try_push_and_extrapolate(&stack_mat(&final_fa, &final_fb), &err_cur)
                     .map_err(|e| CalcError::Internal(format!("SCRF DIIS disk spill I/O error: {e}")))?;
-                if fp_step >= 2 { unstack_mat(&ex) } else { (final_fa.clone(), final_fb.clone()) }
+                if fp_step >= 1 { unstack_mat(&ex) } else { (final_fa.clone(), final_fb.clone()) }
             } else {
                 (final_fa.clone(), final_fb.clone())
             };

@@ -10,16 +10,18 @@
 //! Reduces computational scaling from O(N_ao^4) to O(N_aux * N_ao^2) with
 //! zero four-center ERI memory footprint.
 
-use crate::boys::boys_batch;
+use crate::boys::{boys_batch, boys_batch_16};
+use crate::cosx::{hermite_1d_table, hermite_tuv_idx, n_hermite_terms};
 use crate::primitive::GaussianPair;
 use crate::screening::shell_pair_bounds;
 use calchem_basis::spherical::shell_cart_to_sph;
 use calchem_basis::{load_def2_jfit_for_element, primitive_norm, BasisSet, Shell, ShellType};
 use calchem_model::{CalcError, Molecule};
-use calchem_tensor::{Matrix2D, SpdFactor};
+use calchem_tensor::{gemm_nn_into, gemm_nt_into, Matrix2D, SpdFactor};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 /// Auxiliary Gaussian basis shell used for density fitting.
 #[derive(Debug, Clone)]
@@ -1336,10 +1338,1810 @@ pub struct RiJEngine {
     gpu_streamer: Option<GpuRijStreamState>,
     // One entry per independent AO product, indexing the full density and its transpose.
     packed_pairs: Vec<(usize, usize)>,
+    direct_cache: OnceLock<Option<DirectRijCache>>,
     pub n_ao: usize,
     pub aux_diag_bounds: Vec<f64>,
     pub gpu_kernel_invocations: AtomicUsize,
     pub gpu_fallback_invocations: AtomicUsize,
+}
+
+struct PrecomputedGradPrimPair3C {
+    alpha: f64,
+    beta: f64,
+}
+
+struct PrecomputedPrimaryPairMeta3C {
+    i_idx: usize,
+    j_idx: usize,
+    ni: usize,
+    nj: usize,
+    q_ij: f64,
+    d_max: f64,
+    /// `ni * nj`, already scaled by `deg` (`1.0` if `i == j`, `2.0` otherwise).
+    d_block_deg: Vec<f64>,
+    prim_pairs: Vec<PrecomputedPrimPair3C>,
+    grad_prim_pairs: Vec<PrecomputedGradPrimPair3C>,
+}
+
+fn precompute_primary_pair_metas_3c(
+    primary: &BasisSet,
+    primary_bounds: &[f64],
+    density: &Matrix2D,
+    need_grad_prims: bool,
+) -> Vec<PrecomputedPrimaryPairMeta3C> {
+    let n_primary_shells = primary.shells.len();
+    let max_q = primary_bounds.iter().copied().fold(0.0f64, f64::max);
+    let pair_indices: Vec<(usize, usize)> = (0..n_primary_shells)
+        .flat_map(|i| (0..=i).map(move |j| (i, j)))
+        .filter(|&(i, j)| primary_bounds[i * n_primary_shells + j] * max_q >= 1e-18 || primary_bounds[i * n_primary_shells + j] >= 1e-13)
+        .collect();
+    let two_pi25 = 2.0 * PI.powf(2.5);
+
+    pair_indices
+        .into_par_iter()
+        .filter_map(|(i_idx, j_idx)| {
+            let q_ij = primary_bounds[i_idx * n_primary_shells + j_idx];
+            if q_ij < 1e-13 {
+                return None;
+            }
+            let i_shell = &primary.shells[i_idx];
+            let j_shell = &primary.shells[j_idx];
+            let i_comps = i_shell.components();
+            let j_comps = j_shell.components();
+            let ni = i_comps.len();
+            let nj = j_comps.len();
+            let i_off = i_shell.ao_offset;
+            let j_off = j_shell.ao_offset;
+            let deg = if i_idx == j_idx { 1.0 } else { 2.0 };
+
+            let mut d_block_deg = vec![0.0f64; ni * nj];
+            let mut d_max = 0.0f64;
+            for mu in 0..ni {
+                for nu in 0..nj {
+                    let v = deg * density.get(i_off + mu, j_off + nu);
+                    d_block_deg[mu * nj + nu] = v;
+                    d_max = d_max.max(v.abs());
+                }
+            }
+
+            let mut prim_pairs = Vec::with_capacity(i_shell.primitives.len() * j_shell.primitives.len());
+            let mut grad_prim_pairs = if need_grad_prims {
+                Vec::with_capacity(i_shell.primitives.len() * j_shell.primitives.len())
+            } else {
+                Vec::new()
+            };
+
+            for (i_prim, prim_i) in i_shell.primitives.iter().enumerate() {
+                let mut ci_norm = [0.0f64; 10];
+                for (ii, &i_lmn) in i_comps.iter().enumerate() {
+                    ci_norm[ii] = prim_i.coeff * i_shell.primitive_norm_for(i_prim, i_lmn);
+                }
+                for (j_prim, prim_j) in j_shell.primitives.iter().enumerate() {
+                    let pair_cd = GaussianPair::new(
+                        prim_i.exponent,
+                        i_shell.center,
+                        prim_j.exponent,
+                        j_shell.center,
+                    );
+                    if pair_cd.kab < 1e-18 {
+                        continue;
+                    }
+                    let mut cj_norm = [0.0f64; 10];
+                    for (jj, &j_lmn) in j_comps.iter().enumerate() {
+                        cj_norm[jj] = prim_j.coeff * j_shell.primitive_norm_for(j_prim, j_lmn);
+                    }
+                    let qd = [
+                        pair_cd.pa[0] + pair_cd.ab[0],
+                        pair_cd.pa[1] + pair_cd.ab[1],
+                        pair_cd.pa[2] + pair_cd.ab[2],
+                    ];
+                    let pp = PrecomputedPrimPair3C {
+                        q: pair_cd.gamma,
+                        p_center: pair_cd.p,
+                        qc: pair_cd.pa,
+                        qd,
+                        cd: pair_cd.ab,
+                        two_pi25_kab_over_q: two_pi25 * pair_cd.kab / pair_cd.gamma,
+                        ci_norm,
+                        cj_norm,
+                    };
+                    if need_grad_prims {
+                        grad_prim_pairs.push(PrecomputedGradPrimPair3C {
+                            alpha: prim_i.exponent,
+                            beta: prim_j.exponent,
+                        });
+                    }
+                    prim_pairs.push(pp);
+                }
+            }
+            if prim_pairs.is_empty() {
+                return None;
+            }
+            Some(PrecomputedPrimaryPairMeta3C {
+                i_idx,
+                j_idx,
+                ni,
+                nj,
+                q_ij,
+                d_max,
+                d_block_deg,
+                prim_pairs,
+                grad_prim_pairs,
+            })
+        })
+        .collect()
+}
+
+struct DirectAuxPrimHermite {
+    shell_idx: usize,
+    bound: f64,
+    gamma_p: f64,
+    r_p: [f64; 3],
+    h_offset: usize,
+}
+
+struct DirectAuxShellMeta {
+    lp: usize,
+    n_herm_p: usize,
+    ao_offset: usize,
+    np: usize,
+    bound: f64,
+    prim_start: usize,
+    n_prims: usize,
+}
+
+struct DirectPrimPairHermite {
+    q: f64,
+    p_center: [f64; 3],
+    two_pi25_kab_over_q: f64,
+    h_offset: usize,
+}
+
+struct DirectPrimaryPairMeta {
+    i_idx: usize,
+    j_idx: usize,
+    ni: usize,
+    nj: usize,
+    q_ij: f64,
+    l_ij: usize,
+    n_herm_ij: usize,
+    prim_start: usize,
+    n_prims: usize,
+}
+
+struct DirectRijCache {
+    max_lp: usize,
+    max_lij: usize,
+    max_aux_bound: f64,
+    max_q_ij: f64,
+    aux_shells: Vec<DirectAuxShellMeta>,
+    aux_prims: Vec<DirectAuxPrimHermite>,
+    aux_prims_by_lp: Vec<Vec<usize>>,
+    aux_h: Vec<f64>,
+    pairs: Vec<DirectPrimaryPairMeta>,
+    pairs_by_lij: Vec<Vec<usize>>,
+    pair_prims: Vec<DirectPrimPairHermite>,
+    pair_h: Vec<f64>,
+    /// `tuv_add_maps[lp * 7 + lij]` maps `hp * n_herm_ij + hij` to `tet_idx(tp+ti, up+ui, vp+vi)`.
+    tuv_add_maps: Vec<Vec<u16>>,
+}
+
+#[inline(always)]
+fn md_downward_gen_16_impl<F>(
+    l_max: usize,
+    dx: &[f64; 16],
+    dy: &[f64; 16],
+    dz: &[f64; 16],
+    ts: &[f64; 16],
+    pref: &[f64; 16],
+    scale: &[f64; 16],
+    r: &mut [[f64; 16]],
+    mut boys_fn: F,
+) where
+    F: FnMut(usize, &[f64; 16], &mut [[f64; 16]]),
+{
+    let mut boys_soa = [[0.0f64; 16]; 14];
+    let mut r_base = [[0.0f64; 16]; 14];
+    boys_fn(l_max, ts, &mut boys_soa[..=l_max]);
+    let mut pwr = *pref;
+    for m in 0..=l_max {
+        for c in 0..16 {
+            r_base[m][c] = pwr[c] * boys_soa[m][c];
+            pwr[c] *= scale[c];
+        }
+    }
+    r[0] = r_base[l_max];
+    for step in 1..=l_max {
+        for d in (1..=step).rev() {
+            let base_d = (d * (d + 1) * (d + 2)) / 6;
+            let base_d1 = ((d - 1) * d * (d + 1)) / 6;
+            let base_d2 = if d >= 2 {
+                ((d - 2) * (d - 1) * d) / 6
+            } else {
+                0
+            };
+
+            let mut k = 0usize;
+            for s in 0..d {
+                let t_val = d - s;
+                let has_t2 = t_val >= 2;
+                let c2 = (t_val.saturating_sub(1)) as f64;
+                for _v in 0..=s {
+                    let dst = base_d + k;
+                    let src1 = base_d1 + k;
+                    if has_t2 {
+                        let src2 = base_d2 + k;
+                        for c in 0..16 {
+                            r[dst][c] = dx[c] * r[src1][c] + c2 * r[src2][c];
+                        }
+                    } else {
+                        for c in 0..16 {
+                            r[dst][c] = dx[c] * r[src1][c];
+                        }
+                    }
+                    k += 1;
+                }
+            }
+
+            let row_d = base_d + (d * (d + 1)) / 2;
+            let row_d1 = base_d1 + ((d - 1) * d) / 2;
+            let row_d2 = if d >= 2 {
+                base_d2 + ((d - 2) * (d - 1)) / 2
+            } else {
+                0
+            };
+            for v in 0..d {
+                let u_val = d - v;
+                let dst = row_d + v;
+                let src1 = row_d1 + v;
+                if u_val >= 2 {
+                    let src2 = row_d2 + v;
+                    let c2 = (u_val - 1) as f64;
+                    for c in 0..16 {
+                        r[dst][c] = dy[c] * r[src1][c] + c2 * r[src2][c];
+                    }
+                } else {
+                    for c in 0..16 {
+                        r[dst][c] = dy[c] * r[src1][c];
+                    }
+                }
+            }
+
+            let dst_z = row_d + d;
+            let src1_z = row_d1 + (d - 1);
+            if d >= 2 {
+                let src2_z = row_d2 + (d - 2);
+                let c2 = (d - 1) as f64;
+                for c in 0..16 {
+                    r[dst_z][c] = dz[c] * r[src1_z][c] + c2 * r[src2_z][c];
+                }
+            } else {
+                for c in 0..16 {
+                    r[dst_z][c] = dz[c] * r[src1_z][c];
+                }
+            }
+        }
+        r[0] = r_base[l_max - step];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_rij_pass1_batch16_avx512(
+    l_tot: usize,
+    n_herm_p: usize,
+    n_herm_ij: usize,
+    chunk: usize,
+    dx: &[f64; 16],
+    dy: &[f64; 16],
+    dz: &[f64; 16],
+    ts: &[f64; 16],
+    pref: &[f64; 16],
+    scale: &[f64; 16],
+    d_batch: &[[f64; 16]],
+    tuv_map: &[u16],
+    boys_tbl: &[[f64; 24]],
+    r_soa: &mut [[f64; 16]],
+    v_herm: &mut [f64],
+) {
+    md_downward_gen_16_impl(
+        l_tot,
+        dx,
+        dy,
+        dz,
+        ts,
+        pref,
+        scale,
+        r_soa,
+        |m, ts_in, out| unsafe { crate::boys::boys_batch_16_avx512(m, ts_in, boys_tbl, out) },
+    );
+    for hp in 0..n_herm_p {
+        let map_row = &tuv_map[hp * n_herm_ij..(hp + 1) * n_herm_ij];
+        let mut s16 = [0.0f64; 16];
+        for hij in 0..n_herm_ij {
+            let idx = map_row[hij] as usize;
+            let r_row = &r_soa[idx];
+            let d_row = &d_batch[hij];
+            for c in 0..16 {
+                s16[c] += d_row[c] * r_row[c];
+            }
+        }
+        let mut sum_hp = 0.0f64;
+        for c in 0..chunk {
+            sum_hp += s16[c];
+        }
+        v_herm[hp] += sum_hp;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_rij_pass1_batch16_core(
+    l_tot: usize,
+    n_herm_p: usize,
+    n_herm_ij: usize,
+    chunk: usize,
+    dx: &[f64; 16],
+    dy: &[f64; 16],
+    dz: &[f64; 16],
+    ts: &[f64; 16],
+    pref: &[f64; 16],
+    scale: &[f64; 16],
+    d_batch: &[[f64; 16]],
+    tuv_map: &[u16],
+    r_soa: &mut [[f64; 16]],
+    v_herm: &mut [f64],
+) {
+    md_downward_gen_16_impl(l_tot, dx, dy, dz, ts, pref, scale, r_soa, boys_batch_16);
+    for hp in 0..n_herm_p {
+        let map_row = &tuv_map[hp * n_herm_ij..(hp + 1) * n_herm_ij];
+        let mut s16 = [0.0f64; 16];
+        for hij in 0..n_herm_ij {
+            let idx = map_row[hij] as usize;
+            let r_row = &r_soa[idx];
+            let d_row = &d_batch[hij];
+            for c in 0..chunk {
+                s16[c] += d_row[c] * r_row[c];
+            }
+        }
+        let mut sum_hp = 0.0f64;
+        for c in 0..chunk {
+            sum_hp += s16[c];
+        }
+        v_herm[hp] += sum_hp;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_rij_pass2_batch16_avx512(
+    l_tot: usize,
+    n_herm_p: usize,
+    n_herm_ij: usize,
+    chunk: usize,
+    dx: &[f64; 16],
+    dy: &[f64; 16],
+    dz: &[f64; 16],
+    ts: &[f64; 16],
+    pref: &[f64; 16],
+    scale: &[f64; 16],
+    x_batch: &[[f64; 16]],
+    tuv_map: &[u16],
+    boys_tbl: &[[f64; 24]],
+    r_soa: &mut [[f64; 16]],
+    j_herm: &mut [f64],
+) {
+    md_downward_gen_16_impl(
+        l_tot,
+        dx,
+        dy,
+        dz,
+        ts,
+        pref,
+        scale,
+        r_soa,
+        |m, ts_in, out| unsafe { crate::boys::boys_batch_16_avx512(m, ts_in, boys_tbl, out) },
+    );
+    for hij in 0..n_herm_ij {
+        let mut s16 = [0.0f64; 16];
+        for hp in 0..n_herm_p {
+            let idx = tuv_map[hp * n_herm_ij + hij] as usize;
+            let r_row = &r_soa[idx];
+            let x_row = &x_batch[hp];
+            for c in 0..16 {
+                s16[c] += x_row[c] * r_row[c];
+            }
+        }
+        let mut sum_ij = 0.0f64;
+        for c in 0..chunk {
+            sum_ij += s16[c];
+        }
+        j_herm[hij] += sum_ij;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_rij_pass2_batch16_core(
+    l_tot: usize,
+    n_herm_p: usize,
+    n_herm_ij: usize,
+    chunk: usize,
+    dx: &[f64; 16],
+    dy: &[f64; 16],
+    dz: &[f64; 16],
+    ts: &[f64; 16],
+    pref: &[f64; 16],
+    scale: &[f64; 16],
+    x_batch: &[[f64; 16]],
+    tuv_map: &[u16],
+    r_soa: &mut [[f64; 16]],
+    j_herm: &mut [f64],
+) {
+    md_downward_gen_16_impl(l_tot, dx, dy, dz, ts, pref, scale, r_soa, boys_batch_16);
+    for hij in 0..n_herm_ij {
+        let mut s16 = [0.0f64; 16];
+        for hp in 0..n_herm_p {
+            let idx = tuv_map[hp * n_herm_ij + hij] as usize;
+            let r_row = &r_soa[idx];
+            let x_row = &x_batch[hp];
+            for c in 0..chunk {
+                s16[c] += x_row[c] * r_row[c];
+            }
+        }
+        let mut sum_ij = 0.0f64;
+        for c in 0..chunk {
+            sum_ij += s16[c];
+        }
+        j_herm[hij] += sum_ij;
+    }
+}
+
+impl DirectRijCache {
+    fn try_build(
+        aux_basis: &AuxiliaryBasisSet,
+        aux_diag_bounds: &[f64],
+        primary: &BasisSet,
+    ) -> Option<Self> {
+        let max_lp = aux_basis
+            .shells
+            .iter()
+            .map(|s| s.shell_type.angular_momentum() as usize)
+            .max()
+            .unwrap_or(0);
+        let max_l_prim = primary
+            .shells
+            .iter()
+            .map(|s| s.shell_type.angular_momentum() as usize)
+            .max()
+            .unwrap_or(0);
+        let max_lij = 2 * max_l_prim;
+        if max_lp > 6 || max_lij > 6 {
+            return None;
+        }
+
+        let mut aux_shells = Vec::with_capacity(aux_basis.shells.len());
+        let mut aux_prims = Vec::new();
+        let mut aux_prims_by_lp = vec![Vec::new(); max_lp + 1];
+        let mut aux_h = Vec::new();
+        let mut max_aux_bound = 0.0f64;
+
+        for (p_idx, p_shell) in aux_basis.shells.iter().enumerate() {
+            let lp = p_shell.shell_type.angular_momentum() as usize;
+            let n_herm_p = n_hermite_terms(lp);
+            let comps_p = p_shell.components();
+            let np = comps_p.len();
+            let bound = aux_diag_bounds[p_idx];
+            max_aux_bound = max_aux_bound.max(bound);
+            let prim_start = aux_prims.len();
+
+            for (pp_i, &gamma_p) in p_shell.exponents.iter().enumerate() {
+                let c_base = p_shell.coeffs[pp_i];
+                let ep = hermite_1d_table(lp, 0, 0.0, 0.0, gamma_p);
+                let stride_t = lp + 1;
+                let h_offset = aux_h.len();
+                aux_h.resize(h_offset + np * n_herm_p, 0.0);
+                let dst_slice = &mut aux_h[h_offset..h_offset + np * n_herm_p];
+                for (pf, &lmn_p) in comps_p.iter().enumerate() {
+                    let cp_norm = c_base * primitive_norm(gamma_p, lmn_p);
+                    let row_x = (lmn_p[0] as usize) * stride_t;
+                    let row_y = (lmn_p[1] as usize) * stride_t;
+                    let row_z = (lmn_p[2] as usize) * stride_t;
+                    let dst = &mut dst_slice[pf * n_herm_p..(pf + 1) * n_herm_p];
+                    for tx in 0..=(lmn_p[0] as usize) {
+                        let ex = cp_norm * ep[row_x + tx];
+                        for ty in 0..=(lmn_p[1] as usize) {
+                            let exy = ex * ep[row_y + ty];
+                            for tz in 0..=(lmn_p[2] as usize) {
+                                let sign = if ((tx + ty + tz) & 1) == 1 { -1.0 } else { 1.0 };
+                                dst[hermite_tuv_idx(tx, ty, tz)] = sign * exy * ep[row_z + tz];
+                            }
+                        }
+                    }
+                }
+                let ap_idx = aux_prims.len();
+                aux_prims.push(DirectAuxPrimHermite {
+                    shell_idx: p_idx,
+                    bound,
+                    gamma_p,
+                    r_p: p_shell.center,
+                    h_offset,
+                });
+                aux_prims_by_lp[lp].push(ap_idx);
+            }
+            aux_shells.push(DirectAuxShellMeta {
+                lp,
+                n_herm_p,
+                ao_offset: p_shell.ao_offset,
+                np,
+                bound,
+                prim_start,
+                n_prims: aux_prims.len() - prim_start,
+            });
+        }
+
+        let primary_bounds = shell_pair_bounds(primary);
+        let n_primary_shells = primary.shells.len();
+        let two_pi25 = 2.0 * PI.powf(2.5);
+        let pair_indices: Vec<(usize, usize)> = (0..n_primary_shells)
+            .flat_map(|i| (0..=i).map(move |j| (i, j)))
+            .filter(|&(i, j)| {
+                let q = primary_bounds[i * n_primary_shells + j];
+                q >= 1e-13 && max_aux_bound * q >= 1e-12
+            })
+            .collect();
+
+        struct BuiltPairTmp {
+            i_idx: usize,
+            j_idx: usize,
+            ni: usize,
+            nj: usize,
+            q_ij: f64,
+            l_ij: usize,
+            n_herm_ij: usize,
+            prims: Vec<(f64, [f64; 3], f64, Vec<f64>)>,
+        }
+
+        let built: Vec<BuiltPairTmp> = pair_indices
+            .into_par_iter()
+            .filter_map(|(i_idx, j_idx)| {
+                let q_ij = primary_bounds[i_idx * n_primary_shells + j_idx];
+                let sh_a = &primary.shells[i_idx];
+                let sh_b = &primary.shells[j_idx];
+                let la = sh_a.shell_type.angular_momentum() as usize;
+                let lb = sh_b.shell_type.angular_momentum() as usize;
+                let l_ij = la + lb;
+                let n_herm_ij = n_hermite_terms(l_ij);
+                let comps_a = sh_a.components();
+                let comps_b = sh_b.components();
+                let na = comps_a.len();
+                let nb = comps_b.len();
+                let stride_t = l_ij + 1;
+                let stride_j = lb + 1;
+
+                let mut prims = Vec::with_capacity(sh_a.primitives.len() * sh_b.primitives.len());
+                for (ia_p, pa) in sh_a.primitives.iter().enumerate() {
+                    let mut wa = [0.0f64; 10];
+                    for (ii, &ca) in comps_a.iter().enumerate() {
+                        wa[ii] = pa.coeff * sh_a.primitive_norm_for(ia_p, ca);
+                    }
+                    for (ib_p, pb) in sh_b.primitives.iter().enumerate() {
+                        let pair_cd = GaussianPair::new(pa.exponent, sh_a.center, pb.exponent, sh_b.center);
+                        if pair_cd.kab < 1e-18 {
+                            continue;
+                        }
+                        let mut wb = [0.0f64; 10];
+                        for (jj, &cb) in comps_b.iter().enumerate() {
+                            wb[jj] = pb.coeff * sh_b.primitive_norm_for(ib_p, cb);
+                        }
+                        let ex = hermite_1d_table(la, lb, pair_cd.pa[0], pair_cd.pb[0], pair_cd.gamma);
+                        let ey = hermite_1d_table(la, lb, pair_cd.pa[1], pair_cd.pb[1], pair_cd.gamma);
+                        let ez = hermite_1d_table(la, lb, pair_cd.pa[2], pair_cd.pb[2], pair_cd.gamma);
+                        let mut ht = vec![0.0f64; na * nb * n_herm_ij];
+                        for (ii, &ca) in comps_a.iter().enumerate() {
+                            let rx = (ca[0] as usize) * stride_j;
+                            let ry = (ca[1] as usize) * stride_j;
+                            let rz = (ca[2] as usize) * stride_j;
+                            for (jj, &cb) in comps_b.iter().enumerate() {
+                                let wab = wa[ii] * wb[jj];
+                                let ex_ab = &ex[(rx + cb[0] as usize) * stride_t..];
+                                let ey_ab = &ey[(ry + cb[1] as usize) * stride_t..];
+                                let ez_ab = &ez[(rz + cb[2] as usize) * stride_t..];
+                                let dst = &mut ht[(ii * nb + jj) * n_herm_ij..];
+                                for t in 0..=(ca[0] + cb[0]) as usize {
+                                    let ext = wab * ex_ab[t];
+                                    for u in 0..=(ca[1] + cb[1]) as usize {
+                                        let exy = ext * ey_ab[u];
+                                        for v in 0..=(ca[2] + cb[2]) as usize {
+                                            dst[hermite_tuv_idx(t, u, v)] = exy * ez_ab[v];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        prims.push((
+                            pair_cd.gamma,
+                            pair_cd.p,
+                            two_pi25 * pair_cd.kab / pair_cd.gamma,
+                            ht,
+                        ));
+                    }
+                }
+                if prims.is_empty() {
+                    return None;
+                }
+                Some(BuiltPairTmp {
+                    i_idx,
+                    j_idx,
+                    ni: na,
+                    nj: nb,
+                    q_ij,
+                    l_ij,
+                    n_herm_ij,
+                    prims,
+                })
+            })
+            .collect();
+
+        let mut pairs = Vec::with_capacity(built.len());
+        let mut pairs_by_lij = vec![Vec::new(); max_lij + 1];
+        let mut pair_prims = Vec::new();
+        let mut pair_h = Vec::new();
+        let mut max_q_ij = 0.0f64;
+
+        for bp in built {
+            let p_idx_meta = pairs.len();
+            max_q_ij = max_q_ij.max(bp.q_ij);
+            let prim_start = pair_prims.len();
+            let n_prims = bp.prims.len();
+            for (q, p_center, two_pi25_kab_over_q, mut ht) in bp.prims {
+                let h_offset = pair_h.len();
+                pair_h.append(&mut ht);
+                pair_prims.push(DirectPrimPairHermite {
+                    q,
+                    p_center,
+                    two_pi25_kab_over_q,
+                    h_offset,
+                });
+            }
+            pairs_by_lij[bp.l_ij].push(p_idx_meta);
+            pairs.push(DirectPrimaryPairMeta {
+                i_idx: bp.i_idx,
+                j_idx: bp.j_idx,
+                ni: bp.ni,
+                nj: bp.nj,
+                q_ij: bp.q_ij,
+                l_ij: bp.l_ij,
+                n_herm_ij: bp.n_herm_ij,
+                prim_start,
+                n_prims,
+            });
+        }
+
+        let max_deg = max_lp.max(max_lij);
+        let n_herm_deg = n_hermite_terms(max_deg);
+        let mut tuv_list = vec![[0usize; 3]; n_herm_deg];
+        for d in 0..=max_deg {
+            for t in (0..=d).rev() {
+                for u in (0..=(d - t)).rev() {
+                    let v = d - t - u;
+                    tuv_list[hermite_tuv_idx(t, u, v)] = [t, u, v];
+                }
+            }
+        }
+        let mut tuv_add_maps = vec![Vec::new(); 49];
+        for lp in 0..=max_lp {
+            let nh_p = n_hermite_terms(lp);
+            for lij in 0..=max_lij {
+                let nh_ij = n_hermite_terms(lij);
+                let mut m = Vec::with_capacity(nh_p * nh_ij);
+                for hp in 0..nh_p {
+                    let [tp, up, vp] = tuv_list[hp];
+                    for hij in 0..nh_ij {
+                        let [ti, ui, vi] = tuv_list[hij];
+                        m.push(hermite_tuv_idx(tp + ti, up + ui, vp + vi) as u16);
+                    }
+                }
+                tuv_add_maps[lp * 7 + lij] = m;
+            }
+        }
+
+        Some(Self {
+            max_lp,
+            max_lij,
+            max_aux_bound,
+            max_q_ij,
+            aux_shells,
+            aux_prims,
+            aux_prims_by_lp,
+            aux_h,
+            pairs,
+            pairs_by_lij,
+            pair_prims,
+            pair_h,
+            tuv_add_maps,
+        })
+    }
+
+    fn compute_coulomb(&self, engine: &RiJEngine, primary: &BasisSet, density: &Matrix2D) -> Matrix2D {
+        let n_ao = primary.n_ao;
+        let p_data = &density.data;
+
+        // 0. Pre-contract density blocks into Hermite vectors per active primary pair.
+        struct ActivePairInfo {
+            meta_idx: usize,
+            d_max: f64,
+            q_ij: f64,
+            prim_d_offset: usize,
+        }
+        let bucket_results: Vec<(Vec<ActivePairInfo>, Vec<f64>)> = self
+            .pairs_by_lij
+            .iter()
+            .enumerate()
+            .map(|(l_ij, idxs)| {
+                let n_herm_ij = n_hermite_terms(l_ij);
+                let mut active = Vec::new();
+                let mut d_herm_flat = Vec::new();
+                for &meta_idx in idxs {
+                    let pm = &self.pairs[meta_idx];
+                    let i_off = primary.shells[pm.i_idx].ao_offset;
+                    let j_off = primary.shells[pm.j_idx].ao_offset;
+                    let deg = if pm.i_idx == pm.j_idx { 1.0 } else { 2.0 };
+                    let nij = pm.ni * pm.nj;
+                    let mut d_blk = [0.0f64; 100];
+                    let mut d_max = 0.0f64;
+                    for mu in 0..pm.ni {
+                        let row = &p_data[(i_off + mu) * n_ao + j_off..];
+                        for nu in 0..pm.nj {
+                            let val = deg * row[nu];
+                            d_blk[mu * pm.nj + nu] = val;
+                            d_max = d_max.max(val.abs());
+                        }
+                    }
+                    if self.max_aux_bound * pm.q_ij * d_max < 1e-14 {
+                        continue;
+                    }
+                    let prim_d_offset = d_herm_flat.len();
+                    let out_len = pm.n_prims * n_herm_ij;
+                    d_herm_flat.resize(prim_d_offset + out_len, 0.0);
+                    for pi in 0..pm.n_prims {
+                        let pr = &self.pair_prims[pm.prim_start + pi];
+                        let h_mat = &self.pair_h[pr.h_offset..pr.h_offset + nij * n_herm_ij];
+                        let dst = &mut d_herm_flat
+                            [prim_d_offset + pi * n_herm_ij..prim_d_offset + (pi + 1) * n_herm_ij];
+                        for ab in 0..nij {
+                            let dv = d_blk[ab];
+                            if dv == 0.0 {
+                                continue;
+                            }
+                            let h_row = &h_mat[ab * n_herm_ij..(ab + 1) * n_herm_ij];
+                            for h in 0..n_herm_ij {
+                                dst[h] += dv * h_row[h];
+                            }
+                        }
+                    }
+                    active.push(ActivePairInfo {
+                        meta_idx,
+                        d_max,
+                        q_ij: pm.q_ij,
+                        prim_d_offset,
+                    });
+                }
+                (active, d_herm_flat)
+            })
+            .collect();
+
+        #[cfg(target_arch = "x86_64")]
+        let use_avx512 =
+            std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx512 = false;
+        let boys_tbl = crate::boys::boys_table_16_ref();
+
+        // 1. Pass 1: v_P = sum_{ij} (P|ij) D_ij (parallel over auxiliary shells)
+        let v_vec: Vec<f64> = self
+            .aux_shells
+            .par_iter()
+            .map_init(
+                || vec![[0.0f64; 16]; n_hermite_terms(self.max_lp + self.max_lij)],
+                |r_soa, ash| {
+                    let mut v_local = vec![0.0f64; ash.np];
+                    if ash.bound * self.max_q_ij < 1e-12 {
+                        return v_local;
+                    }
+                    let mut v_herm = [0.0f64; 84];
+                    let mut d_batch = [[0.0f64; 16]; 84];
+                    let mut dx = [0.0f64; 16];
+                    let mut dy = [0.0f64; 16];
+                    let mut dz = [0.0f64; 16];
+                    let mut ts = [0.0f64; 16];
+                    let mut pref = [0.0f64; 16];
+                    let mut scale = [0.0f64; 16];
+
+                    for ap_i in ash.prim_start..ash.prim_start + ash.n_prims {
+                        let ap = &self.aux_prims[ap_i];
+                        v_herm[..ash.n_herm_p].fill(0.0);
+                        let p_exp = ap.gamma_p;
+                        let rp = ap.r_p;
+
+                        for (l_ij, (active_list, d_herm_flat)) in bucket_results.iter().enumerate() {
+                            if active_list.is_empty() {
+                                continue;
+                            }
+                            let n_herm_ij = n_hermite_terms(l_ij);
+                            let l_tot = ash.lp + l_ij;
+                            let tuv_map = &self.tuv_add_maps[ash.lp * 7 + l_ij];
+
+                            let mut count = 0usize;
+                            for act in active_list {
+                                if ash.bound * act.q_ij < 1e-12 || ash.bound * act.q_ij * act.d_max < 1e-14 {
+                                    continue;
+                                }
+                                let pm = &self.pairs[act.meta_idx];
+                                for pi in 0..pm.n_prims {
+                                    let pr = &self.pair_prims[pm.prim_start + pi];
+                                    let q_exp = pr.q;
+                                    let zeta = p_exp + q_exp;
+                                    let rho = p_exp * q_exp / zeta;
+                                    let ddx = pr.p_center[0] - rp[0];
+                                    let ddy = pr.p_center[1] - rp[1];
+                                    let ddz = pr.p_center[2] - rp[2];
+                                    dx[count] = ddx;
+                                    dy[count] = ddy;
+                                    dz[count] = ddz;
+                                    ts[count] = rho * (ddx * ddx + ddy * ddy + ddz * ddz);
+                                    pref[count] = pr.two_pi25_kab_over_q / (p_exp * zeta.sqrt());
+                                    scale[count] = -2.0 * rho;
+                                    let d_slice = &d_herm_flat
+                                        [act.prim_d_offset + pi * n_herm_ij..act.prim_d_offset + (pi + 1) * n_herm_ij];
+                                    for h in 0..n_herm_ij {
+                                        d_batch[h][count] = d_slice[h];
+                                    }
+                                    count += 1;
+                                    if count == 16 {
+                                        #[cfg(target_arch = "x86_64")]
+                                        if use_avx512 {
+                                            unsafe {
+                                                eval_rij_pass1_batch16_avx512(
+                                                    l_tot,
+                                                    ash.n_herm_p,
+                                                    n_herm_ij,
+                                                    16,
+                                                    &dx,
+                                                    &dy,
+                                                    &dz,
+                                                    &ts,
+                                                    &pref,
+                                                    &scale,
+                                                    &d_batch[..n_herm_ij],
+                                                    tuv_map,
+                                                    boys_tbl,
+                                                    r_soa,
+                                                    &mut v_herm[..ash.n_herm_p],
+                                                );
+                                            }
+                                        } else {
+                                            eval_rij_pass1_batch16_core(
+                                                l_tot,
+                                                ash.n_herm_p,
+                                                n_herm_ij,
+                                                16,
+                                                &dx,
+                                                &dy,
+                                                &dz,
+                                                &ts,
+                                                &pref,
+                                                &scale,
+                                                &d_batch[..n_herm_ij],
+                                                tuv_map,
+                                                r_soa,
+                                                &mut v_herm[..ash.n_herm_p],
+                                            );
+                                        }
+                                        #[cfg(not(target_arch = "x86_64"))]
+                                        eval_rij_pass1_batch16_core(
+                                            l_tot,
+                                            ash.n_herm_p,
+                                            n_herm_ij,
+                                            16,
+                                            &dx,
+                                            &dy,
+                                            &dz,
+                                            &ts,
+                                            &pref,
+                                            &scale,
+                                            &d_batch[..n_herm_ij],
+                                            tuv_map,
+                                            r_soa,
+                                            &mut v_herm[..ash.n_herm_p],
+                                        );
+                                        count = 0;
+                                    }
+                                }
+                            }
+                            if count > 0 {
+                                for pad in count..16 {
+                                    dx[pad] = dx[0];
+                                    dy[pad] = dy[0];
+                                    dz[pad] = dz[0];
+                                    ts[pad] = ts[0];
+                                    pref[pad] = 0.0;
+                                    scale[pad] = scale[0];
+                                    for h in 0..n_herm_ij {
+                                        d_batch[h][pad] = 0.0;
+                                    }
+                                }
+                                #[cfg(target_arch = "x86_64")]
+                                if use_avx512 {
+                                    unsafe {
+                                        eval_rij_pass1_batch16_avx512(
+                                            l_tot,
+                                            ash.n_herm_p,
+                                            n_herm_ij,
+                                            count,
+                                            &dx,
+                                            &dy,
+                                            &dz,
+                                            &ts,
+                                            &pref,
+                                            &scale,
+                                            &d_batch[..n_herm_ij],
+                                            tuv_map,
+                                            boys_tbl,
+                                            r_soa,
+                                            &mut v_herm[..ash.n_herm_p],
+                                        );
+                                    }
+                                } else {
+                                    eval_rij_pass1_batch16_core(
+                                        l_tot,
+                                        ash.n_herm_p,
+                                        n_herm_ij,
+                                        count,
+                                        &dx,
+                                        &dy,
+                                        &dz,
+                                        &ts,
+                                        &pref,
+                                        &scale,
+                                        &d_batch[..n_herm_ij],
+                                        tuv_map,
+                                        r_soa,
+                                        &mut v_herm[..ash.n_herm_p],
+                                    );
+                                }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                eval_rij_pass1_batch16_core(
+                                    l_tot,
+                                    ash.n_herm_p,
+                                    n_herm_ij,
+                                    count,
+                                    &dx,
+                                    &dy,
+                                    &dz,
+                                    &ts,
+                                    &pref,
+                                    &scale,
+                                    &d_batch[..n_herm_ij],
+                                    tuv_map,
+                                    r_soa,
+                                    &mut v_herm[..ash.n_herm_p],
+                                );
+                            }
+                        }
+
+                        let hp_mat = &self.aux_h[ap.h_offset..ap.h_offset + ash.np * ash.n_herm_p];
+                        for pf in 0..ash.np {
+                            let row = &hp_mat[pf * ash.n_herm_p..(pf + 1) * ash.n_herm_p];
+                            let mut s = 0.0f64;
+                            for hp in 0..ash.n_herm_p {
+                                s += row[hp] * v_herm[hp];
+                            }
+                            v_local[pf] += s;
+                        }
+                    }
+                    v_local
+                },
+            )
+            .flatten()
+            .collect();
+
+        // 2. Solve metric V x = v
+        let x_vec = engine.solve_metric_cart(&v_vec);
+        let aux_xp_max: Vec<f64> = self
+            .aux_shells
+            .iter()
+            .map(|ash| {
+                x_vec[ash.ao_offset..ash.ao_offset + ash.np]
+                    .iter()
+                    .map(|v| v.abs())
+                    .fold(0.0f64, f64::max)
+            })
+            .collect();
+
+        // Pre-contract x_vec into Hermite weights per active aux primitive, bucketed by l_p.
+        let aux_buckets: Vec<(Vec<(f64, f64, [f64; 3], usize)>, Vec<f64>)> = self
+            .aux_prims_by_lp
+            .iter()
+            .enumerate()
+            .map(|(lp, ap_indices)| {
+                let n_herm_p = n_hermite_terms(lp);
+                let mut active = Vec::new();
+                let mut x_herm_flat = Vec::new();
+                for &ap_idx in ap_indices {
+                    let ap = &self.aux_prims[ap_idx];
+                    let x_max = aux_xp_max[ap.shell_idx];
+                    if ap.bound * self.max_q_ij < 1e-12 || ap.bound * self.max_q_ij * x_max < 1e-14 {
+                        continue;
+                    }
+                    let ash = &self.aux_shells[ap.shell_idx];
+                    let off_h = x_herm_flat.len();
+                    x_herm_flat.resize(off_h + n_herm_p, 0.0);
+                    let hp_mat = &self.aux_h[ap.h_offset..ap.h_offset + ash.np * n_herm_p];
+                    let dst = &mut x_herm_flat[off_h..off_h + n_herm_p];
+                    let mut max_xh = 0.0f64;
+                    for pf in 0..ash.np {
+                        let xp = x_vec[ash.ao_offset + pf];
+                        if xp.abs() < 1e-15 {
+                            continue;
+                        }
+                        let row = &hp_mat[pf * n_herm_p..(pf + 1) * n_herm_p];
+                        for hp in 0..n_herm_p {
+                            dst[hp] += xp * row[hp];
+                        }
+                    }
+                    for &v in dst.iter() {
+                        max_xh = max_xh.max(v.abs());
+                    }
+                    if max_xh > 0.0 {
+                        active.push((ap.bound * x_max, ap.gamma_p, ap.r_p, off_h));
+                    } else {
+                        x_herm_flat.truncate(off_h);
+                    }
+                }
+                (active, x_herm_flat)
+            })
+            .collect();
+
+        // 3. Pass 2: J_ij = sum_P (P|ij) x_P (parallel over primary shell pairs)
+        let pair_contributions: Vec<((usize, usize), Vec<f64>)> = self
+            .pairs
+            .par_iter()
+            .map_init(
+                || vec![[0.0f64; 16]; n_hermite_terms(self.max_lp + self.max_lij)],
+                |r_soa, pm| {
+                    let nij = pm.ni * pm.nj;
+                    let mut j_blk = vec![0.0f64; nij];
+                    let n_herm_ij = pm.n_herm_ij;
+                    let mut j_herm = [0.0f64; 84];
+                    let mut x_batch = [[0.0f64; 16]; 84];
+                    let mut dx = [0.0f64; 16];
+                    let mut dy = [0.0f64; 16];
+                    let mut dz = [0.0f64; 16];
+                    let mut ts = [0.0f64; 16];
+                    let mut pref = [0.0f64; 16];
+                    let mut scale = [0.0f64; 16];
+
+                    for pi in 0..pm.n_prims {
+                        let pr = &self.pair_prims[pm.prim_start + pi];
+                        let q_exp = pr.q;
+                        let p_c = pr.p_center;
+                        j_herm[..n_herm_ij].fill(0.0);
+
+                        for (lp, (active_aux, x_herm_flat)) in aux_buckets.iter().enumerate() {
+                            if active_aux.is_empty() {
+                                continue;
+                            }
+                            let n_herm_p = n_hermite_terms(lp);
+                            let l_tot = lp + pm.l_ij;
+                            let tuv_map = &self.tuv_add_maps[lp * 7 + pm.l_ij];
+
+                            let mut count = 0usize;
+                            for &(bx_bound, p_exp, rp, off_h) in active_aux {
+                                if bx_bound * pm.q_ij < 1e-14 {
+                                    continue;
+                                }
+                                let zeta = p_exp + q_exp;
+                                let rho = p_exp * q_exp / zeta;
+                                let ddx = p_c[0] - rp[0];
+                                let ddy = p_c[1] - rp[1];
+                                let ddz = p_c[2] - rp[2];
+                                dx[count] = ddx;
+                                dy[count] = ddy;
+                                dz[count] = ddz;
+                                ts[count] = rho * (ddx * ddx + ddy * ddy + ddz * ddz);
+                                pref[count] = pr.two_pi25_kab_over_q / (p_exp * zeta.sqrt());
+                                scale[count] = -2.0 * rho;
+                                let x_slice = &x_herm_flat[off_h..off_h + n_herm_p];
+                                for hp in 0..n_herm_p {
+                                    x_batch[hp][count] = x_slice[hp];
+                                }
+                                count += 1;
+                                if count == 16 {
+                                    #[cfg(target_arch = "x86_64")]
+                                    if use_avx512 {
+                                        unsafe {
+                                            eval_rij_pass2_batch16_avx512(
+                                                l_tot,
+                                                n_herm_p,
+                                                n_herm_ij,
+                                                16,
+                                                &dx,
+                                                &dy,
+                                                &dz,
+                                                &ts,
+                                                &pref,
+                                                &scale,
+                                                &x_batch[..n_herm_p],
+                                                tuv_map,
+                                                boys_tbl,
+                                                r_soa,
+                                                &mut j_herm[..n_herm_ij],
+                                            );
+                                        }
+                                    } else {
+                                        eval_rij_pass2_batch16_core(
+                                            l_tot,
+                                            n_herm_p,
+                                            n_herm_ij,
+                                            16,
+                                            &dx,
+                                            &dy,
+                                            &dz,
+                                            &ts,
+                                            &pref,
+                                            &scale,
+                                            &x_batch[..n_herm_p],
+                                            tuv_map,
+                                            r_soa,
+                                            &mut j_herm[..n_herm_ij],
+                                        );
+                                    }
+                                    #[cfg(not(target_arch = "x86_64"))]
+                                    eval_rij_pass2_batch16_core(
+                                        l_tot,
+                                        n_herm_p,
+                                        n_herm_ij,
+                                        16,
+                                        &dx,
+                                        &dy,
+                                        &dz,
+                                        &ts,
+                                        &pref,
+                                        &scale,
+                                        &x_batch[..n_herm_p],
+                                        tuv_map,
+                                        r_soa,
+                                        &mut j_herm[..n_herm_ij],
+                                    );
+                                    count = 0;
+                                }
+                            }
+                            if count > 0 {
+                                for pad in count..16 {
+                                    dx[pad] = dx[0];
+                                    dy[pad] = dy[0];
+                                    dz[pad] = dz[0];
+                                    ts[pad] = ts[0];
+                                    pref[pad] = 0.0;
+                                    scale[pad] = scale[0];
+                                    for hp in 0..n_herm_p {
+                                        x_batch[hp][pad] = 0.0;
+                                    }
+                                }
+                                #[cfg(target_arch = "x86_64")]
+                                if use_avx512 {
+                                    unsafe {
+                                        eval_rij_pass2_batch16_avx512(
+                                            l_tot,
+                                            n_herm_p,
+                                            n_herm_ij,
+                                            count,
+                                            &dx,
+                                            &dy,
+                                            &dz,
+                                            &ts,
+                                            &pref,
+                                            &scale,
+                                            &x_batch[..n_herm_p],
+                                            tuv_map,
+                                            boys_tbl,
+                                            r_soa,
+                                            &mut j_herm[..n_herm_ij],
+                                        );
+                                    }
+                                } else {
+                                    eval_rij_pass2_batch16_core(
+                                        l_tot,
+                                        n_herm_p,
+                                        n_herm_ij,
+                                        count,
+                                        &dx,
+                                        &dy,
+                                        &dz,
+                                        &ts,
+                                        &pref,
+                                        &scale,
+                                        &x_batch[..n_herm_p],
+                                        tuv_map,
+                                        r_soa,
+                                        &mut j_herm[..n_herm_ij],
+                                    );
+                                }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                eval_rij_pass2_batch16_core(
+                                    l_tot,
+                                    n_herm_p,
+                                    n_herm_ij,
+                                    count,
+                                    &dx,
+                                    &dy,
+                                    &dz,
+                                    &ts,
+                                    &pref,
+                                    &scale,
+                                    &x_batch[..n_herm_p],
+                                    tuv_map,
+                                    r_soa,
+                                    &mut j_herm[..n_herm_ij],
+                                );
+                            }
+                        }
+
+                        let h_mat = &self.pair_h[pr.h_offset..pr.h_offset + nij * n_herm_ij];
+                        for ab in 0..nij {
+                            let h_row = &h_mat[ab * n_herm_ij..(ab + 1) * n_herm_ij];
+                            let mut s = 0.0f64;
+                            for h in 0..n_herm_ij {
+                                s += h_row[h] * j_herm[h];
+                            }
+                            j_blk[ab] += s;
+                        }
+                    }
+                    ((pm.i_idx, pm.j_idx), j_blk)
+                },
+            )
+            .collect();
+
+        let mut j_mat = Matrix2D::zeros(n_ao, n_ao);
+        for ((i_idx, j_idx), blk) in pair_contributions {
+            let i_off = primary.shells[i_idx].ao_offset;
+            let j_off = primary.shells[j_idx].ao_offset;
+            let ni = primary.shells[i_idx].n_functions();
+            let nj = primary.shells[j_idx].n_functions();
+            for mu in 0..ni {
+                for nu in 0..nj {
+                    let val = blk[mu * nj + nu];
+                    j_mat.set(i_off + mu, j_off + nu, val);
+                    j_mat.set(j_off + nu, i_off + mu, val);
+                }
+            }
+        }
+        j_mat
+    }
+}
+
+fn compute_v_vec_on_the_fly(
+    aux_basis: &AuxiliaryBasisSet,
+    aux_diag_bounds: &[f64],
+    primary: &BasisSet,
+    pair_metas: &[PrecomputedPrimaryPairMeta3C],
+) -> Vec<f64> {
+    aux_basis
+        .shells
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || (Vec::<f64>::new(), Vec::<f64>::new()),
+            |(blk_buf, vrr_cache), (p_idx, p_shell)| {
+                let p_b = aux_diag_bounds[p_idx];
+                let np = p_shell.n_functions();
+                let mut v_local = vec![0.0; np];
+                for meta in pair_metas {
+                    if p_b * meta.q_ij < 1e-12 || p_b * meta.q_ij * meta.d_max < 1e-14 {
+                        continue;
+                    }
+                    let i_shell = &primary.shells[meta.i_idx];
+                    let j_shell = &primary.shells[meta.j_idx];
+                    shell_3center_block_precomputed(
+                        p_shell,
+                        i_shell,
+                        j_shell,
+                        &meta.prim_pairs,
+                        blk_buf,
+                        vrr_cache,
+                    );
+                    let nij = meta.ni * meta.nj;
+                    for p_fn in 0..np {
+                        let b_slice = &blk_buf[p_fn * nij..(p_fn + 1) * nij];
+                        let mut sum = 0.0;
+                        for (iv, &dv) in b_slice.iter().zip(meta.d_block_deg.iter()) {
+                            sum += iv * dv;
+                        }
+                        v_local[p_fn] += sum;
+                    }
+                }
+                v_local
+            },
+        )
+        .flatten()
+        .collect()
+}
+
+#[inline(always)]
+fn tet_idx(t: usize, u: usize, v: usize) -> usize {
+    let l = t + u + v;
+    let s = u + v;
+    l * (l + 1) * (l + 2) / 6 + s * (s + 1) / 2 + v
+}
+
+#[inline(always)]
+fn tet_count(max_l: usize) -> usize {
+    let n = max_l + 1;
+    n * (n + 1) * (n + 2) / 6
+}
+
+#[inline]
+fn accumulate_ket_hrr_expansion(
+    a: [u8; 3],
+    b: [u8; 3],
+    cd: [f64; 3],
+    weight: f64,
+    out: &mut [f64],
+) {
+    let bx = b[0] as usize;
+    let by = b[1] as usize;
+    let bz = b[2] as usize;
+    let ax = a[0] as usize;
+    let ay = a[1] as usize;
+    let az = a[2] as usize;
+    let mut cx_buf = [0.0f64; 8];
+    let mut cy_buf = [0.0f64; 8];
+    let mut cz_buf = [0.0f64; 8];
+    let fill_1d = |n: usize, ab: f64, buf: &mut [f64; 8]| {
+        let mut pwr = [1.0f64; 8];
+        for p in 1..=n {
+            pwr[p] = pwr[p - 1] * ab;
+        }
+        let mut binom = 1.0f64;
+        for k in 0..=n {
+            if k > 0 {
+                binom = binom * ((n - k + 1) as f64) / (k as f64);
+            }
+            buf[k] = binom * pwr[n - k];
+        }
+    };
+    fill_1d(bx, cd[0], &mut cx_buf);
+    fill_1d(by, cd[1], &mut cy_buf);
+    fill_1d(bz, cd[2], &mut cz_buf);
+    for kx in 0..=bx {
+        let wx = weight * cx_buf[kx];
+        for ky in 0..=by {
+            let wxy = wx * cy_buf[ky];
+            for kz in 0..=bz {
+                out[tet_idx(ax + kx, ay + ky, az + kz)] += wxy * cz_buf[kz];
+            }
+        }
+    }
+}
+
+struct ContractedKetPair3C {
+    n_e0: usize,
+    n_e1: usize,
+    w0_e: Vec<f64>,
+    wa_e: [Vec<f64>; 3],
+    wb_e: [Vec<f64>; 3],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn precontract_ket_pair_3c(
+    i_comps: &[[u8; 3]],
+    j_comps: &[[u8; 3]],
+    nj: usize,
+    d_block_deg: &[f64],
+    gp_meta: &PrecomputedGradPrimPair3C,
+    pp_norm: &PrecomputedPrimPair3C,
+    li: usize,
+    lj: usize,
+    need_deriv: bool,
+) -> ContractedKetPair3C {
+    let n_e0 = tet_count(li + lj);
+    let n_e1 = tet_count(li + lj + 1);
+    let mut w0_e = vec![0.0f64; n_e0];
+    let mut wa_e = [Vec::new(), Vec::new(), Vec::new()];
+    let mut wb_e = [Vec::new(), Vec::new(), Vec::new()];
+    if need_deriv {
+        for axis in 0..3 {
+            wa_e[axis].resize(n_e1, 0.0);
+            wb_e[axis].resize(n_e1, 0.0);
+        }
+    }
+    let cd = pp_norm.cd;
+    let two_alpha = 2.0 * gp_meta.alpha;
+    let two_beta = 2.0 * gp_meta.beta;
+
+    for (mu, &i_lmn) in i_comps.iter().enumerate() {
+        let ci = pp_norm.ci_norm[mu];
+        if ci == 0.0 {
+            continue;
+        }
+        let d_row = &d_block_deg[mu * nj..(mu + 1) * nj];
+        for (nu, &j_lmn) in j_comps.iter().enumerate() {
+            let w = ci * d_row[nu] * pp_norm.cj_norm[nu];
+            if w.abs() < 1e-18 {
+                continue;
+            }
+            accumulate_ket_hrr_expansion(i_lmn, j_lmn, cd, w, &mut w0_e);
+            if need_deriv {
+                for axis in 0..3 {
+                    let mut i_plus = i_lmn;
+                    i_plus[axis] += 1;
+                    accumulate_ket_hrr_expansion(i_plus, j_lmn, cd, two_alpha * w, &mut wa_e[axis]);
+                    if i_lmn[axis] > 0 {
+                        let mut i_minus = i_lmn;
+                        i_minus[axis] -= 1;
+                        accumulate_ket_hrr_expansion(
+                            i_minus,
+                            j_lmn,
+                            cd,
+                            -(i_lmn[axis] as f64) * w,
+                            &mut wa_e[axis],
+                        );
+                    }
+
+                    let mut j_plus = j_lmn;
+                    j_plus[axis] += 1;
+                    accumulate_ket_hrr_expansion(i_lmn, j_plus, cd, two_beta * w, &mut wb_e[axis]);
+                    if j_lmn[axis] > 0 {
+                        let mut j_minus = j_lmn;
+                        j_minus[axis] -= 1;
+                        accumulate_ket_hrr_expansion(
+                            i_lmn,
+                            j_minus,
+                            cd,
+                            -(j_lmn[axis] as f64) * w,
+                            &mut wb_e[axis],
+                        );
+                    }
+                }
+            }
+        }
+    }
+    ContractedKetPair3C {
+        n_e0,
+        n_e1,
+        w0_e,
+        wa_e,
+        wb_e,
+    }
+}
+
+#[derive(Default)]
+struct Grad3cOsWs {
+    v0: Vec<f64>,
+    vp: Vec<f64>,
+    xcp_e: Vec<f64>,
+    p_w0: Vec<f64>,
+}
+
+/// Evaluates all bottom-up 3-center VRR integrals needed for one `(p_shell, pp)` primitive pair
+/// and accumulates nuclear gradients directly using pre-contracted ket-HRR density tables.
+#[allow(clippy::too_many_arguments)]
+fn contract_grad_3c_prim_os(
+    gamma_p: f64,
+    r_p: [f64; 3],
+    p_comps: &[[u8; 3]],
+    lp: usize,
+    xcp_arr: &[f64; 15],
+    pp: &PrecomputedPrimPair3C,
+    ket: &ContractedKetPair3C,
+    max_ab_need: usize,
+    atom_p: usize,
+    atom_i: usize,
+    atom_j: usize,
+    ws: &mut Grad3cOsWs,
+    local_grad: &mut [[f64; 3]],
+) {
+    let max_p = lp + 1;
+    let max_m = max_p + max_ab_need;
+    let n_c = tet_count(max_ab_need);
+    let n_p = tet_count(max_p);
+
+    let p = gamma_p;
+    let q = pp.q;
+    let zeta = p + q;
+    let inv_zeta = 1.0 / zeta;
+    let rho = p * q * inv_zeta;
+    let w = [
+        (p * r_p[0] + q * pp.p_center[0]) * inv_zeta,
+        (p * r_p[1] + q * pp.p_center[1]) * inv_zeta,
+        (p * r_p[2] + q * pp.p_center[2]) * inv_zeta,
+    ];
+    let wp = [w[0] - r_p[0], w[1] - r_p[1], w[2] - r_p[2]];
+    let wq = [w[0] - pp.p_center[0], w[1] - pp.p_center[1], w[2] - pp.p_center[2]];
+    let dx = r_p[0] - pp.p_center[0];
+    let dy = r_p[1] - pp.p_center[1];
+    let dz = r_p[2] - pp.p_center[2];
+    let pq2 = dx * dx + dy * dy + dz * dz;
+    let mut boys = [0.0f64; 24];
+    debug_assert!(max_m < boys.len());
+    boys_batch(max_m, rho * pq2, &mut boys[..=max_m]);
+    let prefactor = pp.two_pi25_kab_over_q / (p * zeta.sqrt());
+
+    let dm0 = max_m + 1;
+    let dmp = max_p;
+    let v0_len = n_c * dm0;
+    let vp_len = n_p * n_c * dmp;
+    if ws.v0.len() < v0_len {
+        ws.v0.resize(v0_len, 0.0);
+    }
+    if ws.vp.len() < vp_len {
+        ws.vp.resize(vp_len, 0.0);
+    }
+
+    for m in 0..=max_m {
+        ws.v0[m] = prefactor * boys[m];
+    }
+    let inv_2q = 0.5 / q;
+    let rho_over_q = rho / q;
+    for lc in 1..=max_ab_need {
+        let m_top = max_m - lc;
+        for cx in (0..=lc).rev() {
+            let rem = lc - cx;
+            for cy in (0..=rem).rev() {
+                let cz = rem - cy;
+                let c = [cx, cy, cz];
+                let idx_c = tet_idx(cx, cy, cz);
+                let axis = if cx > 0 { 0 } else if cy > 0 { 1 } else { 2 };
+                let mut c1 = c;
+                c1[axis] -= 1;
+                let off_c = idx_c * dm0;
+                let off_c1 = tet_idx(c1[0], c1[1], c1[2]) * dm0;
+                let qc_a = pp.qc[axis];
+                let wq_a = wq[axis];
+                if c1[axis] > 0 {
+                    let mut c2 = c1;
+                    c2[axis] -= 1;
+                    let off_c2 = tet_idx(c2[0], c2[1], c2[2]) * dm0;
+                    let fac = (c1[axis] as f64) * inv_2q;
+                    for m in 0..=m_top {
+                        ws.v0[off_c + m] = qc_a * ws.v0[off_c1 + m]
+                            + wq_a * ws.v0[off_c1 + m + 1]
+                            + fac * (ws.v0[off_c2 + m] - rho_over_q * ws.v0[off_c2 + m + 1]);
+                    }
+                } else {
+                    for m in 0..=m_top {
+                        ws.v0[off_c + m] = qc_a * ws.v0[off_c1 + m] + wq_a * ws.v0[off_c1 + m + 1];
+                    }
+                }
+            }
+        }
+    }
+
+    let inv_2p = 0.5 / p;
+    let rho_over_p = rho / p;
+    let inv_2z = 0.5 * inv_zeta;
+    for lp_cur in 1..=max_p {
+        let m_top = max_p - lp_cur;
+        for px in (0..=lp_cur).rev() {
+            let rem = lp_cur - px;
+            for py in (0..=rem).rev() {
+                let pz = rem - py;
+                let p_tuv = [px, py, pz];
+                let idx_p = tet_idx(px, py, pz);
+                let axis = if px > 0 { 0 } else if py > 0 { 1 } else { 2 };
+                let mut p1 = p_tuv;
+                p1[axis] -= 1;
+                let idx_p1 = tet_idx(p1[0], p1[1], p1[2]);
+                let wp_a = wp[axis];
+
+                let has_p2 = p1[axis] > 0;
+                let (idx_p2, p2_fac) = if has_p2 {
+                    let mut p2 = p1;
+                    p2[axis] -= 1;
+                    (tet_idx(p2[0], p2[1], p2[2]), (p1[axis] as f64) * inv_2p)
+                } else {
+                    (0, 0.0)
+                };
+
+                for lc in 0..=max_ab_need {
+                    for cx in (0..=lc).rev() {
+                        let rem_c = lc - cx;
+                        for cy in (0..=rem_c).rev() {
+                            let cz = rem_c - cy;
+                            let idx_c = tet_idx(cx, cy, cz);
+                            let dst_off = (idx_p * n_c + idx_c) * dmp;
+                            let (vp_prev, vp_tail) = ws.vp.split_at_mut(dst_off);
+                            let dst = &mut vp_tail[..=m_top];
+
+                            let (src1_slice, src1_base) = if lp_cur == 1 {
+                                (&ws.v0[..], idx_c * dm0)
+                            } else {
+                                (&*vp_prev, (idx_p1 * n_c + idx_c) * dmp)
+                            };
+
+                            for m in 0..=m_top {
+                                dst[m] = wp_a * src1_slice[src1_base + m + 1];
+                            }
+
+                            if has_p2 {
+                                let (src2_slice, src2_base) = if lp_cur == 2 {
+                                    (&ws.v0[..], idx_c * dm0)
+                                } else {
+                                    (&*vp_prev, (idx_p2 * n_c + idx_c) * dmp)
+                                };
+                                for m in 0..=m_top {
+                                    dst[m] += p2_fac
+                                        * (src2_slice[src2_base + m]
+                                            - rho_over_p * src2_slice[src2_base + m + 1]);
+                                }
+                            }
+
+                            let c_ax = [cx, cy, cz][axis];
+                            if c_ax > 0 {
+                                let mut c1 = [cx, cy, cz];
+                                c1[axis] -= 1;
+                                let idx_c1 = tet_idx(c1[0], c1[1], c1[2]);
+                                let c_fac = (c_ax as f64) * inv_2z;
+                                let (c1_slice, c1_base) = if lp_cur == 1 {
+                                    (&ws.v0[..], idx_c1 * dm0)
+                                } else {
+                                    (&*vp_prev, (idx_p1 * n_c + idx_c1) * dmp)
+                                };
+                                for m in 0..=m_top {
+                                    dst[m] += c_fac * c1_slice[c1_base + m + 1];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let need_dp = atom_i == atom_j || (atom_p != atom_i && atom_p != atom_j);
+    if need_dp {
+        let n_e0 = ket.n_e0;
+        let w0_e = &ket.w0_e;
+        let q_start = tet_count(lp);
+        let q_end = tet_count(lp + 1);
+        if ws.p_w0.len() < q_end {
+            ws.p_w0.resize(q_end, 0.0);
+        }
+        for idx_q in q_start..q_end {
+            let mut sum = 0.0;
+            let q_base = idx_q * n_c;
+            for c in 0..n_e0 {
+                sum += w0_e[c] * ws.vp[(q_base + c) * dmp];
+            }
+            ws.p_w0[idx_q] = sum;
+        }
+        if lp >= 1 {
+            let m_start = if lp == 1 { 0 } else { tet_count(lp - 2) };
+            let m_end = tet_count(lp - 1);
+            for idx_q in m_start..m_end {
+                let mut sum = 0.0;
+                if lp == 1 {
+                    for c in 0..n_e0 {
+                        sum += w0_e[c] * ws.v0[c * dm0];
+                    }
+                } else {
+                    let q_base = idx_q * n_c;
+                    for c in 0..n_e0 {
+                        sum += w0_e[c] * ws.vp[(q_base + c) * dmp];
+                    }
+                }
+                ws.p_w0[idx_q] = sum;
+            }
+        }
+
+        let mut dp = [0.0f64; 3];
+        let two_gp = 2.0 * p;
+        for (p_fn, &p_lmn) in p_comps.iter().enumerate() {
+            let xcp = xcp_arr[p_fn];
+            if xcp.abs() < 1e-18 {
+                continue;
+            }
+            for axis in 0..3 {
+                let mut p_plus = [p_lmn[0] as usize, p_lmn[1] as usize, p_lmn[2] as usize];
+                p_plus[axis] += 1;
+                let mut gval = two_gp * ws.p_w0[tet_idx(p_plus[0], p_plus[1], p_plus[2])];
+                if p_lmn[axis] > 0 {
+                    let mut p_minus = [p_lmn[0] as usize, p_lmn[1] as usize, p_lmn[2] as usize];
+                    p_minus[axis] -= 1;
+                    gval -= (p_lmn[axis] as f64) * ws.p_w0[tet_idx(p_minus[0], p_minus[1], p_minus[2])];
+                }
+                dp[axis] += xcp * gval;
+            }
+        }
+
+        if atom_i == atom_j {
+            for axis in 0..3 {
+                local_grad[atom_p][axis] += dp[axis];
+                local_grad[atom_i][axis] -= dp[axis];
+            }
+            return;
+        }
+
+        if ws.xcp_e.len() < ket.n_e1 {
+            ws.xcp_e.resize(ket.n_e1, 0.0);
+        }
+        ws.xcp_e[..ket.n_e1].fill(0.0);
+        for (p_fn, &p_lmn) in p_comps.iter().enumerate() {
+            let xcp = xcp_arr[p_fn];
+            if xcp.abs() < 1e-18 {
+                continue;
+            }
+            if lp == 0 {
+                for c in 0..ket.n_e1 {
+                    ws.xcp_e[c] += xcp * ws.v0[c * dm0];
+                }
+            } else {
+                let idx_p = tet_idx(p_lmn[0] as usize, p_lmn[1] as usize, p_lmn[2] as usize);
+                let p_base = idx_p * n_c;
+                for c in 0..ket.n_e1 {
+                    ws.xcp_e[c] += xcp * ws.vp[(p_base + c) * dmp];
+                }
+            }
+        }
+
+        for axis in 0..3 {
+            let mut di = 0.0;
+            let wa = &ket.wa_e[axis];
+            for c in 0..ket.n_e1 {
+                di += ws.xcp_e[c] * wa[c];
+            }
+            let dj = -(dp[axis] + di);
+            local_grad[atom_p][axis] += dp[axis];
+            local_grad[atom_i][axis] += di;
+            local_grad[atom_j][axis] += dj;
+        }
+        return;
+    }
+
+    if ws.xcp_e.len() < ket.n_e1 {
+        ws.xcp_e.resize(ket.n_e1, 0.0);
+    }
+    ws.xcp_e[..ket.n_e1].fill(0.0);
+    for (p_fn, &p_lmn) in p_comps.iter().enumerate() {
+        let xcp = xcp_arr[p_fn];
+        if xcp.abs() < 1e-18 {
+            continue;
+        }
+        if lp == 0 {
+            for c in 0..ket.n_e1 {
+                ws.xcp_e[c] += xcp * ws.v0[c * dm0];
+            }
+        } else {
+            let idx_p = tet_idx(p_lmn[0] as usize, p_lmn[1] as usize, p_lmn[2] as usize);
+            let p_base = idx_p * n_c;
+            for c in 0..ket.n_e1 {
+                ws.xcp_e[c] += xcp * ws.vp[(p_base + c) * dmp];
+            }
+        }
+    }
+
+    if atom_p == atom_i {
+        for axis in 0..3 {
+            let mut dj = 0.0;
+            let wb = &ket.wb_e[axis];
+            for c in 0..ket.n_e1 {
+                dj += ws.xcp_e[c] * wb[c];
+            }
+            local_grad[atom_j][axis] += dj;
+            local_grad[atom_p][axis] -= dj;
+        }
+    } else {
+        for axis in 0..3 {
+            let mut di = 0.0;
+            let wa = &ket.wa_e[axis];
+            for c in 0..ket.n_e1 {
+                di += ws.xcp_e[c] * wa[c];
+            }
+            local_grad[atom_i][axis] += di;
+            local_grad[atom_p][axis] -= di;
+        }
+    }
 }
 
 impl RiJEngine {
@@ -1362,7 +3164,7 @@ impl RiJEngine {
         let cache_limit = std::env::var("CALCHEM_MAX_DF_BYTES")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(4usize << 30);
+            .unwrap_or(2usize << 30);
         Self::build(mol, primary, cache_limit, use_gpu, choice, true)
     }
 
@@ -1465,6 +3267,7 @@ impl RiJEngine {
                 packed_b: None,
                 gpu_streamer: None,
                 packed_pairs: Vec::new(),
+                direct_cache: OnceLock::new(),
                 n_ao,
                 aux_diag_bounds,
                 gpu_kernel_invocations: AtomicUsize::new(0),
@@ -1774,6 +3577,7 @@ impl RiJEngine {
             metric_factor,
             metric_truncated_modes,
             cached_b, packed_b, gpu_streamer, packed_pairs,
+            direct_cache: OnceLock::new(),
             n_ao,
             aux_diag_bounds,
             gpu_kernel_invocations: AtomicUsize::new(initial_gpu_kernels),
@@ -1813,6 +3617,7 @@ impl RiJEngine {
             metric_factor,
             metric_truncated_modes,
             cached_b: None, packed_b: None, gpu_streamer: None, packed_pairs: Vec::new(),
+            direct_cache: OnceLock::new(),
             n_ao,
             aux_diag_bounds,
             gpu_kernel_invocations: AtomicUsize::new(0),
@@ -1850,6 +3655,50 @@ impl RiJEngine {
 
     /// Evaluates fitted Coulomb matrices for a batch of symmetric AO densities (e.g., TD-DFT response).
     pub fn build_coulomb_batch(&self, primary: &BasisSet, densities: &[Matrix2D]) -> Vec<Matrix2D> {
+        let k_vecs = densities.len();
+        if k_vecs == 0 {
+            return Vec::new();
+        }
+        let n_ao = primary.n_ao;
+        let n_aux = self.aux_basis.n_aux;
+        if let Some(ref packed_tensor) = self.packed_b {
+            let gpu_ready = self.use_gpu && calchem_cuda::is_cuda_available();
+            if !gpu_ready && !packed_tensor.is_device_only() {
+                let width = self.packed_pairs.len();
+                let b_tensor = packed_tensor.as_slice();
+                let mut d_batch = vec![0.0f64; k_vecs * width];
+                for (vi, d) in densities.iter().enumerate() {
+                    let row_dst = &mut d_batch[vi * width..(vi + 1) * width];
+                    for (k, &(uv, vu)) in self.packed_pairs.iter().enumerate() {
+                        row_dst[k] = if uv == vu {
+                            d.data[uv]
+                        } else {
+                            d.data[uv] + d.data[vu]
+                        };
+                    }
+                }
+                let mut v_batch = vec![0.0f64; k_vecs * n_aux];
+                gemm_nt_into(k_vecs, n_aux, width, &d_batch, b_tensor, &mut v_batch);
+                let mut x_batch = vec![0.0f64; k_vecs * n_aux];
+                for vi in 0..k_vecs {
+                    let x = self.solve_metric_cart(&v_batch[vi * n_aux..(vi + 1) * n_aux]);
+                    x_batch[vi * n_aux..(vi + 1) * n_aux].copy_from_slice(&x);
+                }
+                let mut j_batch = vec![0.0f64; k_vecs * width];
+                gemm_nn_into(k_vecs, width, n_aux, &x_batch, b_tensor, &mut j_batch);
+                return (0..k_vecs)
+                    .map(|vi| {
+                        let j_data = &j_batch[vi * width..(vi + 1) * width];
+                        let mut j = Matrix2D::zeros(n_ao, n_ao);
+                        for (&(uv, vu), &value) in self.packed_pairs.iter().zip(j_data) {
+                            j.data[uv] = value;
+                            j.data[vu] = value;
+                        }
+                        j
+                    })
+                    .collect();
+            }
+        }
         densities
             .iter()
             .map(|d| self.build_coulomb(primary, d))
@@ -1898,17 +3747,7 @@ impl RiJEngine {
             }
             if !used_gpu_v && !packed_tensor.is_device_only() {
                 let b_tensor = packed_tensor.as_slice();
-                v_vec = (0..n_aux)
-                    .into_par_iter()
-                    .map(|p| {
-                        let b_slice = &b_tensor[p * width..(p + 1) * width];
-                        let mut sum = 0.0;
-                        for k in 0..width {
-                            sum += b_slice[k] * compact[k];
-                        }
-                        sum
-                    })
-                    .collect();
+                gemm_nt_into(1, n_aux, width, &compact, b_tensor, &mut v_vec);
                 used_gpu_v = true; // host slice valid
             }
             if used_gpu_v {
@@ -1928,21 +3767,7 @@ impl RiJEngine {
                 }
                 if !used_gpu_j && !packed_tensor.is_device_only() {
                     let b_tensor = packed_tensor.as_slice();
-                    let chunk_size = 512;
-                    j_data
-                        .par_chunks_mut(chunk_size)
-                        .enumerate()
-                        .for_each(|(c_idx, chunk)| {
-                            let base = c_idx * chunk_size;
-                            for (k, val) in chunk.iter_mut().enumerate() {
-                                let idx = base + k;
-                                let mut sum = 0.0;
-                                for p in 0..n_aux {
-                                    sum += x_vec[p] * b_tensor[p * width + idx];
-                                }
-                                *val = sum;
-                            }
-                        });
+                    gemm_nn_into(1, width, n_aux, &x_vec, b_tensor, &mut j_data);
                     used_gpu_j = true;
                 }
                 if used_gpu_j {
@@ -2080,97 +3905,75 @@ impl RiJEngine {
             self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Screened parallel on-the-fly path for large systems
-        let n_primary_shells = primary.shells.len();
+        // Fast Hermite McMurchie-Davidson J-Engine for uncached large molecules (when L <= 6)
+        if let Some(d_cache) = self
+            .direct_cache
+            .get_or_init(|| DirectRijCache::try_build(&self.aux_basis, &self.aux_diag_bounds, primary))
+        {
+            return d_cache.compute_coulomb(self, primary, density);
+        }
+
+        // Screened parallel on-the-fly fallback for high-L bases (L > 6)
         let primary_bounds = shell_pair_bounds(primary);
+        let pair_metas = precompute_primary_pair_metas_3c(primary, &primary_bounds, density, false);
 
         // 1. Pass 1: compute v_P = ∑_{μν} (P|μν) P_μν
-        let v_vec: Vec<f64> = self
-            .aux_basis
-            .shells
-            .par_iter()
-            .enumerate()
-            .map(|(p_idx, p_shell)| {
-                let p_b = self.aux_diag_bounds[p_idx];
-                let np = p_shell.n_functions();
-                let mut v_local = vec![0.0; np];
-                for i_idx in 0..n_primary_shells {
-                    let i_shell = &primary.shells[i_idx];
-                    let i_off = i_shell.ao_offset;
-                    let ni = i_shell.n_functions();
-
-                    for j_idx in 0..=i_idx {
-                        let q_ij = primary_bounds[i_idx * n_primary_shells + j_idx];
-                        if p_b * q_ij < 1e-12 {
-                            continue;
-                        }
-
-                        let j_shell = &primary.shells[j_idx];
-                        let j_off = j_shell.ao_offset;
-                        let nj = j_shell.n_functions();
-                        let deg = if i_idx == j_idx { 1.0 } else { 2.0 };
-
-                        let blk = shell_3center_block(p_shell, i_shell, j_shell);
-                        for p_fn in 0..np {
-                            let mut pair_sum = 0.0;
-                            for mu in 0..ni {
-                                for nu in 0..nj {
-                                    let d_val = density.get(i_off + mu, j_off + nu);
-                                    let int_val = blk[(p_fn * ni + mu) * nj + nu];
-                                    pair_sum += d_val * int_val;
-                                }
-                            }
-                            v_local[p_fn] += deg * pair_sum;
-                        }
-                    }
-                }
-                v_local
-            })
-            .flatten()
-            .collect();
+        let v_vec = compute_v_vec_on_the_fly(&self.aux_basis, &self.aux_diag_bounds, primary, &pair_metas);
 
         // 2. Solve V x = v via Cholesky factor (or pseudoinverse fallback)
         let x_vec = self.solve_metric_cart(&v_vec);
-
-        // 3. Pass 2: accumulate J_μν = ∑_P (P|μν) x_P
-        let primary_pairs: Vec<(usize, usize)> = (0..n_primary_shells)
-            .flat_map(|i| (0..=i).map(move |j| (i, j)))
+        let aux_xp_max: Vec<f64> = self
+            .aux_basis
+            .shells
+            .iter()
+            .map(|p_sh| {
+                x_vec[p_sh.ao_offset..p_sh.ao_offset + p_sh.n_functions()]
+                    .iter()
+                    .map(|v| v.abs())
+                    .fold(0.0f64, f64::max)
+            })
             .collect();
 
-        let pair_contributions: Vec<((usize, usize), Vec<f64>)> = primary_pairs
-            .into_par_iter()
-            .map(|(i_idx, j_idx)| {
-                let q_ij = primary_bounds[i_idx * n_primary_shells + j_idx];
-                let i_shell = &primary.shells[i_idx];
-                let j_shell = &primary.shells[j_idx];
-                let ni = i_shell.n_functions();
-                let nj = j_shell.n_functions();
-                let mut j_blk = vec![0.0; ni * nj];
+        // 3. Pass 2: accumulate J_μν = ∑_P (P|μν) x_P reusing precomputed primary pairs & VRR scratch
+        let pair_contributions: Vec<((usize, usize), Vec<f64>)> = pair_metas
+            .par_iter()
+            .map_init(
+                || (Vec::<f64>::new(), Vec::<f64>::new()),
+                |(blk_buf, vrr_cache), meta| {
+                    let i_shell = &primary.shells[meta.i_idx];
+                    let j_shell = &primary.shells[meta.j_idx];
+                    let nij = meta.ni * meta.nj;
+                    let mut j_blk = vec![0.0; nij];
 
-                for (p_idx, p_shell) in self.aux_basis.shells.iter().enumerate() {
-                    let p_b = self.aux_diag_bounds[p_idx];
-                    if p_b * q_ij < 1e-12 {
-                        continue;
-                    }
-
-                    let p_off = p_shell.ao_offset;
-                    let np = p_shell.n_functions();
-                    let blk = shell_3center_block(p_shell, i_shell, j_shell);
-
-                    for p_fn in 0..np {
-                        let xp = x_vec[p_off + p_fn];
-                        if xp.abs() < 1e-15 {
+                    for (p_idx, p_shell) in self.aux_basis.shells.iter().enumerate() {
+                        let p_b = self.aux_diag_bounds[p_idx];
+                        if p_b * meta.q_ij < 1e-12 || p_b * meta.q_ij * aux_xp_max[p_idx] < 1e-14 {
                             continue;
                         }
-                        for mu in 0..ni {
-                            for nu in 0..nj {
-                                j_blk[mu * nj + nu] += xp * blk[(p_fn * ni + mu) * nj + nu];
+                        let p_off = p_shell.ao_offset;
+                        let np = p_shell.n_functions();
+                        shell_3center_block_precomputed(
+                            p_shell,
+                            i_shell,
+                            j_shell,
+                            &meta.prim_pairs,
+                            blk_buf,
+                            vrr_cache,
+                        );
+                        for p_fn in 0..np {
+                            let xp = x_vec[p_off + p_fn];
+                            if xp.abs() < 1e-15 {
+                                continue;
+                            }
+                            let b_slice = &blk_buf[p_fn * nij..(p_fn + 1) * nij];
+                            for (dst, &iv) in j_blk.iter_mut().zip(b_slice.iter()) {
+                                *dst += xp * iv;
                             }
                         }
                     }
-                }
-                ((i_idx, j_idx), j_blk)
-            })
+                    ((meta.i_idx, meta.j_idx), j_blk)
+                },
+            )
             .collect();
 
         let mut j_mat = Matrix2D::zeros(n_ao, n_ao);
@@ -2479,6 +4282,18 @@ impl RiJEngine {
             gpu_fb += 1;
             fallback_recorded = true;
         }
+        let need_grad_cpu_pairs = grad3c_meta.is_none();
+        let cpu_pair_metas = if self.cached_b.is_none() || need_grad_cpu_pairs {
+            Some(precompute_primary_pair_metas_3c(
+                primary,
+                &primary_bounds,
+                density,
+                need_grad_cpu_pairs,
+            ))
+        } else {
+            None
+        };
+
         let v_vec: Vec<f64> = if let Some(v_gpu) = gpu_v_opt {
             v_gpu
         } else if let Some(ref b_tensor) = self.cached_b {
@@ -2494,48 +4309,12 @@ impl RiJEngine {
                 })
                 .collect()
         } else {
-            self.aux_basis
-                .shells
-                .par_iter()
-                .enumerate()
-                .map(|(p_idx, p_shell)| {
-                    let p_b = self.aux_diag_bounds[p_idx];
-                    let np = p_shell.n_functions();
-                    let mut v_local = vec![0.0; np];
-                    for i_idx in 0..n_primary_shells {
-                        let i_shell = &primary.shells[i_idx];
-                        let i_off = i_shell.ao_offset;
-                        let ni = i_shell.n_functions();
-
-                        for j_idx in 0..=i_idx {
-                            let q_ij = primary_bounds[i_idx * n_primary_shells + j_idx];
-                            if p_b * q_ij < 1e-12 {
-                                continue;
-                            }
-
-                            let j_shell = &primary.shells[j_idx];
-                            let j_off = j_shell.ao_offset;
-                            let nj = j_shell.n_functions();
-                            let deg = if i_idx == j_idx { 1.0 } else { 2.0 };
-
-                            let blk = shell_3center_block(p_shell, i_shell, j_shell);
-                            for p_fn in 0..np {
-                                let mut pair_sum = 0.0;
-                                for mu in 0..ni {
-                                    for nu in 0..nj {
-                                        let d_val = density.get(i_off + mu, j_off + nu);
-                                        let int_val = blk[(p_fn * ni + mu) * nj + nu];
-                                        pair_sum += d_val * int_val;
-                                    }
-                                }
-                                v_local[p_fn] += deg * pair_sum;
-                            }
-                        }
-                    }
-                    v_local
-                })
-                .flatten()
-                .collect()
+            compute_v_vec_on_the_fly(
+                &self.aux_basis,
+                &self.aux_diag_bounds,
+                primary,
+                cpu_pair_metas.as_deref().unwrap(),
+            )
         };
 
         // 2. Solve V x = v via Cholesky factor (or pseudoinverse fallback)
@@ -2567,173 +4346,154 @@ impl RiJEngine {
         let grad_3c = if let Some(g) = grad_3c_opt {
             g
         } else {
+            let pair_metas = cpu_pair_metas.as_deref().unwrap();
+            let aux_xp_max: Vec<f64> = self
+                .aux_basis
+                .shells
+                .iter()
+                .map(|p_sh| {
+                    x_vec[p_sh.ao_offset..p_sh.ao_offset + p_sh.n_functions()]
+                        .iter()
+                        .map(|v| v.abs())
+                        .fold(0.0f64, f64::max)
+                })
+                .collect();
+
+            struct PrecontractedMeta3C {
+                i_idx: usize,
+                j_idx: usize,
+                atom_i: usize,
+                atom_j: usize,
+                q_ij: f64,
+                d_max: f64,
+                li_plus_lj: usize,
+                prims: Vec<(PrecomputedPrimPair3C, ContractedKetPair3C)>,
+            }
+
+            let contracted_metas: Vec<PrecontractedMeta3C> = pair_metas
+                .par_iter()
+                .filter(|meta| meta.d_max > 0.0 && max_aux_bound * meta.q_ij >= 1e-12)
+                .map(|meta| {
+                    let i_shell = &primary.shells[meta.i_idx];
+                    let j_shell = &primary.shells[meta.j_idx];
+                    let atom_i = i_shell.atom_index;
+                    let atom_j = j_shell.atom_index;
+                    let li = i_shell.shell_type.angular_momentum() as usize;
+                    let lj = j_shell.shell_type.angular_momentum() as usize;
+                    let need_deriv = atom_i != atom_j;
+                    let i_comps = i_shell.components();
+                    let j_comps = j_shell.components();
+                    let prims = meta
+                        .grad_prim_pairs
+                        .iter()
+                        .zip(meta.prim_pairs.iter())
+                        .map(|(gp_meta, pp_norm)| {
+                            let ket = precontract_ket_pair_3c(
+                                i_comps,
+                                j_comps,
+                                meta.nj,
+                                &meta.d_block_deg,
+                                gp_meta,
+                                pp_norm,
+                                li,
+                                lj,
+                                need_deriv,
+                            );
+                            (pp_norm.clone(), ket)
+                        })
+                        .collect();
+                    PrecontractedMeta3C {
+                        i_idx: meta.i_idx,
+                        j_idx: meta.j_idx,
+                        atom_i,
+                        atom_j,
+                        q_ij: meta.q_ij,
+                        d_max: meta.d_max,
+                        li_plus_lj: li + lj,
+                        prims,
+                    }
+                })
+                .collect();
+
             self.aux_basis
                 .shells
                 .par_iter()
                 .enumerate()
                 .fold(
-                    || vec![[0.0; 3]; n_atoms],
-                    |mut local_grad, (p_idx, p_shell)| {
-                    let p_b = self.aux_diag_bounds[p_idx];
-                    let p_off = p_shell.ao_offset;
-                    let p_comps = p_shell.components();
-                    let max_p = p_shell.shell_type.angular_momentum() as usize + 1;
+                    || (vec![[0.0; 3]; n_atoms], Grad3cOsWs::default()),
+                    |(mut local_grad, mut os_ws), (p_idx, p_shell)| {
+                        let p_b = self.aux_diag_bounds[p_idx];
+                        let xp_max = aux_xp_max[p_idx];
+                        if xp_max < 1e-18 {
+                            return (local_grad, os_ws);
+                        }
+                        let p_off = p_shell.ao_offset;
+                        let p_comps = p_shell.components();
+                        let lp = p_shell.shell_type.angular_momentum() as usize;
+                        let atom_p = p_shell.atom_index;
 
-                    for i_idx in 0..n_primary_shells {
-                        let i_shell = &primary.shells[i_idx];
-                        let i_off = i_shell.ao_offset;
-                        let i_comps = i_shell.components();
+                        // Precompute normalized x_P * c_P per primitive once per aux shell.
+                        let mut p_prim_xcp: Vec<[f64; 15]> = Vec::with_capacity(p_shell.exponents.len());
+                        for (p_prim, &gamma_p) in p_shell.exponents.iter().enumerate() {
+                            let cp_raw = p_shell.coeffs[p_prim];
+                            let mut arr = [0.0f64; 15];
+                            for (p_fn, &p_lmn) in p_comps.iter().enumerate() {
+                                arr[p_fn] = x_vec[p_off + p_fn] * cp_raw * primitive_norm(gamma_p, p_lmn);
+                            }
+                            p_prim_xcp.push(arr);
+                        }
 
-                        for j_idx in 0..=i_idx {
-                            let q_ij = primary_bounds[i_idx * n_primary_shells + j_idx];
-                            if p_b * q_ij < 1e-12 {
+                        for meta in &contracted_metas {
+                            if p_b * meta.q_ij < 1e-12 || p_b * meta.q_ij * xp_max * meta.d_max < 1e-14 {
                                 continue;
                             }
-
-                            let j_shell = &primary.shells[j_idx];
-                            if p_shell.atom_index == i_shell.atom_index
-                                && i_shell.atom_index == j_shell.atom_index
-                            {
-                                // Single-center 3-center integral is translationally invariant.
+                            let _ = (meta.i_idx, meta.j_idx);
+                            let atom_i = meta.atom_i;
+                            let atom_j = meta.atom_j;
+                            if atom_p == atom_i && atom_i == atom_j {
                                 continue;
                             }
-                            let j_off = j_shell.ao_offset;
-                            let j_comps = j_shell.components();
-                            let deg = if i_idx == j_idx { 1.0 } else { 2.0 };
-                            let max_ab = (i_shell.shell_type.angular_momentum()
-                                + j_shell.shell_type.angular_momentum())
-                                as usize
-                                + 1;
+                            let max_ab_need = if atom_i == atom_j {
+                                meta.li_plus_lj
+                            } else {
+                                meta.li_plus_lj + 1
+                            };
 
-                            let mut grad_vrr_cache = Vec::new();
-                            for (p_prim, &gamma_p) in p_shell.exponents.iter().enumerate() {
-                                let cp_raw = p_shell.coeffs[p_prim];
-                                for (i_prim, prim_i) in i_shell.primitives.iter().enumerate() {
-                                    let alpha = prim_i.exponent;
-                                    for (j_prim, prim_j) in j_shell.primitives.iter().enumerate() {
-                                        let beta = prim_j.exponent;
-                                        let pair_cd = GaussianPair::new(
-                                            alpha,
-                                            i_shell.center,
-                                            beta,
-                                            j_shell.center,
-                                        );
-                                        let qd = [
-                                            pair_cd.pa[0] + pair_cd.ab[0],
-                                            pair_cd.pa[1] + pair_cd.ab[1],
-                                            pair_cd.pa[2] + pair_cd.ab[2],
-                                        ];
-                                        let pp = PrecomputedPrimPair3C {
-                                            q: pair_cd.gamma,
-                                            p_center: pair_cd.p,
-                                            qc: pair_cd.pa,
-                                            qd,
-                                            cd: pair_cd.ab,
-                                            two_pi25_kab_over_q: 2.0 * PI.powf(2.5) * pair_cd.kab
-                                                / pair_cd.gamma,
-                                            ci_norm: [1.0; 10],
-                                            cj_norm: [1.0; 10],
-                                        };
-                                        let mut data = Eri3CenterData::init_from_pair(
-                                            gamma_p,
-                                            p_shell.center,
-                                            &pp,
-                                            max_p,
-                                            max_ab,
-                                            &mut grad_vrr_cache,
-                                        );
-
-                                        for (p_fn, &p_lmn) in p_comps.iter().enumerate() {
-                                            let xp = x_vec[p_off + p_fn];
-                                            if xp.abs() < 1e-18 {
-                                                continue;
-                                            }
-                                            let cp = cp_raw * primitive_norm(gamma_p, p_lmn);
-                                            for (mu, &i_lmn) in i_comps.iter().enumerate() {
-                                                let ci = prim_i.coeff
-                                                    * i_shell.primitive_norm_for(i_prim, i_lmn);
-                                                for (nu, &j_lmn) in j_comps.iter().enumerate() {
-                                                    let d_mn =
-                                                        density.get(i_off + mu, j_off + nu);
-                                                    let cj = prim_j.coeff
-                                                        * j_shell.primitive_norm_for(j_prim, j_lmn);
-                                                    let w = deg * xp * d_mn * cp * ci * cj;
-                                                    if w.abs() < 1e-18 {
-                                                        continue;
-                                                    }
-
-                                                    for axis in 0..3 {
-                                                        let mut p_plus = p_lmn;
-                                                        p_plus[axis] += 1;
-                                                        let mut dp = 2.0
-                                                            * gamma_p
-                                                            * data.hrr_ket(p_plus, i_lmn, j_lmn);
-                                                        if p_lmn[axis] > 0 {
-                                                            let mut p_minus = p_lmn;
-                                                            p_minus[axis] -= 1;
-                                                            dp -= (p_lmn[axis] as f64)
-                                                                * data.hrr_ket(
-                                                                    p_minus, i_lmn, j_lmn,
-                                                                );
-                                                        }
-
-                                                        let mut i_plus = i_lmn;
-                                                        i_plus[axis] += 1;
-                                                        let mut di = 2.0
-                                                            * alpha
-                                                            * data.hrr_ket(p_lmn, i_plus, j_lmn);
-                                                        if i_lmn[axis] > 0 {
-                                                            let mut i_minus = i_lmn;
-                                                            i_minus[axis] -= 1;
-                                                            di -= (i_lmn[axis] as f64)
-                                                                * data.hrr_ket(
-                                                                    p_lmn, i_minus, j_lmn,
-                                                                );
-                                                        }
-
-                                                        let mut j_plus = j_lmn;
-                                                        j_plus[axis] += 1;
-                                                        let mut dj = 2.0
-                                                            * beta
-                                                            * data.hrr_ket(p_lmn, i_lmn, j_plus);
-                                                        if j_lmn[axis] > 0 {
-                                                            let mut j_minus = j_lmn;
-                                                            j_minus[axis] -= 1;
-                                                            dj -= (j_lmn[axis] as f64)
-                                                                * data.hrr_ket(
-                                                                    p_lmn, i_lmn, j_minus,
-                                                                );
-                                                        }
-
-                                                        local_grad[p_shell.atom_index][axis] +=
-                                                            w * dp;
-                                                        local_grad[i_shell.atom_index][axis] +=
-                                                            w * di;
-                                                        local_grad[j_shell.atom_index][axis] +=
-                                                            w * dj;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                            for (pp_norm, ket) in &meta.prims {
+                                for (p_prim, &gamma_p) in p_shell.exponents.iter().enumerate() {
+                                    contract_grad_3c_prim_os(
+                                        gamma_p,
+                                        p_shell.center,
+                                        p_comps,
+                                        lp,
+                                        &p_prim_xcp[p_prim],
+                                        pp_norm,
+                                        ket,
+                                        max_ab_need,
+                                        atom_p,
+                                        atom_i,
+                                        atom_j,
+                                        &mut os_ws,
+                                        &mut local_grad,
+                                    );
                                 }
                             }
                         }
-                    }
-                    local_grad
-                },
-            )
-            .reduce(
-                || vec![[0.0; 3]; n_atoms],
-                |mut a, b| {
-                    for idx in 0..n_atoms {
-                        for axis in 0..3 {
-                            a[idx][axis] += b[idx][axis];
+                        (local_grad, os_ws)
+                    },
+                )
+                .map(|(g, _)| g)
+                .reduce(
+                    || vec![[0.0; 3]; n_atoms],
+                    |mut a, b| {
+                        for idx in 0..n_atoms {
+                            for axis in 0..3 {
+                                a[idx][axis] += b[idx][axis];
+                            }
                         }
-                    }
-                    a
-                },
-            )
+                        a
+                    },
+                )
         };
 
         // 4. 2-center metric derivative contribution: -1/2 sum_{P,Q} x_P x_Q d(P|Q)/dR (parallelized on CPU)
@@ -3758,5 +5518,62 @@ mod tests {
             max_g_err < 1e-6,
             "Spherical AutoAux diffuse RI-J analytical gradient vs FD mismatch: {max_g_err:.3e}"
         );
+    }
+
+    #[test]
+    fn test_hermite_rij_direct_matches_cached_coulomb() {
+        let mol = Molecule::new(
+            vec![
+                Atom::from_bohr("O", [0.0, 0.0, 0.1173]).unwrap(),
+                Atom::from_bohr("H", [0.0, 1.4309, -0.8867]).unwrap(),
+                Atom::from_bohr("H", [0.0, -1.4309, -0.8867]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        for basis_name in ["6-31g(d,p)", "6-311+g(d,p)", "def2-tzvp"] {
+            let bs = BasisSet::from_name(basis_name, &mol).unwrap();
+            let n = bs.n_ao;
+            let mut p = Matrix2D::zeros(n, n);
+            for i in 0..n {
+                p.set(i, i, 0.12 + 0.01 * ((i % 3) as f64));
+                if i + 2 < n {
+                    p.set(i, i + 2, 0.03);
+                    p.set(i + 2, i, 0.03);
+                }
+            }
+            let cached_rij = RiJEngine::new(&mol, &bs).unwrap();
+            assert!(cached_rij.has_cached_tensor());
+            let j_ref = cached_rij.build_coulomb(&bs, &p);
+            let j_batch = cached_rij.build_coulomb_batch(&bs, &[p.clone(), p.clone()]);
+            let batch_err = j_batch[1]
+                .data
+                .iter()
+                .zip(j_ref.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                batch_err < 1e-12,
+                "{basis_name} batch vs single max_err={batch_err:.3e}"
+            );
+
+            let mut uncached_rij = RiJEngine::new(&mol, &bs).unwrap();
+            uncached_rij.cached_b = None;
+            uncached_rij.packed_b = None;
+            uncached_rij.gpu_streamer = None;
+            assert!(!uncached_rij.has_cached_tensor());
+            let j_direct = uncached_rij.build_coulomb(&bs, &p);
+
+            let max_err = j_ref
+                .data
+                .iter()
+                .zip(j_direct.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_err < 1e-11,
+                "{basis_name} Hermite RI-J direct vs cached max_err={max_err:.3e}"
+            );
+        }
     }
 }
