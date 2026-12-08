@@ -130,7 +130,9 @@ fn p0_02_invalid_arguments_and_combinations_fail_cleanly() {
         ("solvent_without_solv", &["--task", "energy", "--solvent", "water"]),
         ("bad_solvent_name", &["--task", "energy", "--solv", "pcm", "--solvent", "kryptonite"]),
         ("solv_on_freq", &["--task", "freq", "--solv", "pcm", "--solvent", "water"]),
-        ("solv_on_tddft", &["--task", "tddft", "--solv", "pcm", "--solvent", "water"]),
+        ("solv_eq_without_solv", &["--task", "tddft", "--solv-eq"]),
+        ("solv_eq_on_energy", &["--task", "energy", "--solv", "pcm", "--solvent", "water", "--solv-eq"]),
+        ("solv_uhf_tddft", &["--task", "tddft", "--method", "uhf", "--solv", "pcm", "--solvent", "water"]),
         ("zero_max_iter", &["--task", "energy", "--max-iter", "0"]),
         ("zero_nstates", &["--task", "tddft", "--nstates", "0"]),
         ("resume_on_energy", &["--task", "energy", "--resume", "dummy.json"]),
@@ -331,6 +333,59 @@ fn open_03_cli_scrf_solvation_decomposition_contracts() {
         }
         assert!((dg - (elec + cds)).abs() < 1e-9, "{model}: dG != elec + cds");
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m4_cli_lrpcm_and_smd_tddft_contracts() {
+    let dir = temp_dir("solv_lrpcm_tddft");
+    let xyz = write_water_xyz(&dir, "h2o.xyz", 0.96);
+
+    let out_gas = dir.join("gas.json");
+    let out_neq = dir.join("iefpcm_neq.json");
+    let out_eq = dir.join("iefpcm_eq.json");
+    let out_smd_w = dir.join("smd_water.json");
+    let out_smd = dir.join("smd_chcl3.json");
+
+    let run_td = |extra: &[&str], out: &Path| {
+        let st = Command::new(cli_bin())
+            .arg(xyz.to_str().unwrap())
+            .args([
+                "--task", "tddft", "--method", "rks", "--xc", "b3lyp",
+                "--basis", "6-31g(d)", "--grid", "coarse", "--direct",
+                "--td-mode", "lr", "--spin", "singlet", "--nstates", "2",
+                "--threads", "2", "--json", "--out", out.to_str().unwrap(),
+            ])
+            .args(extra)
+            .status()
+            .unwrap();
+        assert!(st.success(), "CLI solvated TD-DFT failed for {extra:?}");
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(out).unwrap()).unwrap()
+    };
+
+    let j_gas = run_td(&[], &out_gas);
+    let j_neq = run_td(&["--solv", "iefpcm", "--solvent", "water"], &out_neq);
+    let j_eq = run_td(&["--solv", "iefpcm", "--solvent", "water", "--solv-eq"], &out_eq);
+    let j_smd_w = run_td(&["--solv", "smd", "--solvent", "water"], &out_smd_w);
+    let j_smd = run_td(&["--solv", "smd", "--solvent", "chloroform"], &out_smd);
+
+    assert_eq!(j_neq["status"], "converged");
+    assert_eq!(j_neq["task_settings"]["solvation"], "lr_pcm");
+    assert_eq!(j_neq["task_settings"]["response_mode"], "non_equilibrium");
+    assert_eq!(j_eq["task_settings"]["response_mode"], "equilibrium");
+    assert!(j_eq["task_settings"]["response_epsilon"].as_f64().unwrap() > 70.0);
+    assert!(j_neq["task_settings"]["response_epsilon"].as_f64().unwrap() < 2.0);
+    assert!(j_smd_w["task_settings"]["cds_kcal_mol"].as_f64().unwrap().abs() > 0.1);
+    assert!(j_smd["task_settings"]["cds_kcal_mol"].as_f64().is_some());
+
+    let e_gas = j_gas["excited_states"][0]["energy_ev"].as_f64().unwrap();
+    let e_neq = j_neq["excited_states"][0]["energy_ev"].as_f64().unwrap();
+    let e_eq = j_eq["excited_states"][0]["energy_ev"].as_f64().unwrap();
+    let e_smd = j_smd["excited_states"][0]["energy_ev"].as_f64().unwrap();
+    assert!((e_neq - e_gas).abs() > 1e-2, "Water LR-PCM must shift H2O S1 vs gas");
+    assert!((e_eq - e_neq).abs() > 1e-4, "Equilibrium vs non-equilibrium must differ");
+    assert!((e_smd - e_gas).abs() > 1e-3, "Chloroform SMD LR-PCM must shift H2O S1 vs gas");
 
     let _ = fs::remove_dir_all(&dir);
 }

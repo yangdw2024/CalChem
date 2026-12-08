@@ -8,6 +8,7 @@ use calchem_tensor::Matrix2D;
 use rayon::prelude::*;
 
 use crate::cavity::MolecularCavity;
+use crate::matrix::BoundaryMatrix;
 
 /// Precomputed cavity potential operator engine.
 ///
@@ -201,6 +202,103 @@ impl CavityPotentialEngine {
             rows: n_ao,
             cols: n_ao,
             data: v_rf_data,
+        }
+    }
+
+    /// Evaluates batched linear-response reaction-field matrices $V^{\text{RF}}[D_{\text{sym}}]$
+    /// for traceless symmetric transition densities (`solute_net_charge = None`).
+    pub fn contract_lr_response_batch(
+        &self,
+        response_boundary: &BoundaryMatrix,
+        matrix_scale: f64,
+        d_sym_list: &[Matrix2D],
+    ) -> Vec<Matrix2D> {
+        if d_sym_list.is_empty() {
+            return Vec::new();
+        }
+        let n_ao = self.n_ao;
+        let n_tess = self.n_tesserae;
+        let n2 = n_ao * n_ao;
+
+        let eval_one = |d_sym: &Matrix2D| -> Matrix2D {
+            assert_eq!(d_sym.rows, n_ao, "LR-PCM transition density rows mismatch");
+            assert_eq!(d_sym.cols, n_ao, "LR-PCM transition density cols mismatch");
+            if matrix_scale.abs() < 1e-18 {
+                return Matrix2D::zeros(n_ao, n_ao);
+            }
+            let delta_v: Vec<f64> = if d_sym_list.len() == 1 && n_tess >= 64 {
+                (0..n_tess)
+                    .into_par_iter()
+                    .map(|k| {
+                        let offset = k * n2;
+                        let blk = &self.v_tessera_ao[offset..(offset + n2)];
+                        let mut sum = 0.0f64;
+                        for i in 0..n2 {
+                            sum += d_sym.data[i] * blk[i];
+                        }
+                        -sum
+                    })
+                    .collect()
+            } else {
+                let mut dv = vec![0.0f64; n_tess];
+                for k in 0..n_tess {
+                    let offset = k * n2;
+                    let blk = &self.v_tessera_ao[offset..(offset + n2)];
+                    let mut sum = 0.0f64;
+                    for i in 0..n2 {
+                        sum += d_sym.data[i] * blk[i];
+                    }
+                    dv[k] = -sum;
+                }
+                dv
+            };
+
+            let delta_q = response_boundary
+                .solve_surface_charges_with_gauss(&delta_v, matrix_scale, matrix_scale, None)
+                .expect("LR-PCM boundary dimensions must match cavity tesserae");
+
+            if d_sym_list.len() == 1 && n_tess >= 64 {
+                let threads = rayon::current_num_threads().max(1);
+                let chunk_sz = n_tess.div_ceil(threads).max(16);
+                let partials: Vec<Vec<f64>> = (0..n_tess)
+                    .into_par_iter()
+                    .step_by(chunk_sz)
+                    .map(|start| {
+                        let end = (start + chunk_sz).min(n_tess);
+                        let mut local = vec![0.0f64; n2];
+                        for k in start..end {
+                            let q_k = delta_q[k];
+                            if q_k.abs() < 1e-18 {
+                                continue;
+                            }
+                            let blk = &self.v_tessera_ao[(k * n2)..((k + 1) * n2)];
+                            for i in 0..n2 {
+                                local[i] -= q_k * blk[i];
+                            }
+                        }
+                        local
+                    })
+                    .collect();
+                let mut out = vec![0.0f64; n2];
+                for part in partials {
+                    for i in 0..n2 {
+                        out[i] += part[i];
+                    }
+                }
+                Matrix2D {
+                    rows: n_ao,
+                    cols: n_ao,
+                    data: out,
+                }
+            } else {
+                self.compute_reaction_field_matrix(&delta_q)
+            }
+        };
+
+        if d_sym_list.len() == 1 {
+            vec![eval_one(&d_sym_list[0])]
+        } else {
+            d_sym_list.par_iter().map(eval_one).collect()
         }
     }
 }

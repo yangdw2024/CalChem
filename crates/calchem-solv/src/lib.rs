@@ -14,6 +14,7 @@ pub mod potential;
 pub mod scrf;
 pub mod smd;
 pub mod solvent;
+pub mod tddft;
 
 pub use cavity::{
     bondi_vdw_radius, smd_intrinsic_radius, CavityLebedevOrder, CavityOptions, CavityRadiiMode,
@@ -32,3 +33,4 @@ pub use scrf::{
 };
 pub use smd::compute_smd_cds_energy;
 pub use solvent::{SmdDescriptors, Solvent, SolventModel};
+pub use tddft::{run_scrf_tddft, LrPcmKernel, SolvatedTddftResult, SolvationResponseMode};

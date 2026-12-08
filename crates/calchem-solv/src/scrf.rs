@@ -98,6 +98,7 @@ pub(crate) enum ReactionFieldSolver {
     },
     Onsager {
         cavity_area_a2: f64,
+        a0_bohr: f64,
         g_factor: f64,
         dip_x: Matrix2D,
         dip_y: Matrix2D,
@@ -174,6 +175,7 @@ impl ReactionFieldSolver {
             let cavity_area_a2 = 4.0 * std::f64::consts::PI * a0_ang * a0_ang;
             return Ok(Self::Onsager {
                 cavity_area_a2,
+                a0_bohr,
                 g_factor,
                 dip_x,
                 dip_y,
@@ -281,6 +283,83 @@ impl ReactionFieldSolver {
             Self::Onsager { cavity_area_a2, .. } => (*cavity_area_a2, Vec::new()),
         }
     }
+
+    pub(crate) fn into_lr_pcm_kernel(
+        self,
+        opts: &SolvationOptions,
+        response_mode: crate::tddft::SolvationResponseMode,
+    ) -> Result<(crate::tddft::LrPcmKernel, f64), CalcError> {
+        let n_ref = opts.solvent.refractive_index;
+        if !n_ref.is_finite() || n_ref < 1.0 {
+            return Err(CalcError::InvalidMolecule(format!(
+                "Solvent refractive_index must be finite and >= 1.0, got {n_ref}"
+            )));
+        }
+        let eps_resp = match response_mode {
+            crate::tddft::SolvationResponseMode::NonEquilibrium => n_ref * n_ref,
+            crate::tddft::SolvationResponseMode::Equilibrium => opts.solvent.epsilon,
+        };
+        match self {
+            Self::Boundary {
+                cavity,
+                boundary_matrix,
+                potential_engine,
+                f_eps_scale,
+                ..
+            } => {
+                let (response_boundary, matrix_scale) = match (response_mode, opts.model) {
+                    (crate::tddft::SolvationResponseMode::Equilibrium, _) => {
+                        (boundary_matrix, f_eps_scale)
+                    }
+                    (
+                        crate::tddft::SolvationResponseMode::NonEquilibrium,
+                        SolventModel::IefPcm | SolventModel::Smd,
+                    ) => (
+                        BoundaryMatrix::build_for_model(&cavity, opts.model, eps_resp)?,
+                        1.0,
+                    ),
+                    (crate::tddft::SolvationResponseMode::NonEquilibrium, _) => (
+                        boundary_matrix,
+                        opts.model.dielectric_factor(eps_resp),
+                    ),
+                };
+                let n_ao = potential_engine.n_ao;
+                Ok((
+                    crate::tddft::LrPcmKernel::Boundary {
+                        n_ao,
+                        response_boundary,
+                        potential_engine,
+                        matrix_scale,
+                    },
+                    eps_resp,
+                ))
+            }
+            Self::Onsager {
+                a0_bohr,
+                dip_x,
+                dip_y,
+                dip_z,
+                ..
+            } => {
+                let n_ao = dip_x.rows;
+                let g_resp = if (eps_resp - 1.0).abs() < 1e-12 {
+                    0.0
+                } else {
+                    2.0 * (eps_resp - 1.0) / ((2.0 * eps_resp + 1.0) * a0_bohr.powi(3))
+                };
+                Ok((
+                    crate::tddft::LrPcmKernel::Onsager {
+                        n_ao,
+                        g_resp,
+                        dip_x,
+                        dip_y,
+                        dip_z,
+                    },
+                    eps_resp,
+                ))
+            }
+        }
+    }
 }
 
 pub(crate) fn compute_cds_energy(
@@ -383,6 +462,19 @@ pub fn run_scrf_rhf(
     opts: &SolvationOptions,
 ) -> Result<SolvationResult, CalcError> {
     opts.model.validate_native()?;
+    let rf = ReactionFieldSolver::build(mol, basis, opts)?;
+    run_scrf_rhf_inner(mol, basis, scf_opts, opts, &rf, true)
+}
+
+pub(crate) fn run_scrf_rhf_inner(
+    mol: &Molecule,
+    basis: &BasisSet,
+    scf_opts: &ScfOptions,
+    opts: &SolvationOptions,
+    rf: &ReactionFieldSolver,
+    compute_gas: bool,
+) -> Result<SolvationResult, CalcError> {
+    opts.model.validate_native()?;
     let use_direct = should_use_direct(basis, scf_opts);
     if use_direct {
         validate_direct_resources_and_options(basis, scf_opts)?;
@@ -411,9 +503,6 @@ pub fn run_scrf_rhf(
         scf_opts.jfit_basis,
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
-
-    // 2. Reaction field solver setup (C-PCM / COSMO / IEF-PCM / SMD / Onsager)
-    let rf = ReactionFieldSolver::build(mol, basis, opts)?;
 
     // 3. Orthogonalizer (Cartesian symmetric, spherical 5D/7F, or canonical with lindep removal)
     let (x, xt, lindep_dropped_modes) =
@@ -558,7 +647,7 @@ pub fn run_scrf_rhf(
     // 1 clean full tight_base rebuild at the converged density `p`, with commutator/density verification.
     let fp_density_tol = scf_opts.conv_density;
     let fp_comm_tol = (scf_opts.conv_density * 100.0).max(1e-6);
-    let build_rhf_scrf_fock = |p_cur: &Matrix2D| -> Result<(Vec<f64>, Matrix2D, f64), CalcError> {
+    let build_rhf_scrf_fock = |p_cur: &Matrix2D| -> Result<(Vec<f64>, Matrix2D, f64, f64), CalcError> {
         let (e_solv_elec, v_rf, q) = rf.reaction_field(p_cur)?;
         let g_2e = fock_builder.build_2e_with_thresh(basis, p_cur, 1.0, None, acc.tight_base());
         let mut f_0 = Matrix2D::zeros(n, n);
@@ -569,13 +658,13 @@ pub fn run_scrf_rhf(
             f.data[i] = f0_val + v_rf.data[i];
         }
         let e_tot = compute_electronic_energy_rhf(p_cur, &h_core, &f_0) + e_nuc + e_solv_elec;
-        Ok((q, f, e_tot))
+        Ok((q, f, e_tot, e_solv_elec))
     };
     let comm_mat = |f_cur: &Matrix2D, p_cur: &Matrix2D| -> Matrix2D {
         calchem_scf::scf_commutator(f_cur, p_cur, &s, &x, &xt)
     };
 
-    let (mut q_converged, mut final_fock, mut e_final) = build_rhf_scrf_fock(&p)?;
+    let (mut q_converged, mut final_fock, mut e_final, mut e_solv_elec_final) = build_rhf_scrf_fock(&p)?;
     let comm_0 = comm_mat(&final_fock, &p);
     let comm_norm_0 = frobenius_norm(&comm_0);
     let (mut final_evals, mut final_coeffs, p_cand) = diagonalize_fock_rhf(&final_fock, &x, &xt, n_occ)?;
@@ -587,10 +676,11 @@ pub fn run_scrf_rhf(
                 .map_err(|e| CalcError::Internal(format!("SCRF DIIS disk spill I/O error: {e}")))?;
         }
         p = p_cand;
-        let (q1, f1, e1) = build_rhf_scrf_fock(&p)?;
+        let (q1, f1, e1, es1) = build_rhf_scrf_fock(&p)?;
         q_converged = q1;
         final_fock = f1;
         e_final = e1;
+        e_solv_elec_final = es1;
         for fp_step in 1..25 {
             let comm = comm_mat(&final_fock, &p);
             let comm_norm = frobenius_norm(&comm);
@@ -620,10 +710,11 @@ pub fn run_scrf_rhf(
             p = p_new;
             final_evals = e_new;
             final_coeffs = c_new;
-            let (qn, fn_mat, en) = build_rhf_scrf_fock(&p)?;
+            let (qn, fn_mat, en, esn) = build_rhf_scrf_fock(&p)?;
             q_converged = qn;
             final_fock = fn_mat;
             e_final = en;
+            e_solv_elec_final = esn;
             let norm_cur = frobenius_norm(&comm_mat(&final_fock, &p));
             if diff < fp_density_tol && norm_cur <= fp_comm_tol {
                 let (ee, ce, pe) = diagonalize_fock_rhf(&final_fock, &x, &xt, n_occ)?;
@@ -631,10 +722,11 @@ pub fn run_scrf_rhf(
                     final_evals = ee;
                     final_coeffs = ce;
                     p = pe;
-                    let (qe, fe, e_ex) = build_rhf_scrf_fock(&p)?;
+                    let (qe, fe, e_ex, ese) = build_rhf_scrf_fock(&p)?;
                     q_converged = qe;
                     final_fock = fe;
                     e_final = e_ex;
+                    e_solv_elec_final = ese;
                     if frobenius_norm(&comm_mat(&final_fock, &p)) <= fp_comm_tol {
                         break;
                     }
@@ -657,8 +749,13 @@ pub fn run_scrf_rhf(
         compute_cds_energy(mol, opts, cav_area_a2);
 
     let solvated_energy = e_prev + cds_hartree;
-    let gas_energy = calchem_scf::rhf(mol, basis, scf_opts)?.total_energy_hartree;
-    let delta_g_solv_hartree = solvated_energy - gas_energy;
+    let (gas_energy, delta_g_solv_hartree, delta_g_elec_kcal_mol) = if compute_gas {
+        let gas_e = calchem_scf::rhf(mol, basis, scf_opts)?.total_energy_hartree;
+        let dg = solvated_energy - gas_e;
+        (gas_e, dg, (dg - cds_hartree) * HARTREE_TO_KCAL_MOL)
+    } else {
+        (0.0, 0.0, e_solv_elec_final * HARTREE_TO_KCAL_MOL)
+    };
     let (gpu_k, gpu_fb, rij_trunc) = fock_builder.telemetry();
 
     let diag = ScfDiagnostics {
@@ -708,7 +805,7 @@ pub fn run_scrf_rhf(
         gas_energy,
         delta_g_solv: delta_g_solv_hartree,
         delta_g_solv_kcal_mol: delta_g_solv_hartree * HARTREE_TO_KCAL_MOL,
-        delta_g_elec_kcal_mol: (delta_g_solv_hartree - cds_hartree) * HARTREE_TO_KCAL_MOL,
+        delta_g_elec_kcal_mol,
         delta_g_cds_kcal_mol: cds_kcal_mol,
         cavity_surface_area_angstrom2: reported_area_a2,
         total_surface_charge: total_q,
@@ -739,6 +836,24 @@ pub fn run_scrf_rks_with_grid(
     opts: &SolvationOptions,
     xc: XcFunctional,
     grid_level: GridLevel,
+) -> Result<SolvationResult, CalcError> {
+    opts.model.validate_native()?;
+    xc.validate_native()?;
+    let grid = MolecularGrid::build_for_basis(mol, basis, grid_level);
+    let rf = ReactionFieldSolver::build(mol, basis, opts)?;
+    run_scrf_rks_inner(mol, basis, scf_opts, opts, xc, &grid, &rf, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_scrf_rks_inner(
+    mol: &Molecule,
+    basis: &BasisSet,
+    scf_opts: &ScfOptions,
+    opts: &SolvationOptions,
+    xc: XcFunctional,
+    grid: &MolecularGrid,
+    rf: &ReactionFieldSolver,
+    compute_gas: bool,
 ) -> Result<SolvationResult, CalcError> {
     opts.model.validate_native()?;
     let use_direct = should_use_direct(basis, scf_opts);
@@ -774,10 +889,7 @@ pub fn run_scrf_rks_with_grid(
     } else {
         0.0
     };
-    let grid = MolecularGrid::build_for_basis(mol, basis, grid_level);
-    let vxc_engine = RksVxcEngine::new_with_gpu(basis, &grid, scf_opts.use_gpu);
-
-    let rf = ReactionFieldSolver::build(mol, basis, opts)?;
+    let vxc_engine = RksVxcEngine::new_with_gpu(basis, grid, scf_opts.use_gpu);
 
     let (x, xt, lindep_dropped_modes) =
         calchem_scf::build_orthogonalizer(basis, &s, scf_opts.spherical, scf_opts.lindep_thresh)?;
@@ -823,7 +935,7 @@ pub fn run_scrf_rks_with_grid(
             last_rms_d,
             prev_diis_err,
         );
-        let (e_xc, v_xc) = vxc_engine.evaluate(basis, &grid, xc, &p);
+        let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, &p);
 
         let mut f = Matrix2D::zeros(n, n);
         for i in 0..n * n {
@@ -925,7 +1037,7 @@ pub fn run_scrf_rks_with_grid(
     // 1 clean full tight_base rebuild at the converged density `p`, with commutator/density verification.
     let fp_density_tol = scf_opts.conv_density;
     let fp_comm_tol = (scf_opts.conv_density * 100.0).max(1e-6);
-    let build_rks_scrf_fock = |p_cur: &Matrix2D| -> Result<(Vec<f64>, Matrix2D, f64), CalcError> {
+    let build_rks_scrf_fock = |p_cur: &Matrix2D| -> Result<(Vec<f64>, Matrix2D, f64, f64), CalcError> {
         let (e_solv_elec, v_rf, q) = rf.reaction_field(p_cur)?;
         let g_2e = fock_builder.build_2e_with_thresh(
             basis,
@@ -934,7 +1046,7 @@ pub fn run_scrf_rks_with_grid(
             xc.range_separated_params(),
             acc.tight_base(),
         );
-        let (e_xc, v_xc) = vxc_engine.evaluate(basis, &grid, xc, p_cur);
+        let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, p_cur);
         let mut f = Matrix2D::zeros(n, n);
         let mut e_1e_2e = 0.0;
         for i in 0..n * n {
@@ -942,13 +1054,13 @@ pub fn run_scrf_rks_with_grid(
             e_1e_2e += p_cur.data[i] * (h_core.data[i] + 0.5 * g_2e.data[i]);
         }
         let e_tot = e_1e_2e + e_xc + e_nuc + e_disp + e_solv_elec;
-        Ok((q, f, e_tot))
+        Ok((q, f, e_tot, e_solv_elec))
     };
     let comm_mat = |f_cur: &Matrix2D, p_cur: &Matrix2D| -> Matrix2D {
         calchem_scf::scf_commutator(f_cur, p_cur, &s, &x, &xt)
     };
 
-    let (mut q_converged, mut final_fock, mut e_final) = build_rks_scrf_fock(&p)?;
+    let (mut q_converged, mut final_fock, mut e_final, mut e_solv_elec_final) = build_rks_scrf_fock(&p)?;
     let comm_0 = comm_mat(&final_fock, &p);
     let comm_norm_0 = frobenius_norm(&comm_0);
     let (mut final_evals, mut final_coeffs, p_cand) = diagonalize_fock_rhf(&final_fock, &x, &xt, n_occ)?;
@@ -960,10 +1072,11 @@ pub fn run_scrf_rks_with_grid(
                 .map_err(|e| CalcError::Internal(format!("SCRF DIIS disk spill I/O error: {e}")))?;
         }
         p = p_cand;
-        let (q1, f1, e1) = build_rks_scrf_fock(&p)?;
+        let (q1, f1, e1, es1) = build_rks_scrf_fock(&p)?;
         q_converged = q1;
         final_fock = f1;
         e_final = e1;
+        e_solv_elec_final = es1;
         for fp_step in 1..25 {
             let comm = comm_mat(&final_fock, &p);
             let comm_norm = frobenius_norm(&comm);
@@ -993,10 +1106,11 @@ pub fn run_scrf_rks_with_grid(
             p = p_new;
             final_evals = e_new;
             final_coeffs = c_new;
-            let (qn, fn_mat, en) = build_rks_scrf_fock(&p)?;
+            let (qn, fn_mat, en, esn) = build_rks_scrf_fock(&p)?;
             q_converged = qn;
             final_fock = fn_mat;
             e_final = en;
+            e_solv_elec_final = esn;
             let norm_cur = frobenius_norm(&comm_mat(&final_fock, &p));
             if diff < fp_density_tol && norm_cur <= fp_comm_tol {
                 let (ee, ce, pe) = diagonalize_fock_rhf(&final_fock, &x, &xt, n_occ)?;
@@ -1004,10 +1118,11 @@ pub fn run_scrf_rks_with_grid(
                     final_evals = ee;
                     final_coeffs = ce;
                     p = pe;
-                    let (qe, fe, e_ex) = build_rks_scrf_fock(&p)?;
+                    let (qe, fe, e_ex, ese) = build_rks_scrf_fock(&p)?;
                     q_converged = qe;
                     final_fock = fe;
                     e_final = e_ex;
+                    e_solv_elec_final = ese;
                     if frobenius_norm(&comm_mat(&final_fock, &p)) <= fp_comm_tol {
                         break;
                     }
@@ -1030,9 +1145,14 @@ pub fn run_scrf_rks_with_grid(
         compute_cds_energy(mol, opts, cav_area_a2);
 
     let solvated_energy = e_prev + cds_hartree;
-    let gas_energy =
-        calchem_scf::rks_with_grid(mol, basis, xc, &grid, scf_opts)?.total_energy_hartree;
-    let delta_g_solv_hartree = solvated_energy - gas_energy;
+    let (gas_energy, delta_g_solv_hartree, delta_g_elec_kcal_mol) = if compute_gas {
+        let gas_e =
+            calchem_scf::rks_with_grid(mol, basis, xc, grid, scf_opts)?.total_energy_hartree;
+        let dg = solvated_energy - gas_e;
+        (gas_e, dg, (dg - cds_hartree) * HARTREE_TO_KCAL_MOL)
+    } else {
+        (0.0, 0.0, e_solv_elec_final * HARTREE_TO_KCAL_MOL)
+    };
     let (f_gpu_k, f_gpu_fb, rij_trunc) = fock_builder.telemetry();
     let (vxc_gpu_k, vxc_gpu_fb) = vxc_engine.telemetry();
     let gpu_k = f_gpu_k + vxc_gpu_k;
@@ -1085,7 +1205,7 @@ pub fn run_scrf_rks_with_grid(
         gas_energy,
         delta_g_solv: delta_g_solv_hartree,
         delta_g_solv_kcal_mol: delta_g_solv_hartree * HARTREE_TO_KCAL_MOL,
-        delta_g_elec_kcal_mol: (delta_g_solv_hartree - cds_hartree) * HARTREE_TO_KCAL_MOL,
+        delta_g_elec_kcal_mol,
         delta_g_cds_kcal_mol: cds_kcal_mol,
         cavity_surface_area_angstrom2: reported_area_a2,
         total_surface_charge: total_q,

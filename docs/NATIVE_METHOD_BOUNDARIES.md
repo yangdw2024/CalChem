@@ -64,7 +64,16 @@ This document records the exact verified scope, approximations, defaults, and kn
 
 - Native `calchem-tddft` supports closed-shell `RHF` / `RKS` (`B3LYP`, `PBE0`, `CAM-B3LYP`, `wB97X-D`) in both TDA and Full-LR (RPA) for `singlet`, `triplet`, or `both`, on CPU and CUDA GPU (`--gpu`).
 - Matches G16 `S1..S5` within `0.000233 eV` on Caffeine, `0.000085 eV` on `IC2F`, and `<= 0.0004 eV` on `C2H3F` (`B3LYP/6-31G(d)` Full-LR against G16 `td(nstates=10)`, resolving the earlier `nstates=3` root-missing discrepancy).
-- RI-J references, unrestricted (`UHF`/`UKS`) references, solvated LR-PCM TD-DFT, and excited-state nuclear gradients remain cleanly rejected before execution.
+- **Solution-phase LR-PCM / SMD TD-DFT (`calchem-solv::run_scrf_tddft`, `--task tddft --solv <cpcm|iefpcm|pcm|smd> --solvent <name> [--solv-eq]`)**:
+  - Implements closed-shell linear-response continuum solvation for `C-PCM`, `COSMO`, `IEF-PCM`, `SMD`, and `Onsager` atop the converged ground-state SCRF wavefunction.
+  - Defaults to **non-equilibrium** optical dielectric response ($\varepsilon_{\text{resp}} = \varepsilon_\infty = n^2$, matching G16 `td scrf=...`); passing `--solv-eq` (or `SolvationResponseMode::Equilibrium`) uses full static $\varepsilon_{\text{resp}} = \varepsilon_0$ (matching G16 `td(...,eqsolv)`). Dynamic reaction-field coupling enters singlet TDA (`+2 V_RF_resp[D_sym]`) and singlet RPA $(A+B)$ (`+4 V_RF_resp[D_sym]`) without charge renormalization (`solute_net_charge = None`), and vanishes identically on spin-flipped triplet manifolds.
+  - **Measured parity vs same-machine Gaussian 16 8T (`td scrf=(iefpcm/smd)`)**:
+    - `H2O` (`B3LYP/6-31+G(d,p)`, `UltraFine`, `nstates=5`, Water): `SMD non-eq` `S1 = 8.5668 vs 8.5583 eV` (`+0.0085 eV`, `f = 0.1149 vs 0.1143`); `IEF-PCM non-eq` `+0.0583 eV` (`8.3719 vs 8.3136 eV`); `IEF-PCM eq` `+0.0404 eV` (`8.2233 vs 8.1829 eV`).
+    - `CH3CN` (`B3LYP/6-31+G(d,p)`, `UltraFine`, `nstates=5`): Water `SMD non-eq` `S1 = 7.9419 vs 7.9401 eV` (`+0.0018 eV`, bright state `r4` `+0.0035 eV`, `df = +0.0003`); Acetonitrile `SMD non-eq` `7.9401 vs 7.9384 eV` (`+0.0017 eV`, `r4` `+0.0036 eV`); Water/Acetonitrile `IEF-PCM non-eq` `+0.0129 / +0.0127 eV`.
+    - `C4H4S` (`B3LYP/6-31+G(d,p)`, `UltraFine`, `nstates=5` vs G16 `nstates=10`): Chloroform `SMD non-eq` `S1 = 5.6464 vs 5.6579 eV` (`-0.0115 eV`, `f = 0.1522 vs 0.1493`); Water `SMD non-eq` `5.6713 vs 5.6818 eV` (`-0.0105 eV`, `f = 0.1422 vs 0.1399`); Chloroform `IEF-PCM non-eq / eq` `-0.0130 / -0.0228 eV`; Water `IEF-PCM non-eq / eq` `-0.0108 / -0.0330 eV`.
+    - `1_DNTT` (`36 atoms`, `B3LYP/6-31G(d,p)`, `Fine`, `nstates=3` vs G16 `nstates=5`, `--direct --gpu 8T`, Chloroform): `SMD non-eq` `S1 = 3.0236 vs 3.0225 eV` (`+0.0011 eV`, `f = 0.3549 vs 0.3550`, `df = -0.0001`, solvatochromic red shift `-0.0215 vs -0.0227 eV`, `173.75 s` vs G16 `146.47 s`, `fb = 0`); `IEF-PCM non-eq` `3.0250 vs 3.0236 eV` (`+0.0014 eV`, `f = 0.3398 vs 0.3299`, `174.16 s` vs G16 `150.06 s`, `fb = 0`).
+  - Note: `SMD` shares exact intrinsic Coulomb cavity radii with G16 (`S1` error `<= 0.0115 eV` across all systems), whereas `IEF-PCM` differs slightly from G16 due to `Bondi (alpha = 1.20)` vs G16 default `UFF (alpha = 1.10)` cavity radii (`<= 0.058 eV` on polar `H2O`, `<= 0.0014 eV` on `1_DNTT`). Note also that state-specific (cLR / VEM) excited-state solvation is not implemented; LR-PCM is linear-response only.
+- RI-J references, unrestricted (`UHF`/`UKS`) references, and excited-state nuclear gradients remain cleanly rejected before execution.
 
 ---
 
@@ -73,7 +82,7 @@ This document records the exact verified scope, approximations, defaults, and kn
 - **Models**: `C-PCM`, `COSMO`, `IEF-PCM` (smooth $C^2$ SwiG / York-Karplus spherical-Gaussian regularized cavity), `SMD` (`IEF-PCM` on `SmdIntrinsic` radii + parameterized Minnesota SMD-CDS), and `Onsager`.
 - **Analytical Solvation Gradients**:
   - `calchem_solv::compute_pcm_gradient_analytic` implements exact analytical nuclear gradients for `C-PCM`, `COSMO`, `IEF-PCM`, and `SMD` (nuclear-tessera, electronic-tessera via translational invariance, SwiG boundary operator / IEF-PCM adjoint derivative, and exact analytical SMD-CDS SASA + `COT(i,j)` derivatives), verified to `<= 5.6e-11 Eh/Bohr` (fixed density) and `<= 9.4e-9 Eh/Bohr` (full relaxed SCRF surface) against central finite differences.
-  - CLI `--solv <cpcm|iefpcm|pcm|smd>` supports `--task energy`, `--task grad`, and `--task opt`. Solvated `--task freq` and `--task tddft` remain cleanly rejected until solvent Hessian and LR-PCM response are implemented.
+  - CLI `--solv <cpcm|iefpcm|pcm|smd>` supports `--task energy`, `--task grad`, `--task opt`, and closed-shell `--task tddft` (with optional `--solv-eq` for static $\varepsilon_0$ response). Solvated `--task freq` remains cleanly rejected until a solvent Hessian is implemented.
 - **Defaults & known edge cases**: `C-PCM`, `IEF-PCM`, and `COSMO` default to `Bondi (alpha = 1.20)`, `include_cds = false`, `renormalize_charge = false` (whereas G16 defaults to `UFF alpha = 1.10`). Known edge case: `ethanol` in `DMSO` under `SMD` yields `dG_CDS = -0.030` vs G16 `+0.140 kcal/mol`.
 
 ---

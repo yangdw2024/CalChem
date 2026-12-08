@@ -546,6 +546,28 @@ pub fn run_tddft_from_scf_with_grid(
     xc_and_grid: Option<(XcFunctional, &MolecularGrid)>,
     opts: &TddftOptions,
 ) -> Result<TddftResult, CalcError> {
+    run_tddft_from_scf_with_grid_and_response(mol, basis, wfn, xc_and_grid, opts, None)
+}
+
+/// Optional external singlet symmetric response kernel (e.g. LR-PCM / SMD continuum solvation)
+/// contracted against symmetric AO transition densities $D_{\text{sym}}$ during singlet TD-DFT / TDA.
+pub trait SingletResponseKernel: Sync {
+    /// Validates that the kernel's AO dimension matches `n_ao`.
+    fn validate_n_ao(&self, n_ao: usize) -> Result<(), CalcError>;
+    /// Contracts a batch of symmetric AO transition densities $D_{\text{sym}}$ into AO response matrices.
+    fn contract_batch(&self, d_sym_list: &[Matrix2D]) -> Vec<Matrix2D>;
+}
+
+/// Runs linear-response excited states atop an already-converged closed-shell [`ScfWavefunction`]
+/// with an optional external singlet response kernel (such as LR-PCM / SMD reaction-field response).
+pub fn run_tddft_from_scf_with_grid_and_response(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wfn: &ScfWavefunction,
+    xc_and_grid: Option<(XcFunctional, &MolecularGrid)>,
+    opts: &TddftOptions,
+    extra_singlet_kernel: Option<&dyn SingletResponseKernel>,
+) -> Result<TddftResult, CalcError> {
     if opts.n_states == 0 {
         return Err(CalcError::InvalidMolecule(
             "TddftOptions.n_states must be >= 1".into(),
@@ -595,6 +617,9 @@ pub fn run_tddft_from_scf_with_grid(
     }
     let n_occ = n_alpha;
     let n_ao = basis.n_ao;
+    if let Some(kernel) = extra_singlet_kernel {
+        kernel.validate_n_ao(n_ao)?;
+    }
     let n_mo = wfn.n_mo;
     if n_occ == 0 || n_occ >= n_mo {
         return Err(CalcError::UnsupportedBasis(format!(
@@ -699,6 +724,7 @@ pub fn run_tddft_from_scf_with_grid(
         k_lr_sym: Vec<Matrix2D>,
         k_lr_anti: Vec<Matrix2D>,
         v_fxc: Vec<Matrix2D>,
+        v_ext_singlet: Vec<Matrix2D>,
     }
 
     let eval_batched_contractions =
@@ -712,6 +738,7 @@ pub fn run_tddft_from_scf_with_grid(
                     k_lr_sym: Vec::new(),
                     k_lr_anti: Vec::new(),
                     v_fxc: Vec::new(),
+                    v_ext_singlet: Vec::new(),
                 };
             }
 
@@ -844,6 +871,15 @@ pub fn run_tddft_from_scf_with_grid(
             } else {
                 Vec::new()
             };
+            let v_ext_singlet = if !triplet {
+                if let Some(kernel) = extra_singlet_kernel {
+                    kernel.contract_batch(&d_sym_list)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
 
             BatchedAoContractions {
                 j_sym,
@@ -852,6 +888,7 @@ pub fn run_tddft_from_scf_with_grid(
                 k_lr_sym,
                 k_lr_anti,
                 v_fxc,
+                v_ext_singlet,
             }
         };
 
@@ -891,6 +928,12 @@ pub fn run_tddft_from_scf_with_grid(
                             let fxc_data = &batch.v_fxc[b].data;
                             for idx in 0..nn {
                                 g_ao.data[idx] += fxc_data[idx];
+                            }
+                        }
+                        if !triplet && !batch.v_ext_singlet.is_empty() {
+                            let ext_data = &batch.v_ext_singlet[b].data;
+                            for idx in 0..nn {
+                                g_ao.data[idx] += 2.0 * ext_data[idx];
                             }
                         }
 
@@ -946,6 +989,12 @@ pub fn run_tddft_from_scf_with_grid(
                                 let fxc_data = &batch.v_fxc[b].data;
                                 for idx in 0..nn {
                                     gp_ao.data[idx] += 2.0 * fxc_data[idx];
+                                }
+                            }
+                            if !triplet && !batch.v_ext_singlet.is_empty() {
+                                let ext_data = &batch.v_ext_singlet[b].data;
+                                for idx in 0..nn {
+                                    gp_ao.data[idx] += 4.0 * ext_data[idx];
                                 }
                             }
                             let mut apb_u = ao_to_ov(&gp_ao, &c_occ_t, &c_virt);

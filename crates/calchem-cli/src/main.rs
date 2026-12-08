@@ -53,6 +53,7 @@ struct CliArgs {
     diis_max_vecs: usize,
     solv_model: Option<String>,
     solvent: Option<String>,
+    solv_eq: bool,
     dispersion: Option<String>,
     tda: bool,
     spin: SpinManifold,
@@ -97,6 +98,7 @@ fn print_usage() {
          Physical Environments & Properties:\n\
          \t--solv <pcm|iefpcm|cpcm|smd>         Implicit continuum solvation model (SCRF)\n\
          \t--solvent <name>                     Solvent name (e.g. water, chloroform)\n\
+         \t--solv-eq                            Use equilibrium (eps_0) instead of optical (n^2) dielectric for solvated TD-DFT\n\
          \t--disp <d3bj>                        Grimme D3(BJ) dispersion correction\n\
          \t--nstates <uint>                     Excited states count for TD-DFT (default: 3)\n\
          \t--opt-max-cycles <uint>              Max geometry optimization steps (default: 50)\n\n\
@@ -161,6 +163,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut diis_max_vecs = default_scf.diis_max_vecs;
     let mut solv_model = None;
     let mut solvent = None;
+    let mut solv_eq = false;
     let mut dispersion = None;
     let mut tda = true;
     let mut spin = SpinManifold::Singlet;
@@ -303,6 +306,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--solv" => solv_model = Some(next_val(&mut i, "--solv")?.to_ascii_lowercase()),
             "--solvent" => solvent = Some(next_val(&mut i, "--solvent")?.to_ascii_lowercase()),
+            "--solv-eq" => solv_eq = true,
             "--disp" => dispersion = Some(next_val(&mut i, "--disp")?.to_ascii_lowercase()),
             "--td-mode" => {
                 td_set = true;
@@ -386,6 +390,12 @@ fn parse_args() -> Result<CliArgs, String> {
     if cosx && solv_model.is_some() {
         return Err("--cosx cannot be combined with --solv continuum solvation yet".into());
     }
+    if solv_eq && solv_model.is_none() {
+        return Err("--solv-eq requires --solv".into());
+    }
+    if solv_eq && task != Task::TdDft {
+        return Err("--solv-eq is only supported with --task tddft".into());
+    }
     if matches!(method, Method::Rhf | Method::Uhf) && (xc_set || grid_set) {
         return Err("--xc/--grid cannot be used with Hartree-Fock methods (rhf/uhf)".into());
     }
@@ -419,6 +429,7 @@ fn parse_args() -> Result<CliArgs, String> {
         diis_max_vecs,
         solv_model,
         solvent,
+        solv_eq,
         dispersion,
         tda, spin, threads, freq_step, freq_jobs, optimizer, checkpoint, resume,
         nstates,
@@ -841,8 +852,8 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
-    if solv.is_some() && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt) {
-        return Err("CLI continuum solvation (SCRF) is supported for energy, grad, and opt tasks; freq and tddft require solvent Hessian/LR-PCM response".into());
+    if solv.is_some() && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt | Task::TdDft) {
+        return Err("CLI continuum solvation (SCRF) is supported for energy, grad, opt, and tddft tasks; freq requires a solvent Hessian".into());
     }
     if cli.task == Task::TdDft && (cli.rij || matches!(cli.method,Method::Uhf|Method::Uks)) {
         return Err("TD response requires a restricted exact-Coulomb reference".into());
@@ -941,6 +952,88 @@ fn run() -> Result<(), String> {
                 rms_g_val = Some(rms_g);
                 grad_out = Some(g);
             }
+        }
+        Task::TdDft if solv.is_some() => {
+            let (Some(model), Some((name, solvent))) = (solv, resolved_solvent) else {
+                unreachable!("solv.is_some() guarantees resolved_solvent");
+            };
+            let response_mode = if cli.solv_eq {
+                calchem_solv::SolvationResponseMode::Equilibrium
+            } else {
+                calchem_solv::SolvationResponseMode::NonEquilibrium
+            };
+            let solv_opts = calchem_solv::SolvationOptions {
+                solvent,
+                model,
+                ..Default::default()
+            };
+            let td_opts = calchem_tddft::TddftOptions {
+                n_states: cli.nstates,
+                tda: cli.tda,
+                manifold: cli.spin,
+                grid_level,
+                scf_options: opts.clone(),
+                ..Default::default()
+            };
+            let res = calchem_solv::run_scrf_tddft(
+                &mol,
+                &basis,
+                is_dft.then_some(xc),
+                &solv_opts,
+                &td_opts,
+                response_mode,
+            )
+            .map_err(|e| e.to_string())?;
+            let required = if cli.spin == SpinManifold::Both { 2 } else { 1 };
+            if res.tddft.states.len() / required != cli.nstates {
+                return Err(format!(
+                    "Requested {} roots per manifold, obtained {} total roots",
+                    cli.nstates,
+                    res.tddft.states.len()
+                ));
+            }
+            scf = (&res.wavefunction).into();
+            task_converged = res.converged;
+            e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
+            let disp_val = e_disp.unwrap_or(0.0);
+            final_energy = res.solvated_energy_hartree + disp_val;
+            extra_gpu_kernels += res.tddft.gpu_kernel_invocations;
+            extra_gpu_fallbacks += res.tddft.gpu_fallback_invocations;
+            settings = serde_json::json!({
+                "solvation": "lr_pcm",
+                "model": model,
+                "solvent": name,
+                "response_mode": res.response_mode,
+                "response_epsilon": res.response_epsilon,
+                "solvated_energy_hartree": final_energy,
+                "electrostatic_interaction_kcal_mol": res.electrostatic_interaction_kcal_mol,
+                "cds_kcal_mol": res.cds_kcal_mol,
+                "cavity_surface_area_angstrom2": res.cavity_surface_area_angstrom2,
+                "total_surface_charge": res.total_surface_charge,
+                "td_mode": if cli.tda { "tda" } else { "lr" },
+                "manifold": cli.spin,
+                "roots_per_manifold": cli.nstates,
+                "occupied": res.tddft.n_occ,
+                "virtual": res.tddft.n_virt,
+                "singlet_iterations": res.tddft.davidson_iterations_singlet,
+                "triplet_iterations": res.tddft.davidson_iterations_triplet,
+                "tddft_gpu_kernel_invocations": res.tddft.gpu_kernel_invocations,
+                "tddft_gpu_fallback_invocations": res.tddft.gpu_fallback_invocations
+            });
+            let mut states = Vec::new();
+            for state in &res.tddft.states {
+                states.push(ExcitedStateJson {
+                    state: state.state_index,
+                    label: state.label.clone(),
+                    residual_norm_hartree: state.residual_norm_hartree,
+                    multiplicity: state.multiplicity,
+                    dominant_transitions: state.dominant_transitions.clone(),
+                    energy_ev: state.excitation_energy_ev,
+                    wavelength_nm: state.wavelength_nm,
+                    oscillator_strength: state.oscillator_strength,
+                });
+            }
+            excited_states_out = Some(states);
         }
         Task::Energy | Task::Gradient | Task::TdDft => {
             let start = Instant::now();
