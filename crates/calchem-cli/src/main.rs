@@ -85,6 +85,7 @@ fn print_usage() {
          \t--grid <coarse|medium|fine|ultrafine> (default: fine)\n\
          \t--rij                                Enable RI-J density fitting\n\
          \t--cosx                               Enable COSX semi-numerical exchange (RIJCOSX with --rij)\n\
+         \t--rijcosx                            Shorthand for --rij --cosx (RIJCOSX)\n\
          \t--cosx-grid <coarse|medium|tight>    COSX quadrature grid level (default: medium)\n\
          \t--gpu                                Enable native CUDA GPU acceleration\n\
          \t--direct                             Enable Direct SCF (on-the-fly ERIs)\n\
@@ -226,6 +227,10 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--rij" => rij = true,
             "--cosx" => cosx = true,
+            "--rijcosx" => {
+                rij = true;
+                cosx = true;
+            }
             "--cosx-grid" => {
                 cosx_grid_set = true;
                 cosx_grid = calchem_model::CosxGridLevel::from_name(&next_val(&mut i, arg)?)
@@ -389,11 +394,8 @@ fn parse_args() -> Result<CliArgs, String> {
     if cosx && stored_flag {
         return Err("--cosx cannot be combined with --stored; use --rij --cosx or --direct --cosx".into());
     }
-    if cosx && matches!(task, Task::TdDft | Task::Freq) {
-        return Err("--cosx is not supported for --task tddft or --task freq".into());
-    }
-    if cosx && solv_model.is_some() {
-        return Err("--cosx cannot be combined with --solv continuum solvation yet".into());
+    if cosx && task == Task::Freq {
+        return Err("--cosx is not supported for --task freq".into());
     }
     if solv_eq && solv_model.is_none() {
         return Err("--solv-eq requires --solv".into());
@@ -860,8 +862,8 @@ fn run() -> Result<(), String> {
     if solv.is_some() && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt | Task::TdDft) {
         return Err("CLI continuum solvation (SCRF) is supported for energy, grad, opt, and tddft tasks; freq requires a solvent Hessian".into());
     }
-    if cli.task == Task::TdDft && (cli.rij || matches!(cli.method,Method::Uhf|Method::Uks)) {
-        return Err("TD response requires a restricted exact-Coulomb reference".into());
+    if cli.task == Task::TdDft && matches!(cli.method, Method::Uhf | Method::Uks) {
+        return Err("TD response requires a closed-shell restricted reference".into());
     }
     let mut scf_time = std::time::Duration::ZERO;
     let scf;

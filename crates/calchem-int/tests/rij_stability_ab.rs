@@ -42,7 +42,7 @@ fn fixed_input_cpu_vs_gpu_contraction_and_cholesky_vs_explicit_inverse_ab() {
     let v = compute_2center_coulomb_metric(&engine.aux_basis);
     let factor = SpdFactor::from_matrix(&v, 1e-12).unwrap();
     let kappa_unscaled = SpdFactor::unscaled_kappa(&v);
-    let v_inv = engine.metric_factor.to_explicit_inverse();
+    let v_inv = factor.to_explicit_inverse();
 
     // 1. Compute v_vec = B * P
     let mut v_vec = vec![0.0; n_aux];
@@ -167,10 +167,10 @@ fn fixed_input_cpu_vs_gpu_contraction_and_cholesky_vs_explicit_inverse_ab() {
             vv[q] = (0..n_ao_sq).map(|k| sl[k] * p.data[k]).sum();
         }
         let xv = if use_chol {
-            let vm = compute_2center_coulomb_metric(&eng.aux_basis);
-            SpdFactor::from_matrix(&vm, 1e-12).unwrap().solve(&vv)
+            eng.solve_metric_cart(&vv)
         } else {
-            let vi = eng.metric_factor.to_explicit_inverse();
+            let vm = compute_2center_coulomb_metric(&eng.aux_basis);
+            let vi = SpdFactor::from_matrix(&vm, 1e-12).unwrap().to_explicit_inverse();
             (0..na)
                 .map(|i| (0..na).map(|j| vi.get(i, j) * vv[j]).sum())
                 .collect()

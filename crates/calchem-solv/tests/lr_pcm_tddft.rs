@@ -284,3 +284,87 @@ fn test_smd_lr_pcm_tddft_spherical_diffuse() {
         }
     }
 }
+
+#[test]
+fn test_smd_lr_pcm_tddft_rijcosx_gpu_parity() {
+    let mol = water_molecule();
+    let basis = BasisSet::from_name("6-31+g(d,p)", &mol).unwrap();
+    let solv_opts = SolvationOptions {
+        solvent: Solvent::chloroform(),
+        model: SolventModel::Smd,
+        ..Default::default()
+    };
+    let exact_opts = TddftOptions {
+        n_states: 2,
+        tda: false,
+        manifold: SpinManifold::Singlet,
+        grid_level: GridLevel::Fine,
+        conv_tol: 1e-7,
+        scf_options: ScfOptions {
+            conv_energy: 1e-9,
+            conv_density: 1e-8,
+            spherical: true,
+            use_gpu: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut rijcosx_opts = exact_opts.clone();
+    rijcosx_opts.scf_options.density_fitting = true;
+    rijcosx_opts.scf_options.use_cosx = true;
+    rijcosx_opts.scf_options.cosx_grid = calchem_model::CosxGridLevel::Medium;
+
+    let res_exact = run_scrf_tddft(
+        &mol,
+        &basis,
+        Some(XcFunctional::B3lyp),
+        &solv_opts,
+        &exact_opts,
+        SolvationResponseMode::NonEquilibrium,
+    )
+    .unwrap();
+    let res_rc = run_scrf_tddft(
+        &mol,
+        &basis,
+        Some(XcFunctional::B3lyp),
+        &solv_opts,
+        &rijcosx_opts,
+        SolvationResponseMode::NonEquilibrium,
+    )
+    .unwrap();
+
+    assert!(res_rc.converged);
+    assert!(res_rc.wavefunction.use_cosx);
+    assert!(res_rc.wavefunction.density_fitting);
+    assert_eq!(res_rc.wavefunction.diagnostics.rij_metric_truncated_modes, 0);
+    let de_gs_kcal = (res_rc.solvated_energy_hartree - res_exact.solvated_energy_hartree).abs() * 627.509474;
+    assert!(
+        de_gs_kcal < 0.25,
+        "SMD RIJCOSX diffuse ground-state mismatch: {de_gs_kcal:.4} kcal/mol"
+    );
+    for (a, b) in res_exact.tddft.states.iter().zip(res_rc.tddft.states.iter()) {
+        let de_ev = (a.excitation_energy_ev - b.excitation_energy_ev).abs();
+        assert!(
+            de_ev < 0.015,
+            "SMD RIJCOSX TD-DFT {} mismatch: exact={:.5} eV, rc={:.5} eV, diff={de_ev:.5} eV",
+            a.label,
+            a.excitation_energy_ev,
+            b.excitation_energy_ev
+        );
+    }
+    if calchem_int::is_cuda_available() {
+        assert!(
+            res_rc.tddft.gpu_kernel_invocations > 0 && res_rc.tddft.gpu_fallback_invocations == 0,
+            "Expected clean GPU SMD RIJCOSX TD-DFT telemetry: k={}, fb={}",
+            res_rc.tddft.gpu_kernel_invocations,
+            res_rc.tddft.gpu_fallback_invocations
+        );
+        assert!(
+            res_rc.wavefunction.diagnostics.gpu_kernel_invocations > 0
+                && res_rc.wavefunction.diagnostics.gpu_fallback_invocations == 0,
+            "Expected clean GPU SMD RIJCOSX SCF telemetry: k={}, fb={}",
+            res_rc.wavefunction.diagnostics.gpu_kernel_invocations,
+            res_rc.wavefunction.diagnostics.gpu_fallback_invocations
+        );
+    }
+}

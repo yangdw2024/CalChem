@@ -1611,6 +1611,7 @@ mod tests {
         std::env::set_var("CALCHEM_MAX_GPU_MEM_MB", "1");
         let oom_w = rks_gradient_with_gpu(&h2o, &bs_w, XcFunctional::B3lyp, GridLevel::Fine, &wf_w, true).unwrap();
         assert!(oom_w.gpu_fallback_invocations > 0);
-        assert!(max_abs_grad_diff(&cpu_w, &oom_w.gradient) <= 1e-11);
+        // Under 1 MB VRAM cap, GpuVxcGrid falls back to CPU while compact grad4c may still run on GPU with FP32/FP64 splitting (< 1e-8 Eh/Bohr).
+        assert!(max_abs_grad_diff(&cpu_w, &oom_w.gradient) <= 1e-8);
     }
 }

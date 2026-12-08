@@ -14,7 +14,7 @@ pub mod davidson;
 use calchem_basis::BasisSet;
 use calchem_dft::{FxcKernel, GridLevel, MolecularGrid, XcFunctional};
 use calchem_int::primitive::{overlap_primitive, GaussianPair};
-use calchem_int::{compute_sparse_eri, DirectFockEngine, SparseSymmetricEri};
+use calchem_int::{compute_sparse_eri, DirectFockEngine, RiJEngine, SparseSymmetricEri};
 use calchem_model::{CalcError, Molecule, ScfOptions, ScfWavefunction};
 use calchem_scf::{rhf, rks_with_grid};
 use calchem_tensor::{matmul, transpose, Matrix2D};
@@ -460,11 +460,6 @@ pub fn run_cis(
             "TddftOptions.n_states must be >= 1".into(),
         ));
     }
-    if opts.scf_options.density_fitting {
-        return Err(CalcError::UnsupportedMethod(
-            "RI-J response kernel is not implemented; use an exact-Coulomb SCF reference".into(),
-        ));
-    }
     if opts.max_iter == 0 || !opts.conv_tol.is_finite() || opts.conv_tol <= 0.0 {
         return Err(CalcError::InvalidMolecule(
             "TddftOptions.max_iter must be >= 1 and conv_tol must be finite and > 0".into(),
@@ -485,11 +480,6 @@ pub fn run_tddft(
     if opts.n_states == 0 {
         return Err(CalcError::InvalidMolecule(
             "TddftOptions.n_states must be >= 1".into(),
-        ));
-    }
-    if opts.scf_options.density_fitting {
-        return Err(CalcError::UnsupportedMethod(
-            "RI-J response kernel is not implemented; use an exact-Coulomb SCF reference".into(),
         ));
     }
     if opts.max_iter == 0 || !opts.conv_tol.is_finite() || opts.conv_tol <= 0.0 {
@@ -579,9 +569,16 @@ pub fn run_tddft_from_scf_with_grid_and_response(
         ));
     }
     let (n_alpha, n_beta) = basis.validate_rhf_valence(mol)?;
-    if wfn.density_fitting {
+    let use_rij = opts.scf_options.density_fitting || wfn.density_fitting;
+    let use_cosx = opts.scf_options.use_cosx || wfn.use_cosx;
+    let effective_cosx_grid = if opts.scf_options.use_cosx {
+        opts.scf_options.cosx_grid
+    } else {
+        wfn.cosx_grid
+    };
+    if opts.scf_options.direct == Some(false) && (use_rij || use_cosx) {
         return Err(CalcError::UnsupportedMethod(
-            "RI-J response kernel is not implemented; use an exact-Coulomb SCF reference".into(),
+            "RI-J / COSX TD-DFT response cannot be combined with stored-ERI mode".into(),
         ));
     }
     if let Some((func, _)) = xc_and_grid {
@@ -601,13 +598,16 @@ pub fn run_tddft_from_scf_with_grid_and_response(
             "TD-DFT requires a converged, dimensionally consistent SCF wavefunction".into(),
         ));
     };
-    let use_direct = calchem_scf::should_use_direct(basis, &opts.scf_options);
+    let mut effective_scf_opts = opts.scf_options.clone();
+    effective_scf_opts.density_fitting = use_rij;
+    effective_scf_opts.use_cosx = use_cosx;
+    effective_scf_opts.cosx_grid = effective_cosx_grid;
+    let use_direct = calchem_scf::should_use_direct(basis, &effective_scf_opts);
     calchem_scf::validate_resources_and_options(
         basis,
         &calchem_model::ScfOptions {
             direct: Some(use_direct),
-            density_fitting: false,
-            ..opts.scf_options.clone()
+            ..effective_scf_opts.clone()
         },
     )?;
     if n_alpha != n_beta {
@@ -664,11 +664,32 @@ pub fn run_tddft_from_scf_with_grid_and_response(
         }
     };
 
-    // Precompute 2e ERI engine (either stored SparseSymmetricEri or AO-Direct DirectFockEngine)
+    // Precompute 2e response engines (RI-J Coulomb, COSX Exchange, Direct-4c, or Stored ERI)
     let need_singlet = matches!(opts.manifold, SpinManifold::Singlet | SpinManifold::Both);
     let need_triplet = matches!(opts.manifold, SpinManifold::Triplet | SpinManifold::Both);
-    let need_eri = need_singlet || c_hf.abs() > 1e-15;
+    let has_c_hf = c_hf.abs() > 1e-15;
     let need_lr_eri = lr_omega.is_some() && lr_beta.abs() > 1e-15;
+    let has_exx = has_c_hf || need_lr_eri;
+    let need_eri = need_singlet || has_c_hf;
+
+    let rij_opt: Option<RiJEngine> = if use_rij && need_singlet {
+        Some(RiJEngine::with_basis(
+            mol,
+            basis,
+            opts.scf_options.use_gpu,
+            opts.scf_options.jfit_basis,
+        )?)
+    } else {
+        None
+    };
+    let cosx_stages_opt = if use_cosx && has_exx {
+        calchem_scf::build_cosx_stages_if_needed(mol, basis, &effective_scf_opts, true)?
+    } else {
+        None
+    };
+
+    let need_direct_j = use_direct && need_singlet && rij_opt.is_none();
+    let need_direct_k = use_direct && has_exx && cosx_stages_opt.is_none();
 
     let eri_opt: Option<SparseSymmetricEri> = if !use_direct && need_eri {
         Some(compute_sparse_eri(basis))
@@ -691,11 +712,13 @@ pub fn run_tddft_from_scf_with_grid_and_response(
         pinned_thresh.unwrap_or_else(|| (opts.conv_tol * 1e-5).clamp(1e-12, 1e-11));
     let coarse_thresh =
         pinned_thresh.unwrap_or_else(|| (tight_thresh * 100.0).min(1e-9));
-    let enable_coarse = use_direct
-        && pinned_thresh.is_none()
-        && (need_eri || need_lr_eri)
-        && coarse_thresh > tight_thresh;
-    let direct_opt: Option<DirectFockEngine> = if use_direct && (need_eri || need_lr_eri) {
+    let has_coarse_cosx = cosx_stages_opt
+        .as_ref()
+        .and_then(|c| c.coarse.as_ref())
+        .is_some();
+    let enable_coarse = pinned_thresh.is_none()
+        && ((need_direct_j || need_direct_k) && coarse_thresh > tight_thresh || has_coarse_cosx);
+    let direct_opt: Option<DirectFockEngine> = if need_direct_j || need_direct_k {
         Some(DirectFockEngine::new_with_gpu(
             basis,
             tight_thresh,
@@ -708,14 +731,19 @@ pub fn run_tddft_from_scf_with_grid_and_response(
     let fxc_opt: Option<FxcKernel> = xc_and_grid.map(|(func, grid)| {
         let mut p_tot = Matrix2D::zeros(n_ao, n_ao);
         p_tot.data.copy_from_slice(&wfn.density_alpha);
-        FxcKernel::new(basis, grid, func, &p_tot)
+        FxcKernel::new_with_gpu(basis, grid, func, &p_tot, opts.scf_options.use_gpu)
     });
 
     let ao_dipoles = compute_ao_dipole_matrices(basis);
-    let has_c_hf = c_hf.abs() > 1e-15;
-    let has_exx = has_c_hf || need_lr_eri;
     let nn = n_ao * n_ao;
     let max_batch_chunk = ((256usize << 20) / (nn.saturating_mul(24).max(1))).max(1);
+    let profile_td = std::env::var_os("CALCHEM_PROFILE").is_some();
+    let prof_rij_ns = std::sync::atomic::AtomicU64::new(0);
+    let prof_cosx_ns = std::sync::atomic::AtomicU64::new(0);
+    let prof_dir_ns = std::sync::atomic::AtomicU64::new(0);
+    let prof_fxc_ns = std::sync::atomic::AtomicU64::new(0);
+    let prof_ext_ns = std::sync::atomic::AtomicU64::new(0);
+    let prof_vecs = std::sync::atomic::AtomicUsize::new(0);
 
     struct BatchedAoContractions {
         j_sym: Vec<Matrix2D>,
@@ -782,41 +810,107 @@ pub fn run_tddft_from_scf_with_grid_and_response(
             };
 
             if use_direct {
-                if !triplet || has_c_hf || need_lr_eri {
-                    let direct = direct_opt.as_ref().expect("DirectFockEngine needed for TD-DFT");
-                    let thresh = match stage {
-                        ScreeningStage::Coarse => coarse_thresh,
-                        ScreeningStage::Tight => tight_thresh,
+                let thresh = match stage {
+                    ScreeningStage::Coarse => coarse_thresh,
+                    ScreeningStage::Tight => tight_thresh,
+                };
+
+                // 1. RI-J Coulomb batch (when --rij is active)
+                prof_vecs.fetch_add(b_len, std::sync::atomic::Ordering::Relaxed);
+                if !triplet {
+                    if let Some(ref rij) = rij_opt {
+                        let t0 = std::time::Instant::now();
+                        j_sym = rij.build_coulomb_batch(basis, &d_sym_list);
+                        if profile_td {
+                            prof_rij_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                // 2. COSX batched symmetric + antisymmetric exchange (when --cosx is active)
+                if let Some(ref cosx_stages) = cosx_stages_opt {
+                    let t0 = std::time::Instant::now();
+                    let cosx = match stage {
+                        ScreeningStage::Coarse => cosx_stages.coarse.as_ref().unwrap_or(&cosx_stages.target),
+                        ScreeningStage::Tight => &cosx_stages.target,
                     };
+                    if has_c_hf || need_lr_eri {
+                        let mut mats: Vec<&[f64]> = Vec::with_capacity(b_len * 2);
+                        let mut is_anti: Vec<bool> = Vec::with_capacity(b_len * 2);
+                        for ds in &d_sym_list {
+                            mats.push(&ds.data);
+                            is_anti.push(false);
+                        }
+                        for da in &d_anti_list {
+                            mats.push(&da.data);
+                            is_anti.push(true);
+                        }
+                        if has_c_hf {
+                            let mut k_all = cosx.build_k_batch_general(&mats, &is_anti, None, thresh);
+                            let ka_raw = k_all.split_off(b_len);
+                            k_sym = k_all
+                                .into_iter()
+                                .map(|data| Matrix2D { rows: n_ao, cols: n_ao, data })
+                                .collect();
+                            k_anti = ka_raw
+                                .into_iter()
+                                .map(|data| Matrix2D { rows: n_ao, cols: n_ao, data })
+                                .collect();
+                        }
+                        if need_lr_eri {
+                            let mut kl_all = cosx.build_k_batch_general(&mats, &is_anti, lr_omega, thresh);
+                            let kla_raw = kl_all.split_off(b_len);
+                            k_lr_sym = kl_all
+                                .into_iter()
+                                .map(|data| Matrix2D { rows: n_ao, cols: n_ao, data })
+                                .collect();
+                            k_lr_anti = kla_raw
+                                .into_iter()
+                                .map(|data| Matrix2D { rows: n_ao, cols: n_ao, data })
+                                .collect();
+                        }
+                    }
+                    if profile_td {
+                        prof_cosx_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+
+                // 3. Direct-4c for whichever components (J and/or K) are not handled by RI-J / COSX
+                let do_dir_j = !triplet && rij_opt.is_none();
+                let do_dir_k_std = has_c_hf && cosx_stages_opt.is_none();
+                let do_dir_k_lr = need_lr_eri && cosx_stages_opt.is_none();
+                if do_dir_j || do_dir_k_std || do_dir_k_lr {
+                    let t0 = std::time::Instant::now();
+                    let direct = direct_opt.as_ref().expect("DirectFockEngine needed for TD-DFT");
                     for start in (0..b_len).step_by(max_batch_chunk) {
                         let end = (start + max_batch_chunk).min(b_len);
                         let ds_chunk = &d_sym_list[start..end];
-                        let da_chunk = if has_exx {
+                        let da_chunk = if do_dir_k_std || do_dir_k_lr {
                             &d_anti_list[start..end]
                         } else {
                             &[][..]
                         };
 
-                        if !triplet || has_c_hf {
+                        if do_dir_j || do_dir_k_std {
                             let (jc, ksc, kac) = direct.build_tddft_response_batch(
                                 basis,
                                 ds_chunk,
-                                if has_c_hf { da_chunk } else { &[][..] },
-                                !triplet,
-                                has_c_hf,
+                                if do_dir_k_std { da_chunk } else { &[][..] },
+                                do_dir_j,
+                                do_dir_k_std,
                                 None,
                                 thresh,
                             );
-                            if !triplet {
+                            if do_dir_j {
                                 j_sym.extend(jc);
                             }
-                            if has_c_hf {
+                            if do_dir_k_std {
                                 k_sym.extend(ksc);
                                 k_anti.extend(kac);
                             }
                         }
 
-                        if need_lr_eri {
+                        if do_dir_k_lr {
                             let (_, klsc, klac) = direct.build_tddft_response_batch(
                                 basis,
                                 ds_chunk,
@@ -829,6 +923,9 @@ pub fn run_tddft_from_scf_with_grid_and_response(
                             k_lr_sym.extend(klsc);
                             k_lr_anti.extend(klac);
                         }
+                    }
+                    if profile_td {
+                        prof_dir_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             } else {
@@ -867,13 +964,23 @@ pub fn run_tddft_from_scf_with_grid_and_response(
             }
 
             let v_fxc = if let Some(ref fxc) = fxc_opt {
-                fxc.contract_batch(&d_sym_list, triplet)
+                let t0 = std::time::Instant::now();
+                let out = fxc.contract_batch(&d_sym_list, triplet);
+                if profile_td {
+                    prof_fxc_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                out
             } else {
                 Vec::new()
             };
             let v_ext_singlet = if !triplet {
                 if let Some(kernel) = extra_singlet_kernel {
-                    kernel.contract_batch(&d_sym_list)
+                    let t0 = std::time::Instant::now();
+                    let out = kernel.contract_batch(&d_sym_list);
+                    if profile_td {
+                        prof_ext_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    out
                 } else {
                     Vec::new()
                 }
@@ -893,7 +1000,8 @@ pub fn run_tddft_from_scf_with_grid_and_response(
         };
 
     let solve_manifold = |triplet: bool| -> Result<(Vec<ExcitedState>, usize), CalcError> {
-        let manifold_enable_coarse = enable_coarse && (!triplet || has_exx);
+        let manifold_enable_coarse = enable_coarse
+            && ((!triplet && need_direct_j) || (has_exx && (need_direct_k || has_coarse_cosx)));
         let (modes, iters) = if opts.tda {
             let apply_a = |vecs: &[Vec<f64>], stage: ScreeningStage| -> Vec<Vec<f64>> {
                 if vecs.is_empty() {
@@ -1103,12 +1211,43 @@ pub fn run_tddft_from_scf_with_grid_and_response(
         _ => None,
     };
 
-    let (gpu_kernel_invocations, mut gpu_fallback_invocations) = direct_opt
+    let (mut gpu_kernel_invocations, mut gpu_fallback_invocations) = direct_opt
         .as_ref()
         .map(|d| d.gpu_telemetry())
         .unwrap_or((0, 0));
+    if let Some(ref rij) = rij_opt {
+        gpu_kernel_invocations += rij
+            .gpu_kernel_invocations
+            .load(std::sync::atomic::Ordering::Relaxed);
+        gpu_fallback_invocations += rij
+            .gpu_fallback_invocations
+            .load(std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(ref cosx_stages) = cosx_stages_opt {
+        gpu_kernel_invocations += cosx_stages.target.gpu_kernel_invocations();
+        gpu_fallback_invocations += cosx_stages.target.gpu_fallback_invocations();
+        if let Some(ref c) = cosx_stages.coarse {
+            gpu_kernel_invocations += c.gpu_kernel_invocations();
+            gpu_fallback_invocations += c.gpu_fallback_invocations();
+        }
+    }
+    if let Some(ref fxc) = fxc_opt {
+        gpu_kernel_invocations += fxc.gpu_kernel_invocations();
+        gpu_fallback_invocations += fxc.gpu_fallback_invocations();
+    }
     if opts.scf_options.use_gpu && (need_eri || need_lr_eri) && !use_direct {
         gpu_fallback_invocations += 1;
+    }
+    if profile_td {
+        eprintln!(
+            "[tddft_profile] vecs={} rij={:.3}s cosx={:.3}s direct={:.3}s fxc={:.3}s ext={:.3}s",
+            prof_vecs.load(std::sync::atomic::Ordering::Relaxed),
+            prof_rij_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            prof_cosx_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            prof_dir_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            prof_fxc_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            prof_ext_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+        );
     }
 
     Ok(TddftResult {

@@ -587,6 +587,7 @@ pub(crate) struct CosxEngineInner {
     pub(crate) overlap_factors: Option<SymOverlapFitFactors>,
     pub(crate) r_fit: Vec<f64>,
     pub(crate) gpu_ctx: Option<Arc<GpuCosxContext>>,
+    pub(crate) gpu_grid_resident: bool,
     pub(crate) gpu_kernel_invocations: AtomicUsize,
     pub(crate) gpu_fallback_invocations: AtomicUsize,
 }
@@ -957,6 +958,31 @@ impl CosxEngine {
             None
         };
 
+        let mut gpu_grid_resident = false;
+        if let Some(ref gpu) = gpu_ctx {
+            let x_bytes = (n_ao as u128) * (total_pts as u128) * 4;
+            if x_bytes > 0 && x_bytes <= (256u128 << 20) {
+                let mut flat_coords = Vec::with_capacity(total_pts * 3);
+                let mut x_f32 = vec![0.0f32; n_ao * total_pts];
+                let mut pt_off = 0usize;
+                for batch in &batches {
+                    let b_len = batch.coords.len();
+                    for c in &batch.coords {
+                        flat_coords.extend_from_slice(c);
+                    }
+                    for (local_i, &mu) in batch.ao_indices.iter().enumerate() {
+                        let src = &batch.x_mat[local_i * b_len..(local_i + 1) * b_len];
+                        let dst = &mut x_f32[mu * total_pts + pt_off..mu * total_pts + pt_off + b_len];
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = s as f32;
+                        }
+                    }
+                    pt_off += b_len;
+                }
+                gpu_grid_resident = gpu.upload_grid_x(&flat_coords, &x_f32, total_pts);
+            }
+        }
+
         Self {
             inner: Arc::new(CosxEngineInner {
                 n_ao,
@@ -972,6 +998,7 @@ impl CosxEngine {
                 overlap_factors,
                 r_fit,
                 gpu_ctx,
+                gpu_grid_resident,
                 gpu_kernel_invocations: AtomicUsize::new(0),
                 gpu_fallback_invocations: AtomicUsize::new(0),
             }),
@@ -1060,8 +1087,8 @@ impl CosxEngine {
         let mut fa = [0.0f64; 10];
         let mut fb = [0.0f64; 10];
         let mut act_g: Vec<usize> = Vec::with_capacity(b_len);
-        let mut fa_act: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut fb_act: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut fa_act: Vec<Vec<f64>> = vec![Vec::new(); n_spins];
+        let mut fb_act: Vec<Vec<f64>> = vec![Vec::new(); n_spins];
         let mut r_mat: Vec<f64> = Vec::new();
         let mut a_tmp: Vec<f64> = Vec::new();
         let mut a_mat: Vec<f64> = Vec::new();
@@ -1247,18 +1274,107 @@ impl CosxEngine {
     }
 
     fn finalize_cosx_k(&self, k_hat: &[f64]) -> Vec<f64> {
+        self.finalize_cosx_k_general(k_hat, false)
+    }
+
+    fn finalize_cosx_k_general(&self, k_hat: &[f64], is_anti: bool) -> Vec<f64> {
         let n = self.inner.n_ao;
         let mut k_bar = vec![0.0f64; n * n];
         gemm_nt_into(n, n, n, k_hat, &self.inner.r_fit, &mut k_bar);
-        let mut k_sym = vec![0.0f64; n * n];
-        for i in 0..n {
-            for j in 0..=i {
-                let v = 0.5 * (k_bar[i * n + j] + k_bar[j * n + i]);
-                k_sym[i * n + j] = v;
-                k_sym[j * n + i] = v;
+        let mut k_out = vec![0.0f64; n * n];
+        if is_anti {
+            for i in 0..n {
+                k_out[i * n + i] = 0.0;
+                for j in 0..i {
+                    let v = 0.5 * (k_bar[i * n + j] - k_bar[j * n + i]);
+                    k_out[i * n + j] = v;
+                    k_out[j * n + i] = -v;
+                }
+            }
+        } else {
+            for i in 0..n {
+                for j in 0..=i {
+                    let v = 0.5 * (k_bar[i * n + j] + k_bar[j * n + i]);
+                    k_out[i * n + j] = v;
+                    k_out[j * n + i] = v;
+                }
             }
         }
-        k_sym
+        k_out
+    }
+
+    fn build_k_cpu_batches_multi(
+        &self,
+        batches: &[CosxSpatialBatch],
+        m_eff_list: &[Vec<f64>],
+        omega: Option<f64>,
+        thresh: f64,
+    ) -> Vec<Vec<f64>> {
+        let n = self.inner.n_ao;
+        let n_vecs = m_eff_list.len();
+        if n_vecs == 0 || n == 0 {
+            return vec![vec![0.0f64; n * n]; n_vecs];
+        }
+        batches
+            .par_iter()
+            .fold(
+                || {
+                    (
+                        vec![vec![0.0f64; n * n]; n_vecs],
+                        Vec::<f64>::new(),
+                        vec![Vec::<f64>::new(); n_vecs],
+                        vec![Vec::<f64>::new(); n_vecs],
+                        Vec::<f64>::new(),
+                    )
+                },
+                |(mut accs, mut p_sub, mut f_vecs, mut g_vecs, mut k_sub), batch| {
+                    let m = batch.ao_indices.len();
+                    let b_len = batch.coords.len();
+                    p_sub.resize(n * m, 0.0);
+                    for v in 0..n_vecs {
+                        let m_eff = &m_eff_list[v];
+                        for row in 0..n {
+                            let src = &m_eff[row * n..(row + 1) * n];
+                            let dst = &mut p_sub[row * m..(row + 1) * m];
+                            for (j, &mu) in batch.ao_indices.iter().enumerate() {
+                                dst[j] = src[mu];
+                            }
+                        }
+                        f_vecs[v].resize(n * b_len, 0.0);
+                        gemm_nn_into(n, b_len, m, &p_sub, &batch.x_mat, &mut f_vecs[v]);
+                        g_vecs[v].resize(n * b_len, 0.0);
+                    }
+                    let f_slices: Vec<&[f64]> = f_vecs.iter().map(|v| v.as_slice()).collect();
+                    let mut g_slices: Vec<&mut [f64]> = g_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    self.contract_a_cpu_chunk_slices(&batch.coords, &f_slices, &mut g_slices, omega, thresh);
+
+                    k_sub.resize(n * m, 0.0);
+                    for v in 0..n_vecs {
+                        gemm_nt_into(n, m, b_len, &g_vecs[v], &batch.x_mat, &mut k_sub);
+                        let acc = &mut accs[v];
+                        for row in 0..n {
+                            let dst = &mut acc[row * n..(row + 1) * n];
+                            let src = &k_sub[row * m..(row + 1) * m];
+                            for (j, &mu) in batch.ao_indices.iter().enumerate() {
+                                dst[mu] += src[j];
+                            }
+                        }
+                    }
+                    (accs, p_sub, f_vecs, g_vecs, k_sub)
+                },
+            )
+            .map(|(accs, _, _, _, _)| accs)
+            .reduce(
+                || vec![vec![0.0f64; n * n]; n_vecs],
+                |mut a0, a1| {
+                    for (dst_v, src_v) in a0.iter_mut().zip(a1.iter()) {
+                        for (x, &y) in dst_v.iter_mut().zip(src_v.iter()) {
+                            *x += y;
+                        }
+                    }
+                    a0
+                },
+            )
     }
 
     fn build_k_cpu_batches(
@@ -1650,6 +1766,307 @@ impl CosxEngine {
     pub fn build_k_pair(&self, pa: &[f64], pb: &[f64], omega: Option<f64>, thresh: f64) -> (Vec<f64>, Vec<f64>) {
         let (ka, kb_opt) = self.build_k_pair_internal(pa, Some(pb), omega, thresh);
         (ka, kb_opt.expect("build_k_pair must return spin-beta matrix"))
+    }
+
+    /// Batched general (symmetric and/or antisymmetric) COSX exchange contraction
+    /// $K_{\mu\nu}[M_b] = \sum_{\lambda\sigma} (\mu\lambda|\nu\sigma) M_{b,\lambda\sigma}$
+    /// for TD-DFT / TDA linear-response transition densities (`is_anti[b] = true` antisymmetrizes,
+    /// `false` symmetrizes). Shares 3c1e Boys + Hermite evaluation across vectors on both GPU and CPU.
+    pub fn build_k_batch_general(
+        &self,
+        mats: &[&[f64]],
+        is_anti: &[bool],
+        omega: Option<f64>,
+        thresh: f64,
+    ) -> Vec<Vec<f64>> {
+        let n = self.inner.n_ao;
+        let n_total = mats.len();
+        assert_eq!(
+            n_total,
+            is_anti.len(),
+            "CosxEngine::build_k_batch_general mats/is_anti length mismatch"
+        );
+        if n_total == 0 {
+            return Vec::new();
+        }
+        if n == 0 || self.inner.batches.is_empty() || self.inner.pairs.is_empty() {
+            return vec![vec![0.0f64; n * n]; n_total];
+        }
+        for &m in mats {
+            assert_eq!(m.len(), n * n, "CosxEngine::build_k_batch_general matrix len mismatch");
+        }
+
+        // Identify non-zero input matrices to skip redundant work
+        let mut active_indices = Vec::with_capacity(n_total);
+        for (idx, &m) in mats.iter().enumerate() {
+            let max_abs = m.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            if max_abs >= 1e-16 {
+                active_indices.push(idx);
+            }
+        }
+        let mut out = vec![vec![0.0f64; n * n]; n_total];
+        if active_indices.is_empty() {
+            return out;
+        }
+
+        let m_eff_all: Vec<Vec<f64>> = active_indices
+            .par_iter()
+            .map(|&idx| {
+                let mut m_eff = vec![0.0f64; n * n];
+                gemm_nn_into(n, n, n, mats[idx], &self.inner.r_fit, &mut m_eff);
+                m_eff
+            })
+            .collect();
+
+        let gpu_ctx = self.inner.gpu_ctx.as_ref();
+        if self.inner.use_gpu && gpu_ctx.is_none() {
+            self.inner
+                .gpu_fallback_invocations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        let n_act = active_indices.len();
+        let mut k_hats = vec![vec![0.0f64; n * n]; n_act];
+
+        if let Some(gpu) = gpu_ctx {
+            // Fast path: end-to-end GPU-resident X GEMM + 3c1e contraction (zero CPU GEMM & zero F/G PCIe copy).
+            let try_gpu_resident = self.inner.gpu_grid_resident
+                && thresh >= 5e-12
+                && std::env::var_os("CALCHEM_COSX_FP64").is_none();
+            if try_gpu_resident {
+                let nn = n * n;
+                let max_vecs_res = 16usize.min(n_act);
+                let mut all_ok = true;
+                let mut m_packed = Vec::<f64>::new();
+                let mut k_packed = Vec::<f64>::new();
+                for v_start in (0..n_act).step_by(max_vecs_res) {
+                    let v_end = (v_start + max_vecs_res).min(n_act);
+                    let v_c = v_end - v_start;
+                    m_packed.resize(v_c * nn, 0.0);
+                    k_packed.resize(v_c * nn, 0.0);
+                    for vi in 0..v_c {
+                        m_packed[vi * nn..(vi + 1) * nn].copy_from_slice(&m_eff_all[v_start + vi]);
+                    }
+                    if gpu.build_k_batch(&m_packed, &mut k_packed, v_c, omega, thresh) {
+                        self.inner
+                            .gpu_kernel_invocations
+                            .fetch_add(1, Ordering::Relaxed);
+                        for vi in 0..v_c {
+                            k_hats[v_start + vi].copy_from_slice(&k_packed[vi * nn..(vi + 1) * nn]);
+                        }
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    for (act_i, &orig_idx) in active_indices.iter().enumerate() {
+                        out[orig_idx] = self.finalize_cosx_k_general(&k_hats[act_i], is_anti[orig_idx]);
+                    }
+                    return out;
+                }
+                for kh in &mut k_hats {
+                    kh.fill(0.0);
+                }
+            }
+            // Chunk vectors so host/GPU staging stays well under 128 MiB per kernel launch.
+            let max_vecs_chunk = ((64usize << 20) / (n.saturating_mul(256).saturating_mul(16).max(1)))
+                .clamp(1, 16)
+                .min(n_act);
+            let mut flat_coords = Vec::<f64>::new();
+            let mut f_chunk = Vec::<f64>::new();
+            let mut g_chunk = Vec::<f64>::new();
+            let mut ao_max = Vec::<f64>::new();
+            let mut batch_pt_offsets = Vec::<usize>::new();
+
+            for v_start in (0..n_act).step_by(max_vecs_chunk) {
+                let v_end = (v_start + max_vecs_chunk).min(n_act);
+                let v_c = v_end - v_start;
+                let m_eff_slice = &m_eff_all[v_start..v_end];
+                let max_pts_by_mem = ((256usize << 20)
+                    / (n.saturating_mul(16).saturating_mul(v_c) + 24).max(1))
+                .clamp(256, 16384);
+
+                let mut b_idx = 0usize;
+                while b_idx < self.inner.batches.len() {
+                    let start_b = b_idx;
+                    let mut chunk_pts = 0usize;
+                    while b_idx < self.inner.batches.len() {
+                        let add_pts = self.inner.batches[b_idx].coords.len();
+                        if chunk_pts > 0 && chunk_pts + add_pts > max_pts_by_mem {
+                            break;
+                        }
+                        chunk_pts += add_pts;
+                        b_idx += 1;
+                    }
+                    let batch_slice = &self.inner.batches[start_b..b_idx];
+
+                    let batch_f_mats: Vec<Vec<Vec<f64>>> = batch_slice
+                        .par_iter()
+                        .map_init(
+                            || Vec::<f64>::new(),
+                            |p_sub, batch| {
+                                let m = batch.ao_indices.len();
+                                let b_len = batch.coords.len();
+                                p_sub.resize(n * m, 0.0);
+                                let mut f_list = Vec::with_capacity(v_c);
+                                for m_eff in m_eff_slice {
+                                    for row in 0..n {
+                                        let src = &m_eff[row * n..(row + 1) * n];
+                                        let dst = &mut p_sub[row * m..(row + 1) * m];
+                                        for (j, &mu) in batch.ao_indices.iter().enumerate() {
+                                            dst[j] = src[mu];
+                                        }
+                                    }
+                                    let mut fv = vec![0.0f64; n * b_len];
+                                    gemm_nn_into(n, b_len, m, p_sub, &batch.x_mat, &mut fv);
+                                    f_list.push(fv);
+                                }
+                                f_list
+                            },
+                        )
+                        .collect();
+
+                    let vec_elems = n * chunk_pts;
+                    flat_coords.clear();
+                    flat_coords.reserve(chunk_pts * 3);
+                    f_chunk.resize(v_c * vec_elems, 0.0);
+                    batch_pt_offsets.clear();
+                    batch_pt_offsets.reserve(batch_slice.len());
+
+                    let mut pt_off = 0usize;
+                    for (batch, f_list) in batch_slice.iter().zip(batch_f_mats.iter()) {
+                        let b_len = batch.coords.len();
+                        batch_pt_offsets.push(pt_off);
+                        for c in &batch.coords {
+                            flat_coords.extend_from_slice(c);
+                        }
+                        for (vi, fv) in f_list.iter().enumerate() {
+                            let v_base = vi * vec_elems;
+                            for row in 0..n {
+                                let dst_off = v_base + row * chunk_pts + pt_off;
+                                f_chunk[dst_off..dst_off + b_len]
+                                    .copy_from_slice(&fv[row * b_len..(row + 1) * b_len]);
+                            }
+                        }
+                        pt_off += b_len;
+                    }
+
+                    ao_max.resize(n, 0.0);
+                    ao_max.par_iter_mut().enumerate().for_each(|(row, dst)| {
+                        let mut mx = 0.0f64;
+                        for vi in 0..v_c {
+                            let base = vi * vec_elems + row * chunk_pts;
+                            for &val in &f_chunk[base..base + chunk_pts] {
+                                let a = val.abs();
+                                if a > mx {
+                                    mx = a;
+                                }
+                            }
+                        }
+                        *dst = mx;
+                    });
+
+                    g_chunk.resize(v_c * vec_elems, 0.0);
+                    let ok_gpu = gpu.contract_chunk_batch(
+                        &flat_coords,
+                        &f_chunk,
+                        &ao_max,
+                        &mut g_chunk,
+                        chunk_pts,
+                        v_c,
+                        omega,
+                        thresh,
+                    );
+
+                    if ok_gpu {
+                        self.inner
+                            .gpu_kernel_invocations
+                            .fetch_add(1, Ordering::Relaxed);
+                        let k_sub_chunk: Vec<Vec<f64>> = batch_slice
+                            .par_iter()
+                            .zip(batch_pt_offsets.par_iter())
+                            .fold(
+                                || (vec![vec![0.0f64; n * n]; v_c], Vec::<f64>::new(), Vec::<f64>::new()),
+                                |(mut accs, mut g_b, mut k_sub), (batch, &off)| {
+                                    let m = batch.ao_indices.len();
+                                    let b_len = batch.coords.len();
+                                    g_b.resize(n * b_len, 0.0);
+                                    k_sub.resize(n * m, 0.0);
+                                    for vi in 0..v_c {
+                                        let v_base = vi * vec_elems;
+                                        for row in 0..n {
+                                            let src_off = v_base + row * chunk_pts + off;
+                                            g_b[row * b_len..(row + 1) * b_len]
+                                                .copy_from_slice(&g_chunk[src_off..src_off + b_len]);
+                                        }
+                                        gemm_nt_into(n, m, b_len, &g_b, &batch.x_mat, &mut k_sub);
+                                        let acc = &mut accs[vi];
+                                        for row in 0..n {
+                                            let dst = &mut acc[row * n..(row + 1) * n];
+                                            let src = &k_sub[row * m..(row + 1) * m];
+                                            for (j, &mu) in batch.ao_indices.iter().enumerate() {
+                                                dst[mu] += src[j];
+                                            }
+                                        }
+                                    }
+                                    (accs, g_b, k_sub)
+                                },
+                            )
+                            .map(|(accs, _, _)| accs)
+                            .reduce(
+                                || vec![vec![0.0f64; n * n]; v_c],
+                                |mut a0, a1| {
+                                    for (dst_v, src_v) in a0.iter_mut().zip(a1.iter()) {
+                                        for (x, &y) in dst_v.iter_mut().zip(src_v.iter()) {
+                                            *x += y;
+                                        }
+                                    }
+                                    a0
+                                },
+                            );
+                        for (vi, ks) in k_sub_chunk.into_iter().enumerate() {
+                            for (x, &y) in k_hats[v_start + vi].iter_mut().zip(ks.iter()) {
+                                *x += y;
+                            }
+                        }
+                    } else {
+                        self.inner
+                            .gpu_fallback_invocations
+                            .fetch_add(1, Ordering::Relaxed);
+                        let cpu_chunk =
+                            self.build_k_cpu_batches_multi(batch_slice, m_eff_slice, omega, thresh);
+                        for (vi, ks) in cpu_chunk.into_iter().enumerate() {
+                            for (x, &y) in k_hats[v_start + vi].iter_mut().zip(ks.iter()) {
+                                *x += y;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let max_vecs_cpu = ((128usize << 20)
+                / (n.saturating_mul(COSX_BATCH_SIZE).saturating_mul(16).max(1)))
+            .clamp(1, 16)
+            .min(n_act);
+            for v_start in (0..n_act).step_by(max_vecs_cpu) {
+                let v_end = (v_start + max_vecs_cpu).min(n_act);
+                let cpu_chunk = self.build_k_cpu_batches_multi(
+                    &self.inner.batches,
+                    &m_eff_all[v_start..v_end],
+                    omega,
+                    thresh,
+                );
+                for (vi, ks) in cpu_chunk.into_iter().enumerate() {
+                    k_hats[v_start + vi] = ks;
+                }
+            }
+        }
+
+        for (act_i, &orig_idx) in active_indices.iter().enumerate() {
+            out[orig_idx] = self.finalize_cosx_k_general(&k_hats[act_i], is_anti[orig_idx]);
+        }
+        out
     }
 
     pub fn overlap_matrix(&self) -> Matrix2D {
@@ -2786,5 +3203,217 @@ mod tests {
             }
         }
         assert!(max_err < 1e-8, "COSX fixed-density gradient FD mismatch: max_err={max_err}");
+    }
+
+    #[test]
+    fn test_cosx_batch_general_sym_anti_gpu_and_cpu_parity() {
+        let mol = Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.117]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.757, -0.469]).unwrap(),
+                Atom::from_angstrom("H", [0.0, -0.757, -0.469]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let bs = BasisSet::from_name("6-31g(d,p)", &mol).unwrap();
+        let n = bs.n_ao;
+
+        let mut pts = Vec::new();
+        let h_g = 0.65f64;
+        let dv = h_g * h_g * h_g;
+        for ix in -6..=6 {
+            for iy in -6..=6 {
+                for iz in -6..=6 {
+                    pts.push(CosxGridPoint {
+                        coords: [ix as f64 * h_g, iy as f64 * h_g, iz as f64 * h_g],
+                        weight: dv,
+                        raw_weight: dv,
+                        host_atom: 0,
+                    });
+                }
+            }
+        }
+
+        // Build 2 symmetric + 2 antisymmetric test transition densities
+        let mut s0 = vec![0.0f64; n * n];
+        let mut s1 = vec![0.0f64; n * n];
+        let mut a0 = vec![0.0f64; n * n];
+        let mut a1 = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let vs0 = ((i + 1) as f64 * 0.17 + (j + 1) as f64 * 0.11).sin() * 0.25;
+                let vs1 = ((i * 3 + j + 2) as f64 * 0.23).cos() * 0.19;
+                s0[i * n + j] = vs0;
+                s0[j * n + i] = vs0;
+                s1[i * n + j] = vs1;
+                s1[j * n + i] = vs1;
+                if i != j {
+                    let va0 = ((i as f64 - j as f64) * 0.31 + (i + j) as f64 * 0.07).sin() * 0.21;
+                    let va1 = ((i as f64 * 0.29 - j as f64 * 0.13)).cos() * 0.15;
+                    a0[i * n + j] = va0;
+                    a0[j * n + i] = -va0;
+                    a1[i * n + j] = va1;
+                    a1[j * n + i] = -va1;
+                }
+            }
+        }
+        let mats: Vec<&[f64]> = vec![&s0, &a0, &s1, &a1];
+        let is_anti = [false, true, false, true];
+
+        let eng_cpu = CosxEngine::new(&bs, &pts, false);
+        let eng_gpu = CosxEngine::new(&bs, &pts, true);
+
+        for omega in [None, Some(0.33)] {
+            let k_cpu = eng_cpu.build_k_batch_general(&mats, &is_anti, omega, 1e-13);
+            let k_gpu = eng_gpu.build_k_batch_general(&mats, &is_anti, omega, 1e-13);
+
+            // Check symmetry/antisymmetry and single-call build_k consistency for symmetric matrices
+            let k_single_s0 = eng_cpu.build_k(&s0, omega, 1e-13);
+            let max_single_err = k_cpu[0]
+                .iter()
+                .zip(k_single_s0.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_single_err < 1e-13,
+                "COSX batch sym vs single build_k mismatch (omega={omega:?}): {max_single_err:.3e}"
+            );
+
+            for (v, &anti) in is_anti.iter().enumerate() {
+                for i in 0..n {
+                    for j in 0..n {
+                        let expected = if anti {
+                            -k_cpu[v][j * n + i]
+                        } else {
+                            k_cpu[v][j * n + i]
+                        };
+                        assert!(
+                            (k_cpu[v][i * n + j] - expected).abs() < 1e-14,
+                            "Symmetry/antisymmetry violated for vec={v}"
+                        );
+                    }
+                }
+                let max_gpu_err = k_cpu[v]
+                    .iter()
+                    .zip(k_gpu[v].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    max_gpu_err < 1e-12,
+                    "COSX batch GPU vs CPU mismatch (vec={v}, omega={omega:?}): {max_gpu_err:.3e}"
+                );
+            }
+
+            // Verify tight VRAM fallback parity on H2O 6-31g(d,p)
+            if omega.is_none() && calchem_cuda::is_cuda_available() {
+                std::env::set_var("CALCHEM_MAX_GPU_MEM_MB", "1");
+                let tight = CosxEngine::new(&bs, &pts, true);
+                let k_tight = tight.build_k_batch_general(&mats, &is_anti, None, 1e-13);
+                std::env::remove_var("CALCHEM_MAX_GPU_MEM_MB");
+                assert!(tight.gpu_fallback_invocations() >= 1);
+                for v in 0..mats.len() {
+                    let tight_err = k_cpu[v]
+                        .iter()
+                        .zip(k_tight[v].iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f64, f64::max);
+                    assert!(
+                        tight_err < 1e-12,
+                        "Tight VRAM COSX batch fallback mismatch (vec={v}): {tight_err:.3e}"
+                    );
+                }
+            }
+        }
+
+        if calchem_cuda::is_cuda_available() {
+            assert!(
+                eng_gpu.gpu_kernel_invocations() >= 2 && eng_gpu.gpu_fallback_invocations() == 0,
+                "Expected clean GPU COSX batch invocations: k={}, fb={}",
+                eng_gpu.gpu_kernel_invocations(),
+                eng_gpu.gpu_fallback_invocations()
+            );
+            // Also verify end-to-end GPU-resident X GEMM fast path (thresh = 1e-11)
+            let k_cpu_11 = eng_cpu.build_k_batch_general(&mats, &is_anti, None, 1e-11);
+            let k_res_11 = eng_gpu.build_k_batch_general(&mats, &is_anti, None, 1e-11);
+            for v in 0..mats.len() {
+                let err = k_cpu_11[v]
+                    .iter()
+                    .zip(k_res_11[v].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    err < 1e-5,
+                    "GPU-resident COSX GEMM batch mismatch (vec={v}): {err:.3e}"
+                );
+            }
+            let k_single_cpu = eng_cpu.build_k(&s0, None, 1e-11);
+            let k_single_res = eng_gpu.build_k(&s0, None, 1e-11);
+            let err_s0_res = k_single_cpu
+                .iter()
+                .zip(k_single_res.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                err_s0_res < 1e-5,
+                "GPU-resident COSX GEMM single build_k mismatch: {err_s0_res:.3e}"
+            );
+            assert_eq!(eng_gpu.gpu_fallback_invocations(), 0);
+        }
+
+        // Exact accuracy & sign verification against Direct-4c on H2/STO-3G (resolved by cubic grid)
+        let h2 = Molecule::new(
+            vec![
+                Atom::from_angstrom("H", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.0, 0.74]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let bs_h2 = BasisSet::from_name("sto-3g", &h2).unwrap();
+        let nh = bs_h2.n_ao;
+        let mut h2_pts = Vec::new();
+        let hh = 0.35f64;
+        let dvh = hh * hh * hh;
+        for ix in -8..=8 {
+            for iy in -8..=8 {
+                for iz in -8..=10 {
+                    h2_pts.push(CosxGridPoint {
+                        coords: [ix as f64 * hh, iy as f64 * hh, iz as f64 * hh],
+                        weight: dvh,
+                        raw_weight: dvh,
+                        host_atom: 0,
+                    });
+                }
+            }
+        }
+        let sh2 = vec![0.4, 0.15, 0.15, 0.35];
+        let ah2 = vec![0.0, 0.25, -0.25, 0.0];
+        let eng_h2 = CosxEngine::new(&bs_h2, &h2_pts, true);
+        let k_h2 = eng_h2.build_k_batch_general(&[&sh2, &ah2], &[false, true], None, 1e-13);
+        let direct_h2 = crate::DirectFockEngine::new(&bs_h2, 1e-13);
+        let (_, k_ex_s, k_ex_a) = direct_h2.build_tddft_response_batch(
+            &bs_h2,
+            &[Matrix2D { rows: nh, cols: nh, data: sh2 }],
+            &[Matrix2D { rows: nh, cols: nh, data: ah2 }],
+            false,
+            true,
+            None,
+            1e-13,
+        );
+        let err_s = k_h2[0]
+            .iter()
+            .zip(k_ex_s[0].data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        let err_a = k_h2[1]
+            .iter()
+            .zip(k_ex_a[0].data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            err_s < 5e-3 && err_a < 1e-3,
+            "H2 COSX batch vs exact Direct-4c mismatch: err_s={err_s:.3e}, err_a={err_a:.3e}"
+        );
     }
 }

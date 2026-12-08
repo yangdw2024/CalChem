@@ -493,7 +493,8 @@ pub(crate) fn run_scrf_rhf_inner(
     for i in 0..n * n {
         h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
     }
-    let fock_builder = RksFockBuilder::with_jfit_basis(
+    let cosx_stages = calchem_scf::build_cosx_stages_if_needed(mol, basis, scf_opts, true)?;
+    let fock_builder = RksFockBuilder::with_jfit_and_cosx_stages(
         mol,
         basis,
         use_direct,
@@ -501,6 +502,7 @@ pub(crate) fn run_scrf_rhf_inner(
         scf_opts.use_gpu,
         None,
         scf_opts.jfit_basis,
+        cosx_stages,
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 
@@ -538,25 +540,31 @@ pub(crate) fn run_scrf_rhf_inner(
     for iter in 1..=scf_opts.max_iter {
         used_iter = iter;
 
+        let was_coarse = !acc.in_tight_pass();
         let (e_solv_elec, v_rf, _q) = rf.reaction_field(&p)?;
-        let g_2e = acc.update(
-            &fock_builder,
-            basis,
-            &p,
-            1.0,
-            None,
-            iter,
-            use_direct,
-            last_rms_d,
-            prev_diis_err,
-        );
-
         let mut f_0 = Matrix2D::zeros(n, n);
         let mut f = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            let f0_val = h_core.data[i] + g_2e.data[i];
-            f_0.data[i] = f0_val;
-            f.data[i] = f0_val + v_rf.data[i];
+        {
+            let g_2e = acc.update(
+                &fock_builder,
+                basis,
+                &p,
+                1.0,
+                None,
+                iter,
+                use_direct,
+                last_rms_d,
+                prev_diis_err,
+            );
+            for i in 0..n * n {
+                let f0_val = h_core.data[i] + g_2e.data[i];
+                f_0.data[i] = f0_val;
+                f.data[i] = f0_val + v_rf.data[i];
+            }
+        }
+        if was_coarse && acc.in_tight_pass() && scf_opts.use_cosx {
+            diis = DiisState::from_scf_options(scf_opts);
+            diis_pushed = 0;
         }
 
         let e_gas_like = compute_electronic_energy_rhf(&p, &h_core, &f_0);
@@ -778,8 +786,8 @@ pub(crate) fn run_scrf_rhf_inner(
 
     let wf = ScfWavefunction {
         density_fitting: scf_opts.density_fitting,
-        use_cosx: false,
-        cosx_grid: Default::default(),
+        use_cosx: scf_opts.use_cosx,
+        cosx_grid: scf_opts.cosx_grid,
         converged,
         iterations: used_iter,
         total_energy_hartree: solvated_energy,
@@ -874,7 +882,9 @@ pub(crate) fn run_scrf_rks_inner(
     for i in 0..n * n {
         h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
     }
-    let fock_builder = RksFockBuilder::with_jfit_basis(
+    let need_exx = xc.exact_exchange_fraction().abs() >= 1e-15 || xc.range_separated_params().is_some();
+    let cosx_stages = calchem_scf::build_cosx_stages_if_needed(mol, basis, scf_opts, need_exx)?;
+    let fock_builder = RksFockBuilder::with_jfit_and_cosx_stages(
         mol,
         basis,
         use_direct,
@@ -882,6 +892,7 @@ pub(crate) fn run_scrf_rks_inner(
         scf_opts.use_gpu,
         xc.range_separated_params(),
         scf_opts.jfit_basis,
+        cosx_stages,
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
     let e_disp = if xc == XcFunctional::Wb97xd {
@@ -923,33 +934,39 @@ pub(crate) fn run_scrf_rks_inner(
     for iter in 1..=scf_opts.max_iter {
         used_iter = iter;
 
+        let was_coarse = !acc.in_tight_pass();
         let (e_solv_elec, v_rf, _q) = rf.reaction_field(&p)?;
-        let g_2e = acc.update(
-            &fock_builder,
-            basis,
-            &p,
-            xc.exact_exchange_fraction(),
-            xc.range_separated_params(),
-            iter,
-            use_direct,
-            last_rms_d,
-            prev_diis_err,
-        );
         let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, &p);
 
         let mut f = Matrix2D::zeros(n, n);
-        for i in 0..n * n {
-            f.data[i] = h_core.data[i] + g_2e.data[i] + v_xc.data[i] + v_rf.data[i];
-        }
-
         let mut e_1e = 0.0;
         let mut e_2e = 0.0;
-        for mu in 0..n {
-            for nu in 0..n {
-                let p_val = p.get(mu, nu);
-                e_1e += p_val * h_core.get(mu, nu);
-                e_2e += 0.5 * p_val * g_2e.get(mu, nu);
+        {
+            let g_2e = acc.update(
+                &fock_builder,
+                basis,
+                &p,
+                xc.exact_exchange_fraction(),
+                xc.range_separated_params(),
+                iter,
+                use_direct,
+                last_rms_d,
+                prev_diis_err,
+            );
+            for i in 0..n * n {
+                f.data[i] = h_core.data[i] + g_2e.data[i] + v_xc.data[i] + v_rf.data[i];
             }
+            for mu in 0..n {
+                for nu in 0..n {
+                    let p_val = p.get(mu, nu);
+                    e_1e += p_val * h_core.get(mu, nu);
+                    e_2e += 0.5 * p_val * g_2e.get(mu, nu);
+                }
+            }
+        }
+        if was_coarse && acc.in_tight_pass() && scf_opts.use_cosx {
+            diis = DiisState::from_scf_options(scf_opts);
+            diis_pushed = 0;
         }
         let e_tot = e_1e + e_2e + e_xc + e_nuc + e_disp + e_solv_elec;
         energy_history.push(e_tot);
@@ -1178,8 +1195,8 @@ pub(crate) fn run_scrf_rks_inner(
 
     let wf = ScfWavefunction {
         density_fitting: scf_opts.density_fitting,
-        use_cosx: false,
-        cosx_grid: Default::default(),
+        use_cosx: scf_opts.use_cosx,
+        cosx_grid: scf_opts.cosx_grid,
         converged,
         iterations: used_iter,
         total_energy_hartree: solvated_energy,
@@ -1277,7 +1294,11 @@ pub fn run_scrf_unrestricted_with_grid(
         h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
     }
 
-    let fock_builder = UksFockBuilder::with_jfit_basis(
+    let need_exx_u = xc.map_or(true, |f| {
+        f.exact_exchange_fraction().abs() >= 1e-15 || f.range_separated_params().is_some()
+    });
+    let cosx_stages = calchem_scf::build_cosx_stages_if_needed(mol, basis, scf_opts, need_exx_u)?;
+    let fock_builder = UksFockBuilder::with_jfit_and_cosx_stages(
         mol,
         basis,
         use_direct,
@@ -1285,6 +1306,7 @@ pub fn run_scrf_unrestricted_with_grid(
         scf_opts.use_gpu,
         xc.and_then(|f| f.range_separated_params()),
         scf_opts.jfit_basis,
+        cosx_stages,
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol);
     let e_disp = if xc == Some(XcFunctional::Wb97xd) {
@@ -1349,18 +1371,7 @@ pub fn run_scrf_unrestricted_with_grid(
 
     for iter in 1..=scf_opts.max_iter {
         used_iter = iter;
-        let (ga, gb) = acc.update(
-            &fock_builder,
-            basis,
-            &pa,
-            &pb,
-            exx_frac,
-            range_sep,
-            iter,
-            use_direct,
-            last_rms_d,
-            prev_diis_err,
-        );
+        let was_coarse = !acc.in_tight_pass();
         let (e_xc, va_xc, vb_xc) = match (xc, &grid_opt, &vxc_engine) {
             (Some(func), Some(grid), Some(eng)) => eng.evaluate(basis, grid, func, &pa, &pb),
             _ => (0.0, Matrix2D::zeros(n, n), Matrix2D::zeros(n, n)),
@@ -1375,11 +1386,29 @@ pub fn run_scrf_unrestricted_with_grid(
         let mut fa = Matrix2D::zeros(n, n);
         let mut fb = Matrix2D::zeros(n, n);
         let mut e_1e_2e = 0.0;
-        for i in 0..n * n {
-            fa.data[i] = h_core.data[i] + ga.data[i] + va_xc.data[i] + v_rf.data[i];
-            fb.data[i] = h_core.data[i] + gb.data[i] + vb_xc.data[i] + v_rf.data[i];
-            e_1e_2e += pa.data[i] * (h_core.data[i] + 0.5 * ga.data[i])
-                + pb.data[i] * (h_core.data[i] + 0.5 * gb.data[i]);
+        {
+            let (ga, gb) = acc.update(
+                &fock_builder,
+                basis,
+                &pa,
+                &pb,
+                exx_frac,
+                range_sep,
+                iter,
+                use_direct,
+                last_rms_d,
+                prev_diis_err,
+            );
+            for i in 0..n * n {
+                fa.data[i] = h_core.data[i] + ga.data[i] + va_xc.data[i] + v_rf.data[i];
+                fb.data[i] = h_core.data[i] + gb.data[i] + vb_xc.data[i] + v_rf.data[i];
+                e_1e_2e += pa.data[i] * (h_core.data[i] + 0.5 * ga.data[i])
+                    + pb.data[i] * (h_core.data[i] + 0.5 * gb.data[i]);
+            }
+        }
+        if was_coarse && acc.in_tight_pass() && scf_opts.use_cosx {
+            diis = DiisState::from_scf_options(scf_opts);
+            diis_pushed = 0;
         }
         let e_tot = e_1e_2e + e_xc + e_nuc + e_disp + e_solv_elec;
         energy_history.push(e_tot);
@@ -1626,8 +1655,8 @@ pub fn run_scrf_unrestricted_with_grid(
 
     let wf = ScfWavefunction {
         density_fitting: scf_opts.density_fitting,
-        use_cosx: false,
-        cosx_grid: Default::default(),
+        use_cosx: scf_opts.use_cosx,
+        cosx_grid: scf_opts.cosx_grid,
         converged,
         iterations: used_iter,
         total_energy_hartree: solvated_energy,

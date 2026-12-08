@@ -16,12 +16,13 @@ fn water_b3lyp_631gd_rij_vs_exact_probe() {
     for bname in ["sto-3g", "6-31g", "6-31g(d)", "6-31g(d,p)"] {
         let basis = BasisSet::from_name(bname, &mol).unwrap();
         let engine = RiJEngine::new(&mol, &basis).unwrap();
-        let v = calchem_int::density_fitting::compute_2center_coulomb_metric(&engine.aux_basis);
+        let v = engine.effective_metric();
         let v_inv = engine.metric_factor.to_explicit_inverse();
         let vv_inv = calchem_tensor::matmul(&v, &v_inv);
+        let n_eff = v.rows;
         let mut max_id_err = 0.0_f64;
-        for i in 0..engine.aux_basis.n_aux {
-            for j in 0..engine.aux_basis.n_aux {
+        for i in 0..n_eff {
+            for j in 0..n_eff {
                 let target = if i == j { 1.0 } else { 0.0 };
                 max_id_err = max_id_err.max((vv_inv.get(i, j) - target).abs());
             }

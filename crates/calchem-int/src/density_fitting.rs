@@ -13,6 +13,7 @@
 use crate::boys::boys_batch;
 use crate::primitive::GaussianPair;
 use crate::screening::shell_pair_bounds;
+use calchem_basis::spherical::shell_cart_to_sph;
 use calchem_basis::{load_def2_jfit_for_element, primitive_norm, BasisSet, Shell, ShellType};
 use calchem_model::{CalcError, Molecule};
 use calchem_tensor::{Matrix2D, SpdFactor};
@@ -151,6 +152,7 @@ impl AuxiliaryBasisSet {
 
             // Compact stride for >30-atom globally unpolarized S/P molecules keeps N_aux bounded for GPU ERI3C.
             let compact_large = mol.atoms.len() > 30 && primary_max_l <= 1;
+            let has_diffuse = min_exp < 0.12;
 
             // L = 0 (S): spans full orbital-product exponent range [1.55*min_exp, 2.0*max_exp].
             let s_lo = min_exp * 1.55;
@@ -158,37 +160,63 @@ impl AuxiliaryBasisSet {
             let ratio_s = if compact_large {
                 2.45_f64.max((s_hi / s_lo).powf(1.0 / 9.0))
             } else {
-                2.00_f64
+                1.85_f64
             };
             push_ladder(atom_idx, center, ShellType::S, s_lo, s_hi, ratio_s);
 
             // L = 1 (P): fits s*p and p*d products (plus compact valence P on pure-S atoms like H).
+            // For diffuse primary bases (min_exp < 0.12), follow Stoychev-Auer-Neese (2017) product-space
+            // lower bounds instead of clamping at 0.35 so diffuse s*p products (~0.07-0.12) are accurately fitted.
             if aux_max_l_cap >= 1 {
                 if max_l == 0 {
-                    let p_lo = (min_exp * 1.80).max(0.35);
+                    let p_lo = if has_diffuse {
+                        (min_exp * 1.80).max(0.05)
+                    } else {
+                        (min_exp * 1.80).max(0.35)
+                    };
                     let p_hi = (max_exp * 1.50).min(15.0).max(p_lo);
                     let ratio_p = if compact_large { 2.80 } else { 2.45 };
                     push_ladder(atom_idx, center, ShellType::P, p_lo, p_hi, ratio_p);
                 } else {
                     let p_min_prim = l_min[1].min(min_exp);
-                    let p_lo = (p_min_prim * 1.85).max(0.35);
+                    let p_lo = if has_diffuse {
+                        (p_min_prim * 1.75).max(0.04)
+                    } else {
+                        (p_min_prim * 1.85).max(0.35)
+                    };
                     let p_hi_raw = (l_max[1] * 2.2).max(l_max[1] + l_max[0].min(60.0));
                     let p_hi = if compact_large {
                         p_hi_raw.min(45.0)
                     } else {
-                        p_hi_raw.min(450.0)
+                        p_hi_raw.min(120.0)
                     }
                     .max(p_lo);
-                    let ratio_p = if compact_large { 2.80 } else { 2.15 };
+                    let ratio_p = if compact_large {
+                        2.80
+                    } else if has_diffuse {
+                        2.30
+                    } else {
+                        2.15
+                    };
                     push_ladder(atom_idx, center, ShellType::P, p_lo, p_hi, ratio_p);
                 }
             }
 
-            // L = 2 (Cartesian D): fits p*p and s*d products. Geometric ratio 2.50, floor >= 0.42,
-            // and cap <= 450.0 prevent Cartesian r^2 S-trace linear dependence against the S ladder
-            // (keeping trunc == 0 on 3rd-row elements like S and on 48-atom pi-stacked dimers).
+            // L = 2 (spherical 5D via T_aux projection in RiJEngine): fits p*p and s*d products.
+            // Pure spherical projection removes Cartesian r^2 S-trace linear dependence completely,
+            // allowing diffuse product exponents (down to ~0.06) without rank truncation.
             if max_l >= 1 && aux_max_l_cap >= 2 && l_min[1].is_finite() {
-                let d_lo = (l_min[1] * 1.90).max(0.42);
+                let d_lo = if has_diffuse {
+                    let pp_lo = l_min[1] * 1.80;
+                    let sd_lo = if l_min[2].is_finite() {
+                        (l_min[0].min(min_exp) + l_min[2]) * 0.90
+                    } else {
+                        f64::INFINITY
+                    };
+                    pp_lo.min(sd_lo).max(0.055)
+                } else {
+                    (l_min[1] * 1.90).max(0.42)
+                };
                 let d_hi_raw = if l_max[2] > 0.0 {
                     (l_max[1] * 2.0).max(l_max[2] * 2.5)
                 } else {
@@ -197,21 +225,37 @@ impl AuxiliaryBasisSet {
                 let d_hi = if compact_large {
                     d_hi_raw.min(12.0)
                 } else {
-                    d_hi_raw.min(450.0)
+                    d_hi_raw.min(80.0)
                 }
                 .max(d_lo);
-                let ratio_d = if compact_large { 2.90 } else { 2.50 };
+                let ratio_d = if compact_large {
+                    2.90
+                } else if has_diffuse {
+                    2.48
+                } else {
+                    2.50
+                };
                 push_ladder(atom_idx, center, ShellType::D, d_lo, d_hi, ratio_d);
             }
 
-            // L = 3 (Cartesian F): fits p*d polarization products whenever primary has d-shells.
+            // L = 3 (spherical 7F via T_aux projection in RiJEngine): fits p*d polarization products.
             // Unpolarized S/P bases (max_l <= 1) automatically stay at L_aux <= 2 for GPU ERI3C.
             if max_l >= 2 && aux_max_l_cap >= 3 && l_min[2].is_finite() {
                 let p_min_eff = if l_min[1].is_finite() { l_min[1] } else { min_exp };
                 let p_max_eff = if l_max[1] > 0.0 { l_max[1].min(12.0) } else { 4.0 };
-                let f_lo = (p_min_eff + l_min[2]).max(if compact_large { 0.75 } else { 0.65 });
+                let f_lo = if has_diffuse {
+                    ((p_min_eff + l_min[2]) * 0.90).max(0.12)
+                } else {
+                    (p_min_eff + l_min[2]).max(if compact_large { 0.75 } else { 0.65 })
+                };
                 let f_hi = ((p_max_eff + l_max[2]) * 1.20).max(f_lo * 2.50);
-                let ratio_f = if compact_large { 2.60 } else { 2.20 };
+                let ratio_f = if compact_large {
+                    2.60
+                } else if has_diffuse {
+                    2.45
+                } else {
+                    2.20
+                };
                 push_ladder(atom_idx, center, ShellType::F, f_lo, f_hi, ratio_f);
             }
         }
@@ -1080,6 +1124,195 @@ pub fn shell_3center_block(p_shell: &AuxiliaryShell, i_shell: &Shell, j_shell: &
     out
 }
 
+/// Projects a Cartesian 2-center Coulomb metric $V_{\text{cart}}$ (`n_aux x n_aux`)
+/// into the pure spherical harmonic (`5D/7F`) auxiliary subspace: $V_{\text{sph}} = T_{\text{aux}}^T V_{\text{cart}} T_{\text{aux}}$.
+fn project_aux_metric_to_spherical(aux: &AuxiliaryBasisSet, v_cart: &Matrix2D) -> Matrix2D {
+    let n_cart = aux.n_aux;
+    let mut sph_offsets = Vec::with_capacity(aux.shells.len());
+    let mut n_sph = 0usize;
+    for sh in &aux.shells {
+        sph_offsets.push(n_sph);
+        n_sph += sh.shell_type.n_ao_spherical();
+    }
+    let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
+    let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+
+    // Step 1: tmp (n_cart x n_sph) = V_cart * T_aux (block-diagonal right multiplication)
+    let mut tmp = vec![0.0f64; n_cart * n_sph];
+    tmp.par_chunks_mut(n_sph)
+        .enumerate()
+        .for_each(|(r, tmp_row)| {
+            let v_row = &v_cart.data[r * n_cart..(r + 1) * n_cart];
+            for (sh_idx, sh) in aux.shells.iter().enumerate() {
+                let c_off = sh.ao_offset;
+                let s_off = sph_offsets[sh_idx];
+                match sh.shell_type {
+                    ShellType::S => tmp_row[s_off] = v_row[c_off],
+                    ShellType::P => {
+                        tmp_row[s_off..s_off + 3].copy_from_slice(&v_row[c_off..c_off + 3]);
+                    }
+                    ShellType::D => {
+                        for s in 0..5 {
+                            let mut acc = 0.0;
+                            for c in 0..6 {
+                                acc += v_row[c_off + c] * d_blk[c * 5 + s];
+                            }
+                            tmp_row[s_off + s] = acc;
+                        }
+                    }
+                    ShellType::F => {
+                        for s in 0..7 {
+                            let mut acc = 0.0;
+                            for c in 0..10 {
+                                acc += v_row[c_off + c] * f_blk[c * 7 + s];
+                            }
+                            tmp_row[s_off + s] = acc;
+                        }
+                    }
+                }
+            }
+        });
+
+    // Step 2: V_sph (n_sph x n_sph) = T_aux^T * tmp (block-diagonal left multiplication)
+    let mut v_sph = Matrix2D::zeros(n_sph, n_sph);
+    for (sh_idx, sh) in aux.shells.iter().enumerate() {
+        let c_off = sh.ao_offset;
+        let s_off = sph_offsets[sh_idx];
+        match sh.shell_type {
+            ShellType::S => {
+                v_sph.data[s_off * n_sph..(s_off + 1) * n_sph]
+                    .copy_from_slice(&tmp[c_off * n_sph..(c_off + 1) * n_sph]);
+            }
+            ShellType::P => {
+                v_sph.data[s_off * n_sph..(s_off + 3) * n_sph]
+                    .copy_from_slice(&tmp[c_off * n_sph..(c_off + 3) * n_sph]);
+            }
+            ShellType::D => {
+                for s in 0..5 {
+                    let dst = &mut v_sph.data[(s_off + s) * n_sph..(s_off + s + 1) * n_sph];
+                    for c in 0..6 {
+                        let w = d_blk[c * 5 + s];
+                        if w != 0.0 {
+                            let src = &tmp[(c_off + c) * n_sph..(c_off + c + 1) * n_sph];
+                            for col in 0..n_sph {
+                                dst[col] += w * src[col];
+                            }
+                        }
+                    }
+                }
+            }
+            ShellType::F => {
+                for s in 0..7 {
+                    let dst = &mut v_sph.data[(s_off + s) * n_sph..(s_off + s + 1) * n_sph];
+                    for c in 0..10 {
+                        let w = f_blk[c * 7 + s];
+                        if w != 0.0 {
+                            let src = &tmp[(c_off + c) * n_sph..(c_off + c + 1) * n_sph];
+                            for col in 0..n_sph {
+                                dst[col] += w * src[col];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Enforce exact symmetry against floating-point rounding
+    for i in 0..n_sph {
+        for j in 0..i {
+            let avg = 0.5 * (v_sph.data[i * n_sph + j] + v_sph.data[j * n_sph + i]);
+            v_sph.data[i * n_sph + j] = avg;
+            v_sph.data[j * n_sph + i] = avg;
+        }
+    }
+    v_sph
+}
+
+/// Projects a Cartesian auxiliary vector `v_cart` into spherical auxiliary space: `v_sph = T_aux^T v_cart`.
+fn project_cart_to_sph_vec(aux: &AuxiliaryBasisSet, v_cart: &[f64]) -> Vec<f64> {
+    let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
+    let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+    let n_sph: usize = aux.shells.iter().map(|s| s.shell_type.n_ao_spherical()).sum();
+    let mut v_sph = vec![0.0f64; n_sph];
+    let mut s_off = 0usize;
+    for sh in &aux.shells {
+        let c_off = sh.ao_offset;
+        match sh.shell_type {
+            ShellType::S => {
+                v_sph[s_off] = v_cart[c_off];
+                s_off += 1;
+            }
+            ShellType::P => {
+                v_sph[s_off..s_off + 3].copy_from_slice(&v_cart[c_off..c_off + 3]);
+                s_off += 3;
+            }
+            ShellType::D => {
+                for s in 0..5 {
+                    let mut acc = 0.0;
+                    for c in 0..6 {
+                        acc += d_blk[c * 5 + s] * v_cart[c_off + c];
+                    }
+                    v_sph[s_off + s] = acc;
+                }
+                s_off += 5;
+            }
+            ShellType::F => {
+                for s in 0..7 {
+                    let mut acc = 0.0;
+                    for c in 0..10 {
+                        acc += f_blk[c * 7 + s] * v_cart[c_off + c];
+                    }
+                    v_sph[s_off + s] = acc;
+                }
+                s_off += 7;
+            }
+        }
+    }
+    v_sph
+}
+
+/// Lifts a spherical auxiliary solution vector `x_sph` back to Cartesian contraction weights: `x_cart = T_aux x_sph`.
+fn lift_sph_to_cart_vec(aux: &AuxiliaryBasisSet, x_sph: &[f64]) -> Vec<f64> {
+    let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
+    let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+    let mut x_cart = vec![0.0f64; aux.n_aux];
+    let mut s_off = 0usize;
+    for sh in &aux.shells {
+        let c_off = sh.ao_offset;
+        match sh.shell_type {
+            ShellType::S => {
+                x_cart[c_off] = x_sph[s_off];
+                s_off += 1;
+            }
+            ShellType::P => {
+                x_cart[c_off..c_off + 3].copy_from_slice(&x_sph[s_off..s_off + 3]);
+                s_off += 3;
+            }
+            ShellType::D => {
+                for c in 0..6 {
+                    let mut acc = 0.0;
+                    for s in 0..5 {
+                        acc += d_blk[c * 5 + s] * x_sph[s_off + s];
+                    }
+                    x_cart[c_off + c] = acc;
+                }
+                s_off += 5;
+            }
+            ShellType::F => {
+                for c in 0..10 {
+                    let mut acc = 0.0;
+                    for s in 0..7 {
+                        acc += f_blk[c * 7 + s] * x_sph[s_off + s];
+                    }
+                    x_cart[c_off + c] = acc;
+                }
+                s_off += 7;
+            }
+        }
+    }
+    x_cart
+}
+
 // ---------------------------------------------------------------------------
 // RI-J Coulomb Matrix Builder
 // ---------------------------------------------------------------------------
@@ -1095,6 +1328,7 @@ struct GpuRijStreamState {
 pub struct RiJEngine {
     pub use_gpu: bool,
     pub aux_basis: AuxiliaryBasisSet,
+    pub spherical_aux: bool,
     pub metric_factor: SpdFactor,
     pub metric_truncated_modes: usize,
     pub cached_b: Option<Vec<f64>>,
@@ -1179,8 +1413,18 @@ impl RiJEngine {
         let t_m0 = std::time::Instant::now();
         let v = compute_2center_coulomb_metric(&aux_basis);
         let d_m2c = t_m0.elapsed();
+        let spherical_aux = matches!(choice, calchem_model::JFitBasis::Auto)
+            && aux_basis
+                .shells
+                .iter()
+                .any(|s| s.shell_type.angular_momentum() >= 2);
         let t_f0 = std::time::Instant::now();
-        let metric_factor = SpdFactor::for_solve(&v, 1e-12)?;
+        let metric_factor = if spherical_aux {
+            let v_sph = project_aux_metric_to_spherical(&aux_basis, &v);
+            SpdFactor::for_solve(&v_sph, 1e-12)?
+        } else {
+            SpdFactor::for_solve(&v, 1e-12)?
+        };
         let d_mfac = t_f0.elapsed();
         let metric_truncated_modes = metric_factor.n_truncated;
 
@@ -1214,6 +1458,7 @@ impl RiJEngine {
             return Ok(Self {
                 use_gpu,
                 aux_basis,
+                spherical_aux,
                 metric_factor,
                 metric_truncated_modes,
                 cached_b: None,
@@ -1525,6 +1770,7 @@ impl RiJEngine {
         Ok(Self {
             use_gpu,
             aux_basis,
+            spherical_aux,
             metric_factor,
             metric_truncated_modes,
             cached_b, packed_b, gpu_streamer, packed_pairs,
@@ -1563,6 +1809,7 @@ impl RiJEngine {
         Ok(Self {
             use_gpu: false,
             aux_basis,
+            spherical_aux: false,
             metric_factor,
             metric_truncated_modes,
             cached_b: None, packed_b: None, gpu_streamer: None, packed_pairs: Vec::new(),
@@ -1576,6 +1823,37 @@ impl RiJEngine {
     #[inline]
     pub fn has_cached_tensor(&self) -> bool {
         self.cached_b.is_some() || self.packed_b.is_some() || self.gpu_streamer.is_some()
+    }
+
+    /// Returns the 2-center Coulomb metric matrix in the active auxiliary representation
+    /// (pure spherical `5D/7F` when `spherical_aux` is active, else full Cartesian).
+    pub fn effective_metric(&self) -> Matrix2D {
+        let v_cart = compute_2center_coulomb_metric(&self.aux_basis);
+        if self.spherical_aux {
+            project_aux_metric_to_spherical(&self.aux_basis, &v_cart)
+        } else {
+            v_cart
+        }
+    }
+
+    /// Solves the RI-J Coulomb metric equation in either pure spherical (`5D/7F`)
+    /// or full Cartesian auxiliary space, returning Cartesian contraction weights `x_cart`.
+    pub fn solve_metric_cart(&self, v_cart: &[f64]) -> Vec<f64> {
+        if self.spherical_aux {
+            let v_sph = project_cart_to_sph_vec(&self.aux_basis, v_cart);
+            let x_sph = self.metric_factor.solve(&v_sph);
+            lift_sph_to_cart_vec(&self.aux_basis, &x_sph)
+        } else {
+            self.metric_factor.solve(v_cart)
+        }
+    }
+
+    /// Evaluates fitted Coulomb matrices for a batch of symmetric AO densities (e.g., TD-DFT response).
+    pub fn build_coulomb_batch(&self, primary: &BasisSet, densities: &[Matrix2D]) -> Vec<Matrix2D> {
+        densities
+            .iter()
+            .map(|d| self.build_coulomb(primary, d))
+            .collect()
     }
 
     fn pack_density(&self, density: &Matrix2D) -> Vec<f64> {
@@ -1634,7 +1912,7 @@ impl RiJEngine {
                 used_gpu_v = true; // host slice valid
             }
             if used_gpu_v {
-                let x_vec = self.metric_factor.solve(&v_vec);
+                let x_vec = self.solve_metric_cart(&v_vec);
                 let mut j_data = vec![0.0; width];
                 let mut used_gpu_j = false;
                 if self.use_gpu {
@@ -1700,7 +1978,7 @@ impl RiJEngine {
                 }
             }
             if ok {
-                let x_vec = self.metric_factor.solve(&v_vec);
+                let x_vec = self.solve_metric_cart(&v_vec);
                 let mut j_data = vec![0.0; width];
                 if stream_state.streamer.pass2_begin() {
                     for &(sh_start, sh_len, ao_start, chunk_n_aux) in &stream_state.chunks {
@@ -1761,7 +2039,7 @@ impl RiJEngine {
                     .collect();
             }
 
-            let x_vec = self.metric_factor.solve(&v_vec);
+            let x_vec = self.solve_metric_cart(&v_vec);
             let mut j_data = vec![0.0; width];
             let mut used_gpu = false;
             if self.use_gpu {
@@ -1852,7 +2130,7 @@ impl RiJEngine {
             .collect();
 
         // 2. Solve V x = v via Cholesky factor (or pseudoinverse fallback)
-        let x_vec = self.metric_factor.solve(&v_vec);
+        let x_vec = self.solve_metric_cart(&v_vec);
 
         // 3. Pass 2: accumulate J_μν = ∑_P (P|μν) x_P
         let primary_pairs: Vec<(usize, usize)> = (0..n_primary_shells)
@@ -2261,7 +2539,7 @@ impl RiJEngine {
         };
 
         // 2. Solve V x = v via Cholesky factor (or pseudoinverse fallback)
-        let x_vec = self.metric_factor.solve(&v_vec);
+        let x_vec = self.solve_metric_cart(&v_vec);
 
         // 3. 3-center derivative contribution: sum_{P,mu,nu} x_P P_{mu,nu} d(P|mu nu)/dR
         let mut grad_3c_opt: Option<Vec<[f64; 3]>> = None;
@@ -3385,5 +3663,100 @@ mod tests {
             assert!(err < 1e-11, "OOM on-the-fly fallback mismatch: {err:.3e}");
             assert!(oom.gpu_fallback_invocations.load(Ordering::Relaxed) >= 1);
         }
+    }
+
+    #[test]
+    fn test_diffuse_spherical_auto_jfit_accuracy_and_gradient_parity() {
+        let _gpu_guard = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let h2o = Molecule::new(
+            vec![
+                Atom::from_bohr("O", [0.0, 0.0, 0.1173]).unwrap(),
+                Atom::from_bohr("H", [0.0, 1.4309, -0.8867]).unwrap(),
+                Atom::from_bohr("H", [0.0, -1.4309, -0.8867]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        for basis_name in ["6-31+g(d,p)", "6-311+g(d,p)", "def2-svpd"] {
+            let bs = BasisSet::from_name(basis_name, &h2o).unwrap();
+            let rij = RiJEngine::new(&h2o, &bs).unwrap();
+            assert!(rij.spherical_aux, "{basis_name} must use spherical aux projection");
+            assert_eq!(
+                rij.metric_truncated_modes, 0,
+                "{basis_name} spherical AutoAux metric must be full-rank (trunc == 0)"
+            );
+
+            // Physical smooth density from overlap inverse proxy: P = 0.05 * I + localized off-diag
+            let n = bs.n_ao;
+            let mut p = Matrix2D::zeros(n, n);
+            for i in 0..n {
+                p.set(i, i, 0.08);
+                if i + 1 < n {
+                    p.set(i, i + 1, 0.015);
+                    p.set(i + 1, i, 0.015);
+                }
+            }
+            let j_ri = rij.build_coulomb(&bs, &p);
+            let direct = crate::direct_fock::DirectFockEngine::new(&bs, 1e-13);
+            let j_ex = direct.build_rks(&bs, &p.data, 0.0, 1e-13);
+            let mut ej_ri = 0.0;
+            let mut ej_ex = 0.0;
+            for k in 0..n * n {
+                ej_ri += 0.5 * p.data[k] * j_ri.data[k];
+                ej_ex += 0.5 * p.data[k] * j_ex[k];
+            }
+            let diff_kcal = (ej_ri - ej_ex).abs() * 627.509474;
+            assert!(
+                diff_kcal < 0.05,
+                "{basis_name} diffuse AutoAux Coulomb error too large: {diff_kcal:.5} kcal/mol"
+            );
+
+            // Batch API matches single call identically
+            let j_batch = rij.build_coulomb_batch(&bs, &[p.clone(), p.clone()]);
+            assert_eq!(j_batch.len(), 2);
+            let batch_err = j_batch[1]
+                .data
+                .iter()
+                .zip(&j_ri.data)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(batch_err < 1e-14);
+        }
+
+        // Verify spherical aux analytical Coulomb gradient vs central finite differences on 6-31+G(d,p)
+        let bs = BasisSet::from_name("6-31+g(d,p)", &h2o).unwrap();
+        let n = bs.n_ao;
+        let mut p = Matrix2D::zeros(n, n);
+        for i in 0..n {
+            p.set(i, i, 0.10);
+            if i + 1 < n {
+                p.set(i, i + 1, 0.02);
+                p.set(i + 1, i, 0.02);
+            }
+        }
+        let rij = RiJEngine::new(&h2o, &bs).unwrap();
+        let g_ana = rij.compute_coulomb_gradient(h2o.atoms.len(), &bs, &p).unwrap();
+        let h = 1e-5;
+        let eval_ej = |mol_d: &Molecule| -> f64 {
+            let bs_d = BasisSet::from_name("6-31+g(d,p)", mol_d).unwrap();
+            let rij_d = RiJEngine::new(mol_d, &bs_d).unwrap();
+            let j_d = rij_d.build_coulomb(&bs_d, &p);
+            0.5 * p.data.iter().zip(&j_d.data).map(|(a, b)| a * b).sum::<f64>()
+        };
+        let mut max_g_err = 0.0f64;
+        for a in 0..h2o.atoms.len() {
+            for q in 0..3 {
+                let mut mp = h2o.clone();
+                let mut mm = h2o.clone();
+                mp.atoms[a].position_bohr[q] += h;
+                mm.atoms[a].position_bohr[q] -= h;
+                let g_fd = (eval_ej(&mp) - eval_ej(&mm)) / (2.0 * h);
+                max_g_err = max_g_err.max((g_ana[a][q] - g_fd).abs());
+            }
+        }
+        assert!(
+            max_g_err < 1e-6,
+            "Spherical AutoAux diffuse RI-J analytical gradient vs FD mismatch: {max_g_err:.3e}"
+        );
     }
 }

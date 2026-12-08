@@ -8,7 +8,9 @@ pub mod uhf;
 pub mod uks;
 
 pub use diis::DiisState;
-pub use fock_builder::{RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder};
+pub use fock_builder::{
+    CosxStageEngines, RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder,
+};
 pub use guess::{sad_guess, sad_guess_uhf, InitialGuess};
 pub use rhf::{rhf, rhf_with_guess};
 pub use rks::{rks, rks_with_grid, rks_with_grid_and_guess};
@@ -27,6 +29,7 @@ pub fn should_use_direct(
             let budget = std::env::var("CALCHEM_MAX_ERI_BYTES").ok()
                 .and_then(|v| v.parse::<u128>().ok()).unwrap_or(4 << 30);
             opts.density_fitting
+                || opts.use_cosx
                 || (opts.use_gpu && calchem_int::is_cuda_available())
                 || stored_eri_estimate(basis).max((basis.n_ao as u128).pow(4) * 8) > budget
         }
@@ -301,7 +304,7 @@ pub fn scf_commutator(
     }
 }
 
-pub(crate) fn build_cosx_stages_if_needed(
+pub fn build_cosx_stages_if_needed(
     mol: &calchem_model::Molecule,
     basis: &calchem_basis::BasisSet,
     opts: &calchem_model::ScfOptions,

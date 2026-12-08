@@ -747,9 +747,11 @@ fn test_davidson_edge_cases_nstates_ge_dim_zero_bad_opts_and_rpa_instability() {
     let bad_n = TddftOptions { n_states: 0, ..Default::default() };
     assert!(calchem_tddft::run_cis(&mol, &bs, &bad_n).is_err());
 
-    let mut df_opts = TddftOptions::default();
-    df_opts.scf_options.density_fitting = true;
-    assert!(run_tddft(&mol, &bs, Some(XcFunctional::B3lyp), &df_opts).is_err());
+    // RI-J + stored-ERI combination must still be rejected cleanly
+    let mut bad_df_stored = TddftOptions::default();
+    bad_df_stored.scf_options.density_fitting = true;
+    bad_df_stored.scf_options.direct = Some(false);
+    assert!(run_tddft(&mol, &bs, Some(XcFunctional::B3lyp), &bad_df_stored).is_err());
 
     let wfn = rhf(&mol, &bs, &ScfOptions::default()).unwrap();
     let bad_iter = TddftOptions { max_iter: 0, ..Default::default() };
@@ -800,4 +802,65 @@ fn test_tddft_spherical_and_canonical_orth_n_mo_lt_n_ao() {
     assert!(res_ld.scf_wavefunction.diagnostics.lindep_dropped_modes > 0);
     assert!(res_ld.scf_wavefunction.n_mo < bs.n_ao_spherical());
     assert_eq!(res_ld.states.len(), 4);
+}
+
+#[test]
+fn test_tddft_rijcosx_tda_and_full_lr_parity_gpu() {
+    let mol = water_mol([0.0, 0.0, 0.0]);
+    let bs = BasisSet::from_name("6-31g(d,p)", &mol).unwrap();
+
+    for tda in [true, false] {
+        let exact_opts = TddftOptions {
+            n_states: 3,
+            tda,
+            manifold: SpinManifold::Both,
+            grid_level: GridLevel::Fine,
+            scf_options: ScfOptions {
+                use_gpu: true,
+                conv_energy: 1e-10,
+                conv_density: 1e-9,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rijcosx_opts = TddftOptions {
+            n_states: 3,
+            tda,
+            manifold: SpinManifold::Both,
+            grid_level: GridLevel::Fine,
+            scf_options: ScfOptions {
+                use_gpu: true,
+                density_fitting: true,
+                use_cosx: true,
+                cosx_grid: calchem_model::CosxGridLevel::Medium,
+                conv_energy: 1e-10,
+                conv_density: 1e-9,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let ref_res = run_tddft(&mol, &bs, Some(XcFunctional::B3lyp), &exact_opts).unwrap();
+        let rc_res = run_tddft(&mol, &bs, Some(XcFunctional::B3lyp), &rijcosx_opts).unwrap();
+        assert_eq!(ref_res.states.len(), rc_res.states.len());
+        for (a, b) in ref_res.states.iter().zip(rc_res.states.iter()) {
+            assert_eq!(a.multiplicity, b.multiplicity);
+            let de = (a.excitation_energy_ev - b.excitation_energy_ev).abs();
+            assert!(
+                de < 0.015,
+                "RIJCOSX TD-DFT (tda={tda}) state {} mismatch: ref={:.5} eV, rc={:.5} eV, diff={de:.5} eV",
+                a.label,
+                a.excitation_energy_ev,
+                b.excitation_energy_ev
+            );
+        }
+        if calchem_int::is_cuda_available() {
+            assert!(
+                rc_res.gpu_kernel_invocations > 0 && rc_res.gpu_fallback_invocations == 0,
+                "Expected clean GPU RIJCOSX TD-DFT telemetry: k={}, fb={}",
+                rc_res.gpu_kernel_invocations,
+                rc_res.gpu_fallback_invocations
+            );
+        }
+    }
 }

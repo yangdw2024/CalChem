@@ -136,7 +136,8 @@ fn p0_02_invalid_arguments_and_combinations_fail_cleanly() {
         ("zero_max_iter", &["--task", "energy", "--max-iter", "0"]),
         ("zero_nstates", &["--task", "tddft", "--nstates", "0"]),
         ("resume_on_energy", &["--task", "energy", "--resume", "dummy.json"]),
-        ("rij_on_tddft", &["--task", "tddft", "--rij"]),
+        ("cosx_on_freq", &["--task", "freq", "--cosx"]),
+        ("rijcosx_and_stored", &["--task", "tddft", "--rijcosx", "--stored"]),
     ];
 
     for (name, extra) in cases {

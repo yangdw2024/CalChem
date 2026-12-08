@@ -9,6 +9,7 @@
 use calchem_basis::BasisSet;
 use calchem_tensor::{gemm_nn_into, gemm_nt_into, Matrix2D};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ao_grid::{eval_aos_grad, eval_aos_grad_filtered, AoGradVal, PrecomputedAoShell};
 use crate::grid::{GridPoint, MolecularGrid};
@@ -19,6 +20,24 @@ const FXC_GEMM_BATCH: usize = 128;
 /// Ground-state total density screening cutoff (avoids divergent $\rho^{-2/3}$ / $\rho^{-8/3}$ vacuum tails).
 const FXC_RHO_CUTOFF: f64 = 1e-12;
 const GAMMA_ANISO_CUTOFF: f64 = 1e-28;
+
+#[inline]
+fn fxc_part1by2_u32(mut x: u32) -> u32 {
+    x &= 0x0000_03ff;
+    x = (x | (x << 16)) & 0x0300_00ff;
+    x = (x | (x << 8)) & 0x0300_f00f;
+    x = (x | (x << 4)) & 0x030c_30c3;
+    x = (x | (x << 2)) & 0x0924_9249;
+    x
+}
+
+#[inline]
+fn fxc_morton_key_3d(coords: [f64; 3], min_c: [f64; 3], inv_span: [f64; 3]) -> u32 {
+    let ix = ((coords[0] - min_c[0]) * inv_span[0]).clamp(0.0, 1023.0) as u32;
+    let iy = ((coords[1] - min_c[1]) * inv_span[1]).clamp(0.0, 1023.0) as u32;
+    let iz = ((coords[2] - min_c[2]) * inv_span[2]).clamp(0.0, 1023.0) as u32;
+    fxc_part1by2_u32(ix) | (fxc_part1by2_u32(iy) << 1) | (fxc_part1by2_u32(iz) << 2)
+}
 
 fn fxc_budget_bytes() -> usize {
     std::env::var("CALCHEM_MAX_FXC_BYTES")
@@ -163,12 +182,115 @@ struct ActiveFxcPoint {
     triplet: SpinChannelKernel,
 }
 
-/// Precomputed adiabatic $f_{\text{xc}}$ operator on a molecular grid.
+#[inline]
+fn compute_fxc_point_kernels(
+    func: XcFunctional,
+    is_gga: bool,
+    rho_t: f64,
+    grad_rho_t: [f64; 3],
+) -> ([f64; 3], SpinChannelKernel, SpinChannelKernel) {
+    let rho_s = 0.5 * rho_t;
+    let g_s = [
+        0.5 * grad_rho_t[0],
+        0.5 * grad_rho_t[1],
+        0.5 * grad_rho_t[2],
+    ];
+    let gamma_s = dot3(g_s, g_s);
+    let out0 = eval_xc_spin(func, rho_s, rho_s, gamma_s, gamma_s, gamma_s);
+
+    // Relative density step guarantees rho_s +/- 2*hr > 0 everywhere.
+    let hr = 1e-5 * rho_s;
+
+    // --- Singlet kernel (spin-symmetric perturbation) ---
+    let eval_s = |r: f64, g: f64| -> (f64, f64) {
+        let o = eval_xc_spin(func, r, r, g, g, g);
+        (o.v_rho_a, 2.0 * o.v_gamma_aa + o.v_gamma_ab)
+    };
+    let (vr_m2, ug_m2) = eval_s(rho_s - 2.0 * hr, gamma_s);
+    let (vr_m1, ug_m1) = eval_s(rho_s - hr, gamma_s);
+    let (vr_p1, ug_p1) = eval_s(rho_s + hr, gamma_s);
+    let (vr_p2, ug_p2) = eval_s(rho_s + 2.0 * hr, gamma_s);
+    let inv_12hr = 1.0 / (12.0 * hr);
+
+    let k_rr_s = (vr_m2 - 8.0 * vr_m1 + 8.0 * vr_p1 - vr_p2) * inv_12hr;
+    let (k_rg_s, k_gg_s, u_iso_s) = if is_gga {
+        let k_rg = (ug_m2 - 8.0 * ug_m1 + 8.0 * ug_p1 - ug_p2) * inv_12hr;
+        let u_iso = 2.0 * out0.v_gamma_aa + out0.v_gamma_ab;
+        let k_gg = if gamma_s > GAMMA_ANISO_CUTOFF {
+            let hg = 1e-5 * gamma_s;
+            let (_, u_gm2) = eval_s(rho_s, gamma_s - 2.0 * hg);
+            let (_, u_gm1) = eval_s(rho_s, gamma_s - hg);
+            let (_, u_gp1) = eval_s(rho_s, gamma_s + hg);
+            let (_, u_gp2) = eval_s(rho_s, gamma_s + 2.0 * hg);
+            2.0 * (u_gm2 - 8.0 * u_gm1 + 8.0 * u_gp1 - u_gp2) / (12.0 * hg)
+        } else {
+            0.0
+        };
+        (k_rg, k_gg, u_iso)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    // --- Triplet kernel (spin-antisymmetric perturbation; odd symmetry halves evaluations!) ---
+    let eval_t = |tau: f64, zeta: f64| -> (f64, f64) {
+        let o = eval_xc_spin(
+            func,
+            rho_s + tau,
+            rho_s - tau,
+            gamma_s + zeta,
+            gamma_s,
+            gamma_s - zeta,
+        );
+        (0.5 * (o.v_rho_a - o.v_rho_b), o.v_gamma_aa - o.v_gamma_bb)
+    };
+    let (vt_1, ut_1) = eval_t(hr, 0.0);
+    let (vt_2, ut_2) = eval_t(2.0 * hr, 0.0);
+    let inv_6hr = 1.0 / (6.0 * hr);
+
+    let k_rr_t = (8.0 * vt_1 - vt_2) * inv_6hr;
+    let (k_rg_t, k_gg_t, u_iso_t) = if is_gga {
+        let k_rg = (8.0 * ut_1 - ut_2) * inv_6hr;
+        let u_iso = 2.0 * out0.v_gamma_aa - out0.v_gamma_ab;
+        let k_gg = if gamma_s > GAMMA_ANISO_CUTOFF {
+            let hg = 1e-5 * gamma_s;
+            let (_, u_z1) = eval_t(0.0, hg);
+            let (_, u_z2) = eval_t(0.0, 2.0 * hg);
+            2.0 * (8.0 * u_z1 - u_z2) / (6.0 * hg)
+        } else {
+            0.0
+        };
+        (k_rg, k_gg, u_iso)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    (
+        g_s,
+        SpinChannelKernel {
+            k_rr: k_rr_s,
+            k_rg: k_rg_s,
+            k_gg: k_gg_s,
+            u_iso: u_iso_s,
+        },
+        SpinChannelKernel {
+            k_rr: k_rr_t,
+            k_rg: k_rg_t,
+            k_gg: k_gg_t,
+            u_iso: u_iso_t,
+        },
+    )
+}
+
+/// Precomputed adiabatic $f_{\text{xc}}$ operator on a molecular grid (CPU + optional CUDA GPU residency).
 pub struct FxcKernel {
     func: XcFunctional,
     n_ao: usize,
+    use_gpu: bool,
     shells: Vec<PrecomputedAoShell>,
     points: Vec<ActiveFxcPoint>,
+    gpu_grid: Option<calchem_cuda::GpuVxcGrid>,
+    gpu_kernel_invocations: AtomicUsize,
+    gpu_fallback_invocations: AtomicUsize,
 }
 
 impl FxcKernel {
@@ -179,10 +301,263 @@ impl FxcKernel {
         func: XcFunctional,
         density_total: &Matrix2D,
     ) -> Self {
+        Self::new_with_gpu(basis, grid, func, density_total, false)
+    }
+
+    /// Precomputes both Singlet and Triplet adiabatic XC kernels with optional GPU-resident `GpuVxcGrid` acceleration.
+    pub fn new_with_gpu(
+        basis: &BasisSet,
+        grid: &MolecularGrid,
+        func: XcFunctional,
+        density_total: &Matrix2D,
+        use_gpu: bool,
+    ) -> Self {
         let n = basis.n_ao;
         let shells = PrecomputedAoShell::from_basis(basis);
         let p_slice = &density_total.data;
         let is_gga = func.is_gga();
+
+        // Fast GPU initialization path: upload Morton-sorted grid ONCE, compute ground-state rho/grad on GPU,
+        // compute local f_xc invariants in parallel on CPU, and upload [n_pts * 7] singlet/triplet invariants.
+        if use_gpu && n > 0 && !grid.points.is_empty() && calchem_cuda::is_cuda_available() {
+            let mut g_min = [f64::INFINITY; 3];
+            let mut g_max = [-f64::INFINITY; 3];
+            let mut active_indices = Vec::with_capacity(grid.points.len());
+            for (orig_g, gp) in grid.points.iter().enumerate() {
+                if gp.weight.abs() < 1e-22 {
+                    continue;
+                }
+                active_indices.push(orig_g);
+                for q in 0..3 {
+                    if gp.coords[q] < g_min[q] {
+                        g_min[q] = gp.coords[q];
+                    }
+                    if gp.coords[q] > g_max[q] {
+                        g_max[q] = gp.coords[q];
+                    }
+                }
+            }
+            if !active_indices.is_empty() {
+                let inv_span = std::array::from_fn(|q| {
+                    let span = g_max[q] - g_min[q];
+                    if span > 1e-12 {
+                        1023.0 / span
+                    } else {
+                        0.0
+                    }
+                });
+                let mut keyed: Vec<(u32, usize)> = active_indices
+                    .into_iter()
+                    .map(|orig_g| (fxc_morton_key_3d(grid.points[orig_g].coords, g_min, inv_span), orig_g))
+                    .collect();
+                keyed.sort_unstable_by_key(|&(k, idx)| (k, idx));
+                let sorted_indices: Vec<usize> = keyed.into_iter().map(|(_, idx)| idx).collect();
+                let raw_chunks: Vec<&[usize]> = sorted_indices.chunks(FXC_GEMM_BATCH).collect();
+
+                let batch_meta: Vec<(Vec<usize>, &[usize])> = raw_chunks
+                    .par_iter()
+                    .map(|&pt_idxs| {
+                        let mut min_c = [f64::INFINITY; 3];
+                        let mut max_c = [-f64::INFINITY; 3];
+                        for &orig_g in pt_idxs {
+                            let gp = &grid.points[orig_g];
+                            for q in 0..3 {
+                                if gp.coords[q] < min_c[q] {
+                                    min_c[q] = gp.coords[q];
+                                }
+                                if gp.coords[q] > max_c[q] {
+                                    max_c[q] = gp.coords[q];
+                                }
+                            }
+                        }
+                        let center = [
+                            0.5 * (min_c[0] + max_c[0]),
+                            0.5 * (min_c[1] + max_c[1]),
+                            0.5 * (min_c[2] + max_c[2]),
+                        ];
+                        let r_box = {
+                            let dx = max_c[0] - center[0];
+                            let dy = max_c[1] - center[1];
+                            let dz = max_c[2] - center[2];
+                            (dx * dx + dy * dy + dz * dz).sqrt()
+                        };
+                        let mut cand_shell_idxs = Vec::new();
+                        for (si, sh) in shells.iter().enumerate() {
+                            let dx = sh.center[0] - center[0];
+                            let dy = sh.center[1] - center[1];
+                            let dz = sh.center[2] - center[2];
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            let thresh = r_box + sh.r_cutoff + 1e-12;
+                            if d2 <= thresh * thresh {
+                                cand_shell_idxs.push(si);
+                            }
+                        }
+                        (cand_shell_idxs, pt_idxs)
+                    })
+                    .collect();
+
+                let mut gpu_shells = Vec::with_capacity(shells.len());
+                let mut gpu_prims = Vec::new();
+                let mut gpu_comps = Vec::new();
+                for sh in &shells {
+                    let prim_start = gpu_prims.len() as i32;
+                    for pr in &sh.prims {
+                        gpu_prims.push(calchem_cuda::AoPrimGpu {
+                            exponent: pr.exponent,
+                            weighted_norm: pr.weighted_norm,
+                        });
+                    }
+                    let comp_start = gpu_comps.len() as i32;
+                    for (ic, &c) in sh.comps.iter().enumerate() {
+                        gpu_comps.push(calchem_cuda::AoCompGpu {
+                            scale: sh.comp_scales[ic],
+                            lx: c[0] as i32,
+                            ly: c[1] as i32,
+                            lz: c[2] as i32,
+                            _pad: 0,
+                        });
+                    }
+                    gpu_shells.push(calchem_cuda::AoShellGpu {
+                        center: sh.center,
+                        r2_cutoff: sh.r2_cutoff,
+                        ao_offset: sh.ao_offset as i32,
+                        n_funcs: sh.comps.len() as i32,
+                        prim_start,
+                        n_prims: sh.prims.len() as i32,
+                        comp_start,
+                        atom_index: sh.atom_index as i32,
+                    });
+                }
+
+                let mut gpu_pts = Vec::with_capacity(sorted_indices.len());
+                let mut ordered_orig = Vec::with_capacity(sorted_indices.len());
+                let mut cand_offsets = Vec::with_capacity(batch_meta.len() + 1);
+                let mut cand_shells_flat = Vec::new();
+                cand_offsets.push(0i32);
+                let mut batch_id = 0i32;
+
+                for (cand_sh, pt_idxs) in &batch_meta {
+                    if pt_idxs.is_empty() || cand_sh.is_empty() {
+                        continue;
+                    }
+                    for &si in cand_sh {
+                        cand_shells_flat.push(si as i32);
+                    }
+                    cand_offsets.push(cand_shells_flat.len() as i32);
+                    for &orig_g in *pt_idxs {
+                        let gp = &grid.points[orig_g];
+                        gpu_pts.push(calchem_cuda::GridPtGpu {
+                            x: gp.coords[0],
+                            y: gp.coords[1],
+                            z: gp.coords[2],
+                            batch_id,
+                            host_atom: gp.host_atom as i32,
+                        });
+                        ordered_orig.push(orig_g);
+                    }
+                    batch_id += 1;
+                }
+
+                if !gpu_pts.is_empty() && !cand_shells_flat.is_empty() {
+                    if let Some(gpu_grid) = calchem_cuda::GpuVxcGrid::upload(
+                        &gpu_shells,
+                        &gpu_prims,
+                        &gpu_comps,
+                        &gpu_pts,
+                        &cand_offsets,
+                        &cand_shells_flat,
+                        n,
+                    ) {
+                        let n_pts = ordered_orig.len();
+                        let mut rho_grad = vec![0.0f64; n_pts * 4];
+                        if gpu_grid.eval_rho_grad(p_slice, &mut rho_grad) {
+                            let mut fxc_s_inv = vec![0.0f64; n_pts * 7];
+                            let mut fxc_t_inv = vec![0.0f64; n_pts * 7];
+                            let workers = rayon::current_num_threads().max(1);
+                            let pt_chunk = n_pts.div_ceil(workers).max(1024);
+
+                            let active_chunks: Vec<Vec<ActiveFxcPoint>> = fxc_s_inv
+                                .par_chunks_mut(pt_chunk * 7)
+                                .zip(fxc_t_inv.par_chunks_mut(pt_chunk * 7))
+                                .zip(rho_grad.par_chunks(pt_chunk * 4))
+                                .zip(ordered_orig.par_chunks(pt_chunk))
+                                .map(|(((s_ch, t_ch), rg_ch), idx_ch)| {
+                                    let mut loc_pts = Vec::with_capacity(idx_ch.len());
+                                    for (g, &orig_g) in idx_ch.iter().enumerate() {
+                                        let o4 = g * 4;
+                                        let rho_t = rg_ch[o4];
+                                        if rho_t < FXC_RHO_CUTOFF {
+                                            continue;
+                                        }
+                                        let gp = &grid.points[orig_g];
+                                        let w = gp.weight;
+                                        let grad_rho_t = [rg_ch[o4 + 1], rg_ch[o4 + 2], rg_ch[o4 + 3]];
+                                        let (g_s, singlet, triplet) =
+                                            compute_fxc_point_kernels(func, is_gga, rho_t, grad_rho_t);
+                                        let o7 = g * 7;
+                                        s_ch[o7] = w * singlet.k_rr;
+                                        s_ch[o7 + 1] = w * singlet.k_rg;
+                                        s_ch[o7 + 2] = w * singlet.k_gg;
+                                        s_ch[o7 + 3] = w * singlet.u_iso;
+                                        s_ch[o7 + 4] = g_s[0];
+                                        s_ch[o7 + 5] = g_s[1];
+                                        s_ch[o7 + 6] = g_s[2];
+
+                                        t_ch[o7] = w * triplet.k_rr;
+                                        t_ch[o7 + 1] = w * triplet.k_rg;
+                                        t_ch[o7 + 2] = w * triplet.k_gg;
+                                        t_ch[o7 + 3] = w * triplet.u_iso;
+                                        t_ch[o7 + 4] = g_s[0];
+                                        t_ch[o7 + 5] = g_s[1];
+                                        t_ch[o7 + 6] = g_s[2];
+
+                                        loc_pts.push(ActiveFxcPoint {
+                                            coords: gp.coords,
+                                            weight: w,
+                                            g_s,
+                                            singlet,
+                                            triplet,
+                                        });
+                                    }
+                                    loc_pts
+                                })
+                                .collect();
+
+                            let total_act: usize = active_chunks.iter().map(Vec::len).sum();
+                            let mut points = Vec::with_capacity(total_act);
+                            for mut ch in active_chunks {
+                                points.append(&mut ch);
+                            }
+
+                            if gpu_grid.upload_fxc(&fxc_s_inv, &fxc_t_inv) {
+                                return Self {
+                                    func,
+                                    n_ao: n,
+                                    use_gpu,
+                                    shells,
+                                    points,
+                                    gpu_grid: Some(gpu_grid),
+                                    gpu_kernel_invocations: AtomicUsize::new(1),
+                                    gpu_fallback_invocations: AtomicUsize::new(0),
+                                };
+                            } else {
+                                // Upload of f_xc invariants hit VRAM cap: keep already-computed CPU points!
+                                return Self {
+                                    func,
+                                    n_ao: n,
+                                    use_gpu,
+                                    shells,
+                                    points,
+                                    gpu_grid: None,
+                                    gpu_kernel_invocations: AtomicUsize::new(1),
+                                    gpu_fallback_invocations: AtomicUsize::new(1),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let eval_chunk = |chunk: &[GridPoint],
                           active: &mut Vec<AoGradVal>,
@@ -215,97 +590,15 @@ impl FxcKernel {
                     continue;
                 }
 
-                let rho_s = 0.5 * rho_t;
-                let g_s = [
-                    0.5 * grad_rho_t[0],
-                    0.5 * grad_rho_t[1],
-                    0.5 * grad_rho_t[2],
-                ];
-                let gamma_s = dot3(g_s, g_s);
-                let out0 = eval_xc_spin(func, rho_s, rho_s, gamma_s, gamma_s, gamma_s);
-
-                // Relative density step guarantees rho_s +/- 2*hr > 0 everywhere.
-                let hr = 1e-5 * rho_s;
-
-                // --- Singlet kernel (spin-symmetric perturbation) ---
-                let eval_s = |r: f64, g: f64| -> (f64, f64) {
-                    let o = eval_xc_spin(func, r, r, g, g, g);
-                    (o.v_rho_a, 2.0 * o.v_gamma_aa + o.v_gamma_ab)
-                };
-                let (vr_m2, ug_m2) = eval_s(rho_s - 2.0 * hr, gamma_s);
-                let (vr_m1, ug_m1) = eval_s(rho_s - hr, gamma_s);
-                let (vr_p1, ug_p1) = eval_s(rho_s + hr, gamma_s);
-                let (vr_p2, ug_p2) = eval_s(rho_s + 2.0 * hr, gamma_s);
-                let inv_12hr = 1.0 / (12.0 * hr);
-
-                let k_rr_s = (vr_m2 - 8.0 * vr_m1 + 8.0 * vr_p1 - vr_p2) * inv_12hr;
-                let (k_rg_s, k_gg_s, u_iso_s) = if is_gga {
-                    let k_rg = (ug_m2 - 8.0 * ug_m1 + 8.0 * ug_p1 - ug_p2) * inv_12hr;
-                    let u_iso = 2.0 * out0.v_gamma_aa + out0.v_gamma_ab;
-                    let k_gg = if gamma_s > GAMMA_ANISO_CUTOFF {
-                        let hg = 1e-5 * gamma_s;
-                        let (_, u_gm2) = eval_s(rho_s, gamma_s - 2.0 * hg);
-                        let (_, u_gm1) = eval_s(rho_s, gamma_s - hg);
-                        let (_, u_gp1) = eval_s(rho_s, gamma_s + hg);
-                        let (_, u_gp2) = eval_s(rho_s, gamma_s + 2.0 * hg);
-                        2.0 * (u_gm2 - 8.0 * u_gm1 + 8.0 * u_gp1 - u_gp2) / (12.0 * hg)
-                    } else {
-                        0.0
-                    };
-                    (k_rg, k_gg, u_iso)
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-
-                // --- Triplet kernel (spin-antisymmetric perturbation; odd symmetry halves evaluations!) ---
-                let eval_t = |tau: f64, zeta: f64| -> (f64, f64) {
-                    let o = eval_xc_spin(
-                        func,
-                        rho_s + tau,
-                        rho_s - tau,
-                        gamma_s + zeta,
-                        gamma_s,
-                        gamma_s - zeta,
-                    );
-                    (0.5 * (o.v_rho_a - o.v_rho_b), o.v_gamma_aa - o.v_gamma_bb)
-                };
-                let (vt_1, ut_1) = eval_t(hr, 0.0);
-                let (vt_2, ut_2) = eval_t(2.0 * hr, 0.0);
-                let inv_6hr = 1.0 / (6.0 * hr);
-
-                let k_rr_t = (8.0 * vt_1 - vt_2) * inv_6hr;
-                let (k_rg_t, k_gg_t, u_iso_t) = if is_gga {
-                    let k_rg = (8.0 * ut_1 - ut_2) * inv_6hr;
-                    let u_iso = 2.0 * out0.v_gamma_aa - out0.v_gamma_ab;
-                    let k_gg = if gamma_s > GAMMA_ANISO_CUTOFF {
-                        let hg = 1e-5 * gamma_s;
-                        let (_, u_z1) = eval_t(0.0, hg);
-                        let (_, u_z2) = eval_t(0.0, 2.0 * hg);
-                        2.0 * (8.0 * u_z1 - u_z2) / (6.0 * hg)
-                    } else {
-                        0.0
-                    };
-                    (k_rg, k_gg, u_iso)
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
+                let (g_s, singlet, triplet) =
+                    compute_fxc_point_kernels(func, is_gga, rho_t, grad_rho_t);
 
                 out_pts.push(ActiveFxcPoint {
                     coords: gp.coords,
                     weight: w,
                     g_s,
-                    singlet: SpinChannelKernel {
-                        k_rr: k_rr_s,
-                        k_rg: k_rg_s,
-                        k_gg: k_gg_s,
-                        u_iso: u_iso_s,
-                    },
-                    triplet: SpinChannelKernel {
-                        k_rr: k_rr_t,
-                        k_rg: k_rg_t,
-                        k_gg: k_gg_t,
-                        u_iso: u_iso_t,
-                    },
+                    singlet,
+                    triplet,
                 });
             }
         };
@@ -358,14 +651,26 @@ impl FxcKernel {
         Self {
             func,
             n_ao: n,
+            use_gpu,
             shells,
             points,
+            gpu_grid: None,
+            gpu_kernel_invocations: AtomicUsize::new(0),
+            gpu_fallback_invocations: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     pub fn functional(&self) -> XcFunctional {
         self.func
+    }
+
+    pub fn gpu_kernel_invocations(&self) -> usize {
+        self.gpu_kernel_invocations.load(Ordering::Relaxed)
+    }
+
+    pub fn gpu_fallback_invocations(&self) -> usize {
+        self.gpu_fallback_invocations.load(Ordering::Relaxed)
     }
 
     /// Contracts the precomputed Singlet (`triplet = false`) or Triplet (`triplet = true`)
@@ -395,6 +700,56 @@ impl FxcKernel {
             return vec![Matrix2D::zeros(n, n); d_sym_list.len()];
         }
 
+        let is_gga = self.func.is_gga();
+        if let Some(ref gpu) = self.gpu_grid {
+            let max_vecs_gpu = ((32usize << 20) / (nn.saturating_mul(16).max(1)))
+                .clamp(1, 16)
+                .min(d_sym_list.len());
+            let mut results = Vec::with_capacity(d_sym_list.len());
+            let mut d_packed = Vec::<f64>::new();
+            let mut v_packed = Vec::<f64>::new();
+            for b_slice in d_sym_list.chunks(max_vecs_gpu) {
+                let b_c = b_slice.len();
+                let tot = b_c * nn;
+                d_packed.resize(tot, 0.0);
+                for (b, m) in b_slice.iter().enumerate() {
+                    d_packed[b * nn..(b + 1) * nn].copy_from_slice(&m.data);
+                }
+                v_packed.resize(tot, 0.0);
+                if gpu.contract_fxc_batch(b_c, &d_packed, triplet, is_gga, &mut v_packed) {
+                    self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
+                    for b in 0..b_c {
+                        let mut mat = Matrix2D::zeros(n, n);
+                        mat.data.copy_from_slice(&v_packed[b * nn..(b + 1) * nn]);
+                        for i in 0..n {
+                            for j in 0..i {
+                                mat.data[j * n + i] = mat.data[i * n + j];
+                            }
+                        }
+                        results.push(mat);
+                    }
+                } else {
+                    self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+                    let mut cpu_chunk = self.contract_batch_cpu(b_slice, triplet, budget_bytes);
+                    results.append(&mut cpu_chunk);
+                }
+            }
+            return results;
+        } else if self.use_gpu {
+            self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.contract_batch_cpu(d_sym_list, triplet, budget_bytes)
+    }
+
+    fn contract_batch_cpu(
+        &self,
+        d_sym_list: &[Matrix2D],
+        triplet: bool,
+        budget_bytes: usize,
+    ) -> Vec<Matrix2D> {
+        let n = self.n_ao;
+        let nn = n * n;
         let is_gga = self.func.is_gga();
         let (workers, b_chunk) = fxc_workers_and_b_chunk(n, d_sym_list.len(), budget_bytes);
         let chunk_len = self.points.len().div_ceil(workers).max(FXC_CHUNK_SIZE);
@@ -999,6 +1354,91 @@ mod tests {
             for idx in 0..(n * n) {
                 assert!((out[1].data[idx] - ref_mat.data[idx]).abs() < 1e-13);
                 assert!((out[2].data[idx] - 2.5 * out[1].data[idx]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fxc_gpu_contract_batch_parity_and_tight_vram_fallback() {
+        let (_mol, bs, grid, p0_tot, d_list) = build_water_fxc_inputs();
+        for func in [
+            XcFunctional::Svwn5,
+            XcFunctional::Pbe,
+            XcFunctional::B3lyp,
+            XcFunctional::CamB3lyp,
+        ] {
+            let k_cpu = FxcKernel::new_with_gpu(&bs, &grid, func, &p0_tot, false);
+            let k_gpu = FxcKernel::new_with_gpu(&bs, &grid, func, &p0_tot, true);
+            for triplet in [false, true] {
+                let cpu_out = k_cpu.contract_batch(&d_list, triplet);
+                let gpu_out = k_gpu.contract_batch(&d_list, triplet);
+                assert_eq!(cpu_out.len(), gpu_out.len());
+                for (b, (c, g)) in cpu_out.iter().zip(gpu_out.iter()).enumerate() {
+                    let max_err = c
+                        .data
+                        .iter()
+                        .zip(g.data.iter())
+                        .map(|(a, x)| (a - x).abs())
+                        .fold(0.0f64, f64::max);
+                    assert!(
+                        max_err < 1e-5,
+                        "GPU FxcKernel (FP32-compute) mismatch for {func:?} triplet={triplet} vec={b}: max_err={max_err:.3e}"
+                    );
+                }
+            }
+            if calchem_cuda::is_cuda_available() {
+                assert!(
+                    k_gpu.gpu_kernel_invocations() >= 3 && k_gpu.gpu_fallback_invocations() == 0,
+                    "Expected clean GPU Fxc invocations for {func:?}: k={}, fb={}",
+                    k_gpu.gpu_kernel_invocations(),
+                    k_gpu.gpu_fallback_invocations()
+                );
+            }
+        }
+        // Also verify exact FP64 override (CALCHEM_FXC_FP64=1) matches CPU to < 1e-11
+        if calchem_cuda::is_cuda_available() {
+            std::env::set_var("CALCHEM_FXC_FP64", "1");
+            let k_cpu64 = FxcKernel::new_with_gpu(&bs, &grid, XcFunctional::B3lyp, &p0_tot, false);
+            let k_gpu64 = FxcKernel::new_with_gpu(&bs, &grid, XcFunctional::B3lyp, &p0_tot, true);
+            let cpu_o = k_cpu64.contract_batch(&d_list, false);
+            let gpu_o = k_gpu64.contract_batch(&d_list, false);
+            std::env::remove_var("CALCHEM_FXC_FP64");
+            for (b, (c, g)) in cpu_o.iter().zip(gpu_o.iter()).enumerate() {
+                let max_err = c
+                    .data
+                    .iter()
+                    .zip(g.data.iter())
+                    .map(|(a, x)| (a - x).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    max_err < 1e-11,
+                    "GPU FxcKernel (FP64 override) mismatch vec={b}: max_err={max_err:.3e}"
+                );
+            }
+        }
+
+        if calchem_cuda::is_cuda_available() {
+            std::env::set_var("CALCHEM_MAX_GPU_MEM_MB", "1");
+            let k_tight = FxcKernel::new_with_gpu(&bs, &grid, XcFunctional::B3lyp, &p0_tot, true);
+            let tight_out = k_tight.contract_batch(&d_list, false);
+            std::env::remove_var("CALCHEM_MAX_GPU_MEM_MB");
+            let k_ref = FxcKernel::new(&bs, &grid, XcFunctional::B3lyp, &p0_tot);
+            let ref_out = k_ref.contract_batch(&d_list, false);
+            assert!(
+                k_tight.gpu_fallback_invocations() >= 1,
+                "Expected tight-VRAM fallback in FxcKernel"
+            );
+            for (b, (r, t)) in ref_out.iter().zip(tight_out.iter()).enumerate() {
+                let max_err = r
+                    .data
+                    .iter()
+                    .zip(t.data.iter())
+                    .map(|(a, x)| (a - x).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    max_err < 1e-12,
+                    "Tight-VRAM FxcKernel fallback mismatch vec={b}: max_err={max_err:.3e}"
+                );
             }
         }
     }

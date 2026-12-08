@@ -130,6 +130,45 @@ fn detect_windows_ccbin() -> Option<PathBuf> {
             }
         }
     }
+    // Fallback: query Visual Studio Installer's vswhere.exe (standard Windows locator)
+    if let Ok(pf86) = env::var("ProgramFiles(x86)") {
+        let vswhere = PathBuf::from(pf86)
+            .join("Microsoft Visual Studio")
+            .join("Installer")
+            .join("vswhere.exe");
+        if vswhere.is_file() {
+            if let Ok(out) = Command::new(&vswhere)
+                .args([
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if let Some(install_root) = s.lines().next().map(str::trim).filter(|l| !l.is_empty()) {
+                        let msvc_root = PathBuf::from(install_root).join("VC").join("Tools").join("MSVC");
+                        if let Ok(entries) = std::fs::read_dir(&msvc_root) {
+                            let mut versions: Vec<PathBuf> = entries
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|p| p.join("bin").join("Hostx64").join("x64").join("cl.exe").is_file())
+                                .collect();
+                            versions.sort();
+                            if let Some(latest) = versions.pop() {
+                                return Some(latest.join("bin").join("Hostx64").join("x64"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
@@ -184,7 +223,14 @@ fn main() {
     push_gencode_args(&mut fb_cmd, &archs);
     fb_cmd.arg("--fatbin").arg("-O3");
     if cfg!(target_os = "windows") {
-        fb_cmd.args(["-Xcompiler", "/MD", "-Xcompiler", "/wd4819"]);
+        fb_cmd.args([
+            "-allow-unsupported-compiler",
+            "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+            "-Xcompiler",
+            "/MD",
+            "-Xcompiler",
+            "/wd4819",
+        ]);
     } else {
         fb_cmd.args(["-Xcompiler", "-fPIC"]);
     }
@@ -209,7 +255,14 @@ fn main() {
             .arg("-O3")
             .arg("-DCALCHEM_USE_RUST_FATBIN");
         if cfg!(target_os = "windows") {
-            lib_cmd.args(["-Xcompiler", "/MD", "-Xcompiler", "/wd4819"]);
+            lib_cmd.args([
+                "-allow-unsupported-compiler",
+                "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                "-Xcompiler",
+                "/MD",
+                "-Xcompiler",
+                "/wd4819",
+            ]);
         } else {
             lib_cmd.args(["-Xcompiler", "-fPIC"]);
         }

@@ -147,11 +147,6 @@ pub fn run_scrf_tddft(
             "TddftOptions.n_states must be >= 1".into(),
         ));
     }
-    if td_opts.scf_options.density_fitting {
-        return Err(CalcError::UnsupportedMethod(
-            "RI-J response kernel is not implemented; use an exact-Coulomb SCF reference".into(),
-        ));
-    }
     if td_opts.max_iter == 0 || !td_opts.conv_tol.is_finite() || td_opts.conv_tol <= 0.0 {
         return Err(CalcError::InvalidMolecule(
             "TddftOptions.max_iter must be >= 1 and conv_tol must be finite and > 0".into(),
