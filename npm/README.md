@@ -52,11 +52,11 @@ child.on('exit', (code) => {
 });
 ```
 
-## Implemented Native Capabilities & Boundaries
+## Implemented Native Capabilities & Boundaries (`v0.5.0`)
 
-- **SCF**: RHF, UHF, RKS, UKS (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`), Stored/Direct/RI-J (`auto-jfit` / `def2-jfit-f`), atomic-block SAD initial guess, and incremental ΔP Fock construction.
-- **GPU**: Optional FP64 CUDA acceleration (`--gpu`) covers 3-center RI-J integrals up to Cartesian F-shells (`L <= 3`), RI-J contractions, hybrid exact exchange (`Direct-K`), batched TD-DFT response contractions, analytical nuclear gradients (3c RI-J, 4c ERI, DFT $V_{\text{xc}}$), and DFT XC grid quadrature.
-- **Properties & Solvation**: Gas-phase analytic gradients, Cartesian BFGS optimization, numerical harmonic frequencies, batched AO-Direct TDA/Full-LR TD-DFT, and SCRF single-point solvation (`C-PCM`, `IEF-PCM`, `COSMO`, `SMD`) using `Bondi (alpha=1.20)` defaults for PCM.
+- **SCF & Basis Sets**: RHF, UHF, RKS, UKS (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`), Stored/Direct/RI-J (`auto-jfit` / `def2-jfit-f`), optional **RIJCOSX** (`--rij --cosx`) semi-numerical exchange with exact analytical gradients, atomic-block SAD guess, incremental ΔP Fock, disk-backed DIIS, Cartesian `6D/10F` + spherical `5D/7F` (`--spherical`), and canonical orthogonalization (`--lindep`) with diffuse bases (`6-31+G(d,p)`, `6-311+G(d,p)`, `def2-SVPD`, `def2-TZVP`).
+- **GPU**: Optional FP64 CUDA acceleration (`--gpu`, multi-arch `sm_80/86/89/90/120` + PTX fallback) covers Direct-4c Fock up to `L <= 3` F-shells (`def2-TZVP`), RI-J 3c integrals/contractions, hybrid exact exchange (`Direct-K`), COSX Fock & gradients, batched TD-DFT response contractions, analytical nuclear gradients, and DFT XC grid quadrature.
+- **Properties, Excited States & Solvation**: Gas-phase and solvated (`C-PCM`, `IEF-PCM`, `COSMO`, `SMD`) analytic nuclear gradients, Delocalized Internal Coordinates (`DLC`) geometry optimization (`--task opt`), numerical harmonic frequencies (`--task freq`), gas-phase and closed-shell solution-phase **LR-PCM / SMD TD-DFT** (`--task tddft --solv ... [--solv-eq]` supporting non-equilibrium $\varepsilon_\infty = n^2$ and equilibrium $\varepsilon_0$ response).
 
 See the root [README.md](../README.md) and [docs/NATIVE_METHOD_BOUNDARIES.md](../docs/NATIVE_METHOD_BOUNDARIES.md) for verified benchmark accuracy, slow/failing test cases, and method boundaries.
 

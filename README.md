@@ -6,10 +6,9 @@ Pure Rust (+ optional CUDA) quantum chemistry CLI engine for molecular SCF, grad
 
 ![CalChem Pure-Rust B3LYP/6-31G(d) H2O SCF Live Demo (78.5 ms)](docs/media/demo.gif)
 
-> **Release baseline (`v0.3.0`)**: Native pure Rust (+ optional CUDA `sm_120`) `calchem_cli` engine with a strict fail-fast zero-Python Node.js CLI wrapper (`npm/@yangdw2024/calchem@0.3.0`).
-> - Frozen `v0.3.0` Release binary (`build_target/release/calchem_cli.exe`, `22,292,480` B): SHA256 `C9F553BB0F96D183F34BD1E4A79563D0FAF750C33EFC3B6B9426DD908F1FD653`
-> - CUDA `sm_120` cubin (`calchem_kernels_sm120.cubin`, `7,183,120` B): SHA256 `5A7DBBFC0908E9A40DCD2BFE5DAA34CD9C98F2EEFCA919B7A1E379A4BC30F533`
-> - Crate manifest version note: Workspace `crates/*/Cargo.toml` remain at `0.2.2` on tag `v0.3.0` to preserve byte-for-byte source parity with the audited `C9F553BB...` binary.
+> **Current Release (`v0.5.0`)**: Native pure Rust (+ optional multi-architecture CUDA `sm_80/86/89/90/120` + PTX fallback) `calchem_cli` engine paired with a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.5.0` in `npm/`).
+> - Frozen `v0.5.0` Windows Release binary (`target/release/calchem_cli.exe`, `27,257,344` bytes): SHA256 `A826B3493ACBE2C7CA9380D3F9013FA770B1721ADEC577E9FEE7FB1B7DC8BBAE`
+> - All 14 `crates/*/Cargo.toml` manifests and `npm/package.json` are aligned cleanly at `0.5.0`.
 
 ---
 
@@ -20,18 +19,18 @@ CalChem is organized as a 14-crate Cargo workspace:
 | Crate | Responsibility |
 |---|---|
 | `calchem-model` | Molecule, atom, SCF options, diagnostics, error types |
-| `calchem-basis` | Embedded Gaussian basis sets (`sto-3g`, `6-31g`, `6-31g(d)`, `6-31g(d,p)`, `lanl2dz`, `lanl2dzdp`) and `def2-universal-jfit` |
-| `calchem-tensor` | Dense matrices, symmetric eigensolvers, tensor primitives |
-| `calchem-int` | Obara-Saika 1e/2e/ECP ERIs, range-separated ERIs, Schwarz shell-pair filtering & cache, Direct Fock, RI-J (`auto-jfit` / `def2-jfit-f`), batched TD-DFT contractions |
-| `calchem-dft` | Lebedev/Euler-Maclaurin molecular grids, spin-polarized XC (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`), batched $F_{\text{xc}}$, two-body D3(BJ)/D3(0) dispersion |
-| `calchem-scf` | RHF, UHF, RKS, UKS drivers, atomic-block SAD guess, drift-bounded incremental ΔP Fock, DIIS (with optional disk spill) |
-| `calchem-grad` | Gas-phase analytical nuclear gradients (RHF/UHF/RKS/UKS + ECP/RI-J/range-separated/D3 + GPU offloading) |
+| `calchem-basis` | Embedded MolSSI BSE basis sets (`sto-3g`, `6-31g`, `6-31g(d)`, `6-31g(d,p)`, `6-31+g(d,p)`, `6-311g(d,p)`, `6-311+g(d,p)`, `def2-svp`, `def2-svpd`, `def2-tzvp`, `lanl2dz`, `lanl2dzdp`, `def2-universal-jfit`) & Schlegel-Frisch `5D/7F` projection |
+| `calchem-tensor` | Dense matrices, symmetric/canonical orthogonalizers, Loewner metric, eigensolvers, tensor primitives |
+| `calchem-int` | Obara-Saika & F-shell Direct-4c ERIs, range-separated ERIs, Schwarz screening, RI-J (`auto-jfit` / `def2-jfit-f`), COSX semi-numerical grids & overlap fit, batched TD-DFT contractions |
+| `calchem-dft` | Stratmann-Scuseria-Frisch `SSF` Lebedev/Euler-Maclaurin grids, spin-polarized XC (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`), batched $F_{\text{xc}}$, two-body D3(BJ)/D3(0) dispersion |
+| `calchem-scf` | RHF, UHF, RKS, UKS drivers, canonical orthogonalization (`--lindep`), Seeger-Pople stability, SAD guess, drift-bounded incremental ΔP Fock, DIIS (with disk spill) |
+| `calchem-grad` | Gas-phase analytical nuclear gradients (RHF/UHF/RKS/UKS + ECP/RI-J/RIJCOSX/range-separated/D3 + GPU offloading) |
 | `calchem-vib` | Numerical harmonic Hessian, vibrational frequencies, rigid-rotor harmonic thermochemistry, displacement checkpoints |
-| `calchem-opt` | Cartesian BFGS / P-RFO geometry optimization, wavefunction/guess reuse, atomic checkpoints & `--resume` |
-| `calchem-prop` | Population/multipole property analysis |
-| `calchem-solv` | SCRF solvation (`C-PCM`, `COSMO`, `IEF-PCM`, `SMD`, `Onsager`) & fixed-density FD solvation gradient |
-| `calchem-tddft` | Batched AO-Direct and stored-ERI TDA / Full-LR (RPA) Davidson excited-state solver |
-| `calchem-cuda` | Optional FP64 CUDA `sm_120` kernels (`cuda_kernels.cu`) for RI-J 3c (`L <= 3` incl. F-shells), RI-J contractions, hybrid `Direct-K`, TD-DFT batching, analytical nuclear gradients, and DFT $V_{\text{xc}}$ grids |
+| `calchem-opt` | Delocalized Internal Coordinates (`DLC`) BFGS + Cartesian fallback, wavefunction/guess reuse, atomic checkpoints & `--resume` |
+| `calchem-prop` | Population/multipole/MO grid property analysis |
+| `calchem-solv` | SCRF (`C-PCM`, `COSMO`, `IEF-PCM`, `SMD`, `Onsager`), exact analytical solvation gradients, and closed-shell LR-PCM / SMD TD-DFT (non-eq $\varepsilon_\infty=n^2$ & eq $\varepsilon_0$) |
+| `calchem-tddft` | Batched AO-Direct and stored-ERI TDA / Full-LR (RPA) Davidson excited-state solver + external singlet response kernel hook |
+| `calchem-cuda` | Optional multi-arch FP64 CUDA kernels (`cuda_kernels.cu`, `direct_fock.cu`) for Direct-4c through `L <= 3` F-shells, RI-J 3c, `RIJCOSX`, TD-DFT batching, analytical gradients, and DFT $V_{\text{xc}}$ grids |
 | `calchem-cli` | Native `calchem_cli` binary (`.xyz` / `.gjf` input, structured atomic JSON output, `--gpu` telemetry) |
 
 ---
@@ -41,26 +40,25 @@ CalChem is organized as a 14-crate Cargo workspace:
 Workspace resource discipline caps active threads at `<= 8` (`RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=1`):
 
 ```powershell
-$env:RAYON_NUM_THREADS = "4"
+$env:RAYON_NUM_THREADS = "8"
 $env:OMP_NUM_THREADS = "1"
-$env:CARGO_TARGET_DIR = "$PWD\build_target"
 
-# Full Rust workspace test suite
-cargo test --workspace --no-fail-fast --jobs 4
+# Full Rust workspace test suite (serial execution recommended with GPU tests)
+cargo test --workspace --no-fail-fast -- --test-threads=1
 
 # Static lints across all workspace targets
-cargo clippy --workspace --all-targets --jobs 4
+cargo clippy --workspace --all-targets
 
 # Python contract verification tests
 python -m unittest discover -s scripts -p "test_*.py" -v
 
-# Build release native CLI binary
-cargo build --release -p calchem-cli --jobs 4
+# Build release native CLI binary (multi-arch CUDA fatbin)
+cargo build --release -p calchem-cli
 ```
 
-On `v0.3.0`:
-- `cargo test --workspace --no-fail-fast --jobs 4`: **230 passed, 0 failed, 1 ignored** across **72** test suites (`profile_60atom_pm6_l8bo_cluster_stages` is explicitly `#[ignore]`).
-- `cargo clippy --workspace --all-targets`: **exit 0** (`0` errors; `0` warnings in `calchem-cuda` / `calchem-cli`).
+On `v0.5.0`:
+- `cargo test --workspace --no-fail-fast -- --test-threads=1` (with `cosx_gradient` additionally verified in `--release`): **260 passed, 0 failed, 1 ignored** across **78** test targets (`profile_60atom_pm6_l8bo_cluster_stages` is explicitly `#[ignore]`).
+- `cargo clippy --workspace --all-targets`: **exit 0** (`0` errors).
 - `scripts/test_verify_calchem_job.py`: **2 passed, 0 failed**.
 
 ---
@@ -77,16 +75,40 @@ calchem_cli caffeine.xyz --task energy --threads 8 --method rks --xc b3lyp --bas
 # Full-LR singlet TD-DFT (batched AO-Direct exact Coulomb)
 calchem_cli caffeine.xyz --task tddft --threads 8 --method rks --xc b3lyp --basis "6-31g(d,p)" --grid fine --direct --disp d3bj --td-mode lr --spin singlet --nstates 5 --json --out tddft.json
 
-# Implicit SCRF solvation (C-PCM / IEF-PCM / SMD; CLI supports single-point energy only)
-calchem_cli acetic.xyz --task energy --threads 4 --method rks --xc b3lyp --basis "6-31g(d)" --grid fine --direct --solv smd --solvent water --json --out solv.json
+# Solution-phase LR-PCM / SMD TD-DFT (non-equilibrium optical dielectric n^2 by default; add --solv-eq for eps_0)
+calchem_cli mol.xyz --task tddft --threads 8 --method rks --xc b3lyp --basis "6-31g(d,p)" --grid fine --direct --gpu --solv smd --solvent chloroform --td-mode lr --spin singlet --nstates 3 --json --out solv_td.json
 
-# Geometry optimization with checkpoint & resume
+# RIJCOSX semi-numerical exchange with analytical gradient (--cosx with --rij)
+calchem_cli mol.xyz --task grad --threads 8 --method rks --xc b3lyp --basis "6-31g(d,p)" --grid ultrafine --rij --cosx --disp d3bj --json --out grad_cosx.json
+
+# Diffuse basis with 5D/7F spherical projection and canonical orthogonalization
+calchem_cli mol.xyz --task energy --threads 8 --method rks --xc b3lyp --basis "6-311+g(d,p)" --spherical --lindep 1e-6 --grid ultrafine --direct --gpu --json --out diffuse.json
+
+# Geometry optimization (Delocalized Internal Coordinates by default) with checkpoint & resume
 calchem_cli mol.xyz --task opt --threads 4 --method rks --xc b3lyp --basis "6-31g(d)" --grid fine --checkpoint opt.ckpt.json --json --out opt.json
 ```
 
 ---
 
-## Verified Benchmarks & Reference Comparisons (`v0.3.0`, SHA256 `C9F553BB...`)
+## Verified `v0.5.0` Milestone Highlights vs Same-Machine Gaussian 16 (`8T` CPU)
+
+Hardware: AMD Ryzen 7 9700X (`8` threads) + RTX 5060 Ti 8 GiB (`--gpu`, `gpu_fallback_invocations = 0` on every GPU run).
+
+| Milestone & System | Basis / Method / Integral | **CalChem `v0.5.0` Wall & Accuracy** | G16 `8T` CPU Ref | Status |
+|---|---|---|---|---|
+| **M1 · F-shell GPU**: `Naphthalene` (`18` at) | `def2-TZVP (5D/7F)` / `B3LYP` / `Direct4c` | **`43.42 s`** (`120.8×` vs `v0.4.0` `5,243.9 s`), `ΔE = -0.0009 kcal/mol` (`k=57, fb=0`) | `27.50 s` (`1.58×` slower) | **PASS** |
+| **M1 · F-shell GPU**: `Caffeine` (`24` at, `564` sph) | `def2-TZVP (5D/7F)` / `B3LYP` / `Direct4c` | **`124.65 s`** (`ΔE = -0.0007 kcal/mol`, `k=66, fb=0`) | `213.70 s` (`1.71×` faster) | **PASS** |
+| **M1 · GPU**: `1_DNTT` (`36` at, `428` sph) | `def2-SVP (5D/7F)` / `B3LYP` / `Direct4c` | **`23.49 s`** (`ΔE = +0.0038 kcal/mol`, `k=63, fb=0`) | `46.00 s` (`1.96×` faster) | **PASS** |
+| **M2 · `RIJCOSX` GPU**: `1_DNTT` 4-pt $\lambda_+$ (`428` AO) | `6-31G(d,p)` / `B3LYP` / `RIJCOSX` | **`142.96 s`** (`2.17×` vs `v0.4.0` `310.56 s`), `λ+ = 0.1304 eV` (`max\|ΔE\| = 0.097 kcal/mol`, `fb=0`) | — | **PASS** |
+| **M2 · `RIJCOSX` GPU**: `2_DATT` 4-pt $\lambda_+$ (`568` AO) | `6-31G(d,p)` / `B3LYP` / `RIJCOSX` | **`283.14 s`** (`3.65×` vs `v0.4.0` `1,033.45 s`), `λ+ = 0.0859 eV` (`max\|ΔE\| = 0.082 kcal/mol`, `fb=0`) | — | **PASS** |
+| **M2 · `RIJCOSX` CPU 8T**: `Caffeine` Grad (`260` AO) | `6-31G(d,p)` / `B3LYP-D3BJ` / `RIJCOSX` | **`115.77 s`** (`1.83×` vs `v0.4.0` `212.13 s`), `max\|Δg\| = 1.08e-4`, `rms = 3.90e-5` | `40.2 s` (**`2.88×` slower**) | **PASS (slow)** |
+| **M3 · Diffuse Table 1 Right**: `1_DNTT` (`604/616` sph) | `6-311+G(d,p) (5D)` / `B3LYP` / `Direct4c` | `HOMO/LUMO/Δε/λ+ = -5.4779 / -2.1715 / 3.3064 / 0.1291 eV` (`1383.25 s`, `fb=0`) | `-5.4779 / -2.1715 / 3.3065 / 0.1290` (`926.18 s`) | **PASS (`<= 0.0015 eV` vs Paper)** |
+| **M3 · Diffuse Table 1 Right**: `2_DATT` (`796/816` sph) | `6-311+G(d,p) (5D)` / `B3LYP` / `Direct4c` | `HOMO/LUMO/Δε/λ+ = -5.1865 / -2.5743 / 2.6122 / 0.0852 eV` (`2832.79 s`, `fb=0`) | `-5.1865 / -2.5742 / 2.6123 / 0.0852` (`2068.52 s`) | **PASS (`<= 0.0001 eV` vs G16)** |
+| **M4 · LR-PCM `SMD` TD-DFT**: `1_DNTT` (`CHCl3`, non-eq) | `6-31G(d,p)` / `B3LYP Fine` / `Direct4c` | `S1 = 3.0236 eV` (`f = 0.3549`, shift `-0.0215 eV`, `173.75 s`, `fb=0`) | `3.0225 eV` (`f = 0.3550`, `+0.0011 eV`, `146.47 s`) | **PASS** |
+
+---
+
+## Verified Benchmarks & Reference Comparisons (Legacy `v0.3.0` Suite Summary)
 
 All Phase 3 final runs were executed on the frozen `C9F553BB...` binary (`NewerThanExeCount = 0`) and archived in the external Phase 3 benchmark archive (`phase3_m6/final_benchmarks/`). Pure CPU 8-thread (`AMD Ryzen 7 9700X`, `CALCHEM_DISABLE_GPU=1`) and **`含 GPU`** (`RTX 5060 Ti 8 GiB + 8T CPU`, `gpu_fallback_invocations = 0`) runs are separated strictly per `AGENTS.md` §2. Basis sets use Cartesian `6D/10F`, convergence thresholds `1e-10 / 1e-8`, and `Fine` grid unless noted (`Coarse` for 60/183-atom cases); G16 references run on the same host with 8 CPU threads unless noted.
 
@@ -138,9 +160,9 @@ All Phase 3 final runs were executed on the frozen `C9F553BB...` binary (`NewerT
 2. **2 Known Precision Outliers**: `T2_F1_fshell_def2` (`C4H4S/6-31G(d)` `def2-jfit-f` `-0.1249 kcal/mol`) and `T2_F1_ic2f_sto3g_rij` (`IC2F/STO-3G` `auto-jfit` `-4.0847 kcal/mol` vs Exact 4c).
 3. **Analytic Gradient Grid Offset & Speed**: Direct4c analytical gradients on `Fine` grid also differ from G16 `UltraFine` by `1.553e-4` (Caffeine) and `2.191e-4 Eh/Bohr` (IC2F), and remain slower than G16 8T in both Pure CPU (`261.90 s` / `403.77 s`) and `含 GPU` (`48.52 s` / `62.08 s` vs G16 `40.2 s` / `43.9 s`), even though GPU internal parity matches CPU (`<= 5.11e-10 Eh/Bohr`).
 4. **Slow Polarized Pure CPU Cases**: `IC2F wB97X-D` (`251.50 s` CPU / `61.50 s` `含 GPU` vs G16 `55.9 s`), `IC2F LR-TDDFT` (`287.82 s` CPU vs G16 `176.0 s`), `IC2F Direct4c SP` (`57.16 s` CPU vs G16 `43.9 s`), and `C4H4S Direct4c Grad` (`9.49 s` CPU vs G16 `5.7 s`) remain slower than G16 8T.
-5. **Open-shell `UB3LYP` local correlation (`VWN_RPA` vs `VWN3`)**: `B3LYP` uses VWN Formula V (`VWN_RPA`) rather than G16's VWN3, introducing `~0.14 kcal/mol` gas-phase offset on `CH3·/6-31G(d)` (cancels in relative $\Delta G_{\text{solv}}$).
-6. **PCM cavity radii defaults**: `C-PCM`, `IEF-PCM`, and `COSMO` default to `Bondi (alpha = 1.20)` pure electrostatics without charge renormalization rather than G16 `UFF (alpha = 1.10)`. `ethanol` in `DMSO` under `SMD` still has a small CDS sign discrepancy (`-0.030` vs `+0.140 kcal/mol`).
-7. **Optimizer & Unverified Large-System Regimes**: Geometry optimization uses Cartesian BFGS / P-RFO rather than redundant internal coordinates (DLC). `pm6_l8bo_60` `B3LYP` and `D18` have no G16 reference energies and have not been benchmarked with gradients, frequencies, or polarized bases above `6-31G(d)` `Coarse`.
+5. **Open-shell `UB3LYP` local correlation (`VWN_RPA` vs `VWN3`)**: `B3LYP` uses VWN Formula V (`VWN_RPA`) rather than G16's VWN3, introducing `~0.14 kcal/mol` gas-phase offset on `CH3·/6-31G(d)` (cancels in relative $\Delta G_{\text{solv}}$ and 4-point $\lambda_+$).
+6. **PCM cavity radii & solvation boundaries**: `C-PCM`, `IEF-PCM`, and `COSMO` default to `Bondi (alpha = 1.20)` pure electrostatics without charge renormalization rather than G16 `UFF (alpha = 1.10)` (introducing up to `0.058 eV` `IEF-PCM` `S1` cavity offset on `H2O`, while `SMD` uses matching `SmdIntrinsic` radii and agrees within `0.0011–0.0115 eV`). State-specific (cLR/VEM) solvated TD-DFT, unrestricted solvated TD-DFT, solvated `freq`, excited-state nuclear gradients, and `--cosx` inside SCRF/TD-DFT/Freq are not supported and cleanly rejected.
+7. **Known diffuse/large-system limits**: `RI-J (auto-jfit)` shows ~31 mEh fitting error on diffuse `6-311+G(d,p)` (`1_DNTT`) — use Exact 4c (`--direct`) on diffuse basis sets. Exact 4c `B3LYP/6-311+G(d,p)` on 48-atom `2_DATT` (`2832.79 s` GPU vs `2068.52 s` G16 8T) and Pure CPU 8T gradients (`Caffeine` `115.77 s` `RIJCOSX` vs `40.2 s` G16 8T) remain slower than G16 8T.
 
 See [docs/NATIVE_METHOD_BOUNDARIES.md](docs/NATIVE_METHOD_BOUNDARIES.md) and [docs/ROADMAP_AND_ISSUES.md](docs/ROADMAP_AND_ISSUES.md) for detailed technical boundaries and issue tracking.
 

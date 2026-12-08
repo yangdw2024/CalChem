@@ -110,6 +110,7 @@ fn print_usage() {
          Output Formats:\n\
          \t--json                               Emit structured machine-readable JSON\n\
          \t--out <file>                         Write output to specified file\n\
+         \t-V, --version                        Show CalChem version\n\
          \t-h, --help                           Show this help message"
     );
 }
@@ -126,6 +127,10 @@ fn parse_args() -> Result<CliArgs, String> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
         std::process::exit(if args.is_empty() { 2 } else { 0 });
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("calchem_cli {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
     }
 
     let mut input_path: Option<String> = None;

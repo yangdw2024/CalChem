@@ -1,12 +1,12 @@
-# Native Scientific Method Boundaries — `v0.4.0`
+# Native Scientific Method Boundaries — `v0.5.0`
 
-This document records the exact verified scope, approximations, defaults, and known limitations of the native pure Rust (+ optional multi-architecture CUDA FP64) CalChem engine in `v0.4.0` (`calchem_cli.exe` SHA256 `DD9CC601E4BB5899FC1C24259845BA72F1F0C336D9F4A93344E3CF884E030291`).
+This document records the exact verified scope, approximations, defaults, and known limitations of the native pure Rust (+ optional multi-architecture CUDA FP64) CalChem engine in `v0.5.0` (`calchem_cli.exe`, `27,257,344` bytes, SHA256 `A826B3493ACBE2C7CA9380D3F9013FA770B1721ADEC577E9FEE7FB1B7DC8BBAE`).
 
 ---
 
 ## 1. Architecture & Packaging
 
-- CalChem is a 14-crate pure Rust workspace (`calchem-cli` native executable, all crates aligned at `0.4.0`) with optional FP64 CUDA acceleration (`calchem-cuda`) and a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.4.0` in `npm/`).
+- CalChem is a 14-crate pure Rust workspace (`calchem-cli` native executable, all crates aligned at `0.5.0`) with optional multi-architecture FP64 CUDA acceleration (`calchem-cuda`: `sm_80;sm_86;sm_89;sm_90;sm_120` + PTX fallback) and a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.5.0` in `npm/`).
 - CalChem ships strictly as a native binary (`calchem_cli`) with no Python extension bindings or PyPI distribution; `scripts/verify_calchem_job.py` and external benchmark/diagnostic drivers invoke `calchem_cli` directly via subprocess.
 
 ---
@@ -19,10 +19,22 @@ This document records the exact verified scope, approximations, defaults, and kn
   - `calchem-scf` provides native UHF and UKS internal wavefunction stability analysis (`check_uhf_internal_stability`, `check_uks_internal_stability`, Seeger-Pople `(A + B)` lowest eigenvalue via exact dense `eigh_sym` or Davidson solver; verified to 7 digits against Gaussian 16 `uhf/sto-3g stable` on triplet `O2`: `-0.0326779 Eh` vs G16 `-0.0326779 Eh`, and detects Coulson-Fischer instability on stretched `H2`).
   - Unrestricted calculations report `<S^2>` without spin projection.
   - **Open-shell `UB3LYP` local correlation formula**: CalChem implements `B3LYP` with Vosko-Wilk-Nusair Formula V (`VWN_RPA`, Stephens canonical form), whereas Gaussian 16 defaults to VWN Formula III (`VWN3`). Closed-shell `RB3LYP` cancels identically, while open-shell `UB3LYP` absolute gas-phase energies differ from Gaussian 16 by **~0.14 kcal/mol** (`-0.1365 kcal/mol` measured on `CH3· / 6-31G(d)`).
-- **Embedded basis sets (MolSSI BSE)**: `sto-3g`, `6-31g`, `6-31g(d)`, `6-31g(d,p)`, `6-311g(d,p)`, `def2-svp`, `def2-tzvp`, `lanl2dz`, and `lanl2dzdp`.
-- **Cartesian `6D/10F` vs Spherical `5D/7F`**:
+- **Embedded basis sets (MolSSI BSE)**: `sto-3g`, `6-31g`, `6-31g(d)`, `6-31g(d,p)`, `6-31+g(d,p)`, `6-311g(d,p)`, `6-311+g(d,p)`, `def2-svp`, `def2-svpd`, `def2-tzvp`, `lanl2dz`, and `lanl2dzdp` (covering `H–Ca + Br` on diffuse sets).
+- **Cartesian `6D/10F` vs Spherical `5D/7F` & Canonical Orthogonalization (`--lindep`)**:
   - Default is Cartesian `6D/10F` (`--cartesian` / `ScfOptions::spherical = false`).
-  - Exact Schlegel-Frisch `5D/7F` pure spherical harmonic AO projection (`--spherical` / `ScfOptions::spherical = true`, `X = T S_sph^{-1/2}`) is supported across `RHF`, `UHF`, `RKS`, `UKS`, and analytical gradients, verified against Gaussian 16 (`5d 7f`) to `<= 3e-11 Eh` on `H2O` (`def2-SVP`, `def2-TZVP` with F-shells, and `6-311G(d,p)`).
+  - Exact Schlegel-Frisch `5D/7F` pure spherical harmonic AO projection (`--spherical` / `ScfOptions::spherical = true`, `X = T S_sph^{-1/2}`) combined with **Canonical Orthogonalization** (`ScfOptions::lindep_thresh`, CLI `--lindep`, default `1e-6`) is supported across `RHF`, `UHF`, `RKS`, `UKS`, analytical gradients (with `4-pt` central FD parity `4.24e-7 Eh/Bohr` on `n_mo < n_ao` `Ne2`), TD-DFT, orbital grid evaluation, SCRF, and disk-spilled DIIS (`DiskDiisStore`), automatically matching Gaussian 16 `NBsUse` (`1_DNTT 6-311+G(d,p)`: `604/616`, `drop=12`; `2_DATT 6-311+G(d,p)`: `796/816`, `drop=20`).
+  - Reproduces *Nature Communications* **2**, 437 (2011) Table 1 right-hand column (`B3LYP/6-311+G(d,p) 5D/7F`, `UltraFine`, Exact 4c GPU): `1_DNTT` `HOMO/LUMO/Δε/λ+ = -5.4779 / -2.1715 / 3.3064 / 0.1291 eV` vs G16 8T `-5.4779 / -2.1715 / 3.3065 / 0.1290 eV` (`<= 0.0001 eV`) & Paper `-5.479 / -2.173 / 3.306 / 0.128 eV` (`<= 0.0015 eV`, 4-pt `1383.25 s` vs G16 `926.18 s`); `2_DATT` `-5.1865 / -2.5743 / 2.6122 / 0.0852 eV` vs G16 8T `-5.1865 / -2.5742 / 2.6123 / 0.0852 eV` (`<= 0.0001 eV`, 4-pt `2832.79 s` vs G16 `2068.52 s`, `fb=0`).
+  - **RI-J warning on diffuse basis sets**: Do **not** combine `--rij` (`auto-jfit`) with diffuse `6-311+G(d,p)` when sub-kcal/mol fidelity is required (~31 mEh Coulomb fitting error observed on `1_DNTT`); use Exact 4c (`--direct`) instead.
+
+---
+
+## 2b. Semi-Numerical Exchange (`RIJCOSX`, `--cosx`)
+
+- `--cosx` (typically paired with `--rij` as `RIJCOSX`, explicit opt-in, default off) accelerates exact Hartree-Fock exchange via chain-of-spheres semi-numerical quadrature (`--cosx-grid coarse|medium|tight`, default `medium`) with symmetric Loewner overlap fitting on CPU and CUDA GPU (`calchem-cuda`) plus exact analytical nuclear gradients (verified `< 1e-5 Eh/Bohr` vs central FD across `H2O`, `OH·`, and `C4H4S`).
+- **Measured `v0.5.0` `RIJCOSX` (`B3LYP/6-31G(d,p)`, `UltraFine`, `--gpu`)**:
+  - `1_DNTT` (36 at, 428 AO): 4-pt wall **`142.96 s`** (`2.17×` vs `v0.4.0` Exact 4c `310.56 s`, `Δλ+ = +0.000024 eV`, `max|ΔE| = 0.0971 kcal/mol`, `fb=0`).
+  - `2_DATT` (48 at, 568 AO): 4-pt wall **`283.14 s`** (`3.65×` vs `v0.4.0` Exact 4c `1033.45 s`, `Δλ+ = +0.000014 eV`, `max|ΔE| = 0.0816 kcal/mol`, `fb=0`).
+- `--cosx` cannot currently be combined with `--stored`, `--solv`, `--task tddft`, or `--task freq`.
 
 ---
 
@@ -55,7 +67,11 @@ This document records the exact verified scope, approximations, defaults, and kn
 ## 5. CUDA GPU Acceleration Scope (`--gpu`)
 
 - `calchem-cuda` builds a **multi-architecture CUDA FP64 fatbin** (`sm_80 / sm_86 / sm_89 / sm_90 / sm_120` + PTX JIT fallback, overridable via `CALCHEM_CUDA_ARCHS`) without hardcoded machine paths.
-- Accelerates: RI-J 3c integrals/contractions up to `L <= 3` (F-shells), Direct-K & range-separated exchange, batched AO-Direct TD-DFT contractions, 3c/4c/XC analytical nuclear gradients, and DFT `V_xc` grid quadrature.
+- Accelerates: Direct-4c Fock up to Cartesian/spherical `L <= 3` F-shells (`def2-TZVP`), RI-J 3c integrals/contractions, hybrid exact exchange (`Direct-K`) and `RIJCOSX` grid Fock/gradients, batched AO-Direct TD-DFT contractions, 3c/4c/XC analytical nuclear gradients, and DFT `V_xc` grid quadrature.
+- **`def2-TZVP` F-shell breakthrough (`v0.5.0`)**:
+  - `Naphthalene B3LYP/def2-TZVP (5D/7F)` GPU runtime dropped from `5,243.9 s` (`v0.4.0`) to **`43.42 s`** (**`120.8×` speedup**, `ΔE = -0.0009 kcal/mol` vs G16 8T `27.50 s`, `k=57, fb=0`).
+  - `Caffeine B3LYP/def2-TZVP (5D/7F)` (`564` sph): GPU **`124.65 s`** vs G16 8T `213.70 s` (`ΔE = -0.0007 kcal/mol`, `k=66, fb=0`).
+  - `1_DNTT B3LYP/def2-SVP (5D/7F)` (`428` sph): GPU **`23.49 s`** vs G16 8T `46.00 s` (`ΔE = +0.0038 kcal/mol`, `k=63, fb=0`).
 - **Telemetry & Parity**: GPU and Pure CPU Direct4c runs agree within `|E_cpu - E_gpu| <= 1.80e-12 Eh` and `max|g_cpu - g_gpu| <= 4.66e-10 Eh/Bohr` on Caffeine `B3LYP-D3BJ/6-31G(d,p)` `UltraFine`.
 
 ---
@@ -91,7 +107,7 @@ This document records the exact verified scope, approximations, defaults, and kn
 
 - **Gradients**: Analytical nuclear gradients (`calchem-grad`) support RHF/UHF/RKS/UKS, ECPs, RI-J, range-separated exchange, two-body D3/wB97X-D dispersion, and SCRF PCM/SMD on CPU and GPU.
   - With SSF + pruned `(99, 590)` `UltraFine`, Caffeine (`2.84e-5 Eh/Bohr`) and IC2F (`4.10e-5 Eh/Bohr`) gradients match G16 `UltraFine` well below `5e-5 Eh/Bohr` (`dE <= 0.0006 kcal/mol`).
-  - **Honest CPU vs GPU performance boundary**: On Caffeine `B3LYP-D3BJ/6-31G(d,p)` `Direct4c UltraFine` gradient, GPU (`RTX 5060 Ti`) runs in **`43.33 s`** (`gpu_k=60, fb=0`, comparable to G16 8T CPU `40.2 s`), while Pure CPU 8T (`Ryzen 7 9700X`) improved from `261.90 s` (`v0.3.0` Fine) to **`212.13 s`** (`v0.4.0` UltraFine, zero-alloc ERI VRR & Becke weight grad) — still **~5.3× slower** than G16 8T CPU because scalar Obara-Saika primitive loops do not yet use contracted HGP/MD SIMD or COSX/RI-K.
+  - **Honest CPU vs GPU performance boundary**: On Caffeine `B3LYP-D3BJ/6-31G(d,p)` `UltraFine` analytical gradient, GPU Exact 4c (`RTX 5060 Ti`) runs in **`43.33 s`** (`gpu_k=60, fb=0`, comparable to G16 8T CPU `40.2 s`), while Pure CPU 8T (`Ryzen 7 9700X`) improves from `212.13 s` (`v0.4.0` Exact 4c) to **`115.77 s`** with `RIJCOSX` (`--rij --cosx`, `1.83×` faster than `v0.4.0`, `ΔE = -0.0910 kcal/mol`, `max|Δg| = 1.08e-4 Eh/Bohr`, `rms = 3.90e-5 Eh/Bohr`), though still **`2.88×` slower** than G16 8T (`40.2 s`).
 - **Optimization & Frequencies**:
   - Native `calchem-opt` defaults to **Delocalized Internal Coordinates (`DLC`, Baker et al. 1996)** with automatic covalent/H-bond/inter-fragment connectivity, analytical Blondel-Karplus Wilson B-matrix, physically scaled initial inverse Hessian, rigid translation/rotation projection, and automatic Cartesian BFGS fallback (reduces distorted 9-atom ethanol RHF/STO-3G optimization from `60` Cartesian steps to **`13` DLC steps**, a **4.6×** reduction).
   - `calchem-vib` computes numerical harmonic Hessians with rigid projection, `--freq-jobs N`, and displacement checkpoints (`n_imag = 0` verified on minima).
