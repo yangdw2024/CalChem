@@ -1102,6 +1102,7 @@ pub struct RksFockAccumulator {
     pass: u8,
     pending_tight_rebuild: bool,
     tight_base: f64,
+    has_lindep: bool,
     coarse_base: f64,
 }
 
@@ -1121,11 +1122,14 @@ impl RksFockAccumulator {
             pass,
             pending_tight_rebuild: false,
             tight_base,
+            has_lindep: false,
             coarse_base,
         }
     }
 
     #[inline]
+    pub fn set_has_lindep(&mut self, has_lindep: bool) { self.has_lindep = has_lindep; }
+
     pub fn in_tight_pass(&self) -> bool {
         self.pass == 1 && !self.pending_tight_rebuild
     }
@@ -1249,7 +1253,7 @@ impl RksFockAccumulator {
                     };
                     let k_thresh = if cosx_opt.is_some() {
                         if self.pass == 1 {
-                            (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(2e-14)
+                            let fp32_dp_floor = if self.has_lindep { 5e-4 } else { 2e-6 }; if dp_max >= fp32_dp_floor { (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(5e-12) } else { (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(2e-14) }
                         } else {
                             (base_thresh * dp_max.sqrt().min(1.0).max(1e-1)).max(1e-10)
                         }
@@ -1312,6 +1316,7 @@ pub struct UksFockAccumulator {
     pass: u8,
     pending_tight_rebuild: bool,
     tight_base: f64,
+    has_lindep: bool,
     coarse_base: f64,
 }
 
@@ -1334,11 +1339,14 @@ impl UksFockAccumulator {
             pass,
             pending_tight_rebuild: false,
             tight_base,
+            has_lindep: false,
             coarse_base,
         }
     }
 
     #[inline]
+    pub fn set_has_lindep(&mut self, has_lindep: bool) { self.has_lindep = has_lindep; }
+
     pub fn in_tight_pass(&self) -> bool {
         self.pass == 1 && !self.pending_tight_rebuild
     }

@@ -3408,6 +3408,7 @@ impl RiJEngine {
                 );
             }
             if gpu_packed_b.is_none() {
+                gpu_shell_pairs.sort_unstable_by_key(|sp| (sp.li + sp.lj, sp.li, sp.lj, sp.n_prims));
                 let row_bytes = width * 8;
                 let max_sh_n = aux_basis
                     .shells
@@ -3627,7 +3628,7 @@ impl RiJEngine {
 
     #[inline]
     pub fn has_cached_tensor(&self) -> bool {
-        self.cached_b.is_some() || self.packed_b.is_some() || self.gpu_streamer.is_some()
+        self.cached_b.is_some() || self.packed_b.is_some()
     }
 
     /// Returns the 2-center Coulomb metric matrix in the active auxiliary representation

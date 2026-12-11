@@ -234,6 +234,7 @@ pub fn rks_with_grid_and_guess_with_engines(
     let mut prev_diis_err = f64::INFINITY;
 
     let mut acc = RksFockAccumulator::new(n, &p, opts.conv_density);
+    acc.set_has_lindep(lindep_dropped_modes > 0);
     let coarse_mg = if use_direct
         && !acc.in_tight_pass()
         && matches!(grid.level, GridLevel::Fine | GridLevel::UltraFine)
@@ -287,7 +288,7 @@ pub fn rks_with_grid_and_guess_with_engines(
                 vxc_engine.evaluate_with_precision(basis, grid, xc, &p, false)
             }
         } else {
-            let use_fp64_vxc = prev_diis_err < 8e-5 || last_rms_d < 1e-5;
+            let use_fp64_vxc = prev_diis_err < 5e-4 || last_rms_d < 5e-5;
             vxc_engine.evaluate_with_precision(basis, grid, xc, &p, use_fp64_vxc)
         };
         d_vxc += t_vx0.elapsed();
