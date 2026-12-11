@@ -809,6 +809,7 @@ fn eval_vxc_batch_blas3(
 struct GpuVxcState {
     grid: calchem_cuda::GpuVxcGrid,
     weights: Vec<f64>,
+    weights_resident: bool,
     rho_grad: Mutex<Vec<f64>>,
     wv: Mutex<Vec<f64>>,
 }
@@ -861,7 +862,33 @@ impl RksVxcEngine {
     /// grid & basis metadata (~10–20 MB) to CUDA VRAM for on-the-fly FP64 GPU evaluation.
     pub fn new_with_gpu(basis: &BasisSet, grid: &MolecularGrid, use_gpu: bool) -> Self {
         let n_ao = basis.n_ao;
-        if n_ao == 0 || grid.points.is_empty() || grid.streaming.is_some() {
+        let streamed_pts: Vec<crate::grid::GridPoint> = if n_ao > 0
+            && use_gpu
+            && grid.is_streaming()
+            && calchem_cuda::is_cuda_available()
+        {
+            if let Some((ref mol, radial_min)) = grid.streaming {
+                let tasks = grid.streaming_tasks();
+                tasks
+                    .par_iter()
+                    .flat_map(|&(atom_idx, rs, re)| {
+                        let mut buf = Vec::new();
+                        MolecularGrid::generate_task_points(mol, grid.level, radial_min, atom_idx, rs, re, &mut buf);
+                        buf
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let pts_slice: &[crate::grid::GridPoint] = if !streamed_pts.is_empty() {
+            &streamed_pts
+        } else {
+            &grid.points
+        };
+        if n_ao == 0 || pts_slice.is_empty() {
             return Self {
                 n_ao,
                 use_gpu,
@@ -878,8 +905,8 @@ impl RksVxcEngine {
 
         let mut g_min = [f64::INFINITY; 3];
         let mut g_max = [-f64::INFINITY; 3];
-        let mut active_indices = Vec::with_capacity(grid.points.len());
-        for (orig_g, gp) in grid.points.iter().enumerate() {
+        let mut active_indices = Vec::with_capacity(pts_slice.len());
+        for (orig_g, gp) in pts_slice.iter().enumerate() {
             if gp.weight.abs() < 1e-24 {
                 continue;
             }
@@ -903,7 +930,7 @@ impl RksVxcEngine {
         });
         let mut keyed: Vec<(u32, usize)> = active_indices
             .into_iter()
-            .map(|orig_g| (morton_key_3d(grid.points[orig_g].coords, g_min, inv_span), orig_g))
+            .map(|orig_g| (morton_key_3d(pts_slice[orig_g].coords, g_min, inv_span), orig_g))
             .collect();
         keyed.sort_unstable_by_key(|&(k, idx)| (k, idx));
         let sorted_indices: Vec<usize> = keyed.into_iter().map(|(_, idx)| idx).collect();
@@ -916,7 +943,7 @@ impl RksVxcEngine {
                 let mut min_c = [f64::INFINITY; 3];
                 let mut max_c = [-f64::INFINITY; 3];
                 for &orig_g in pt_idxs {
-                    let gp = &grid.points[orig_g];
+                    let gp = &pts_slice[orig_g];
                     for q in 0..3 {
                         if gp.coords[q] < min_c[q] {
                             min_c[q] = gp.coords[q];
@@ -956,7 +983,7 @@ impl RksVxcEngine {
                         let c_sh = sh.center;
                         let cut2 = sh.r2_cutoff;
                         if pt_idxs.iter().any(|&orig_g| {
-                            let pt = grid.points[orig_g].coords;
+                            let pt = pts_slice[orig_g].coords;
                             let px = pt[0] - c_sh[0];
                             let py = pt[1] - c_sh[1];
                             let pz = pt[2] - c_sh[2];
@@ -1023,7 +1050,7 @@ impl RksVxcEngine {
                     }
                     cand_offsets.push(cand_shells_flat.len() as i32);
                     for &orig_g in *pt_idxs {
-                        let gp = &grid.points[orig_g];
+                        let gp = &pts_slice[orig_g];
                         gpu_pts.push(calchem_cuda::GridPtGpu {
                             x: gp.coords[0],
                             y: gp.coords[1],
@@ -1054,6 +1081,7 @@ impl RksVxcEngine {
                                 cand_shells_flat.len()
                             );
                         }
+                        let weights_resident = gpu_grid.upload_weights(&weights);
                         let n_pts = weights.len();
                         return Self {
                             n_ao,
@@ -1061,8 +1089,9 @@ impl RksVxcEngine {
                             gpu: Some(GpuVxcState {
                                 grid: gpu_grid,
                                 weights,
-                                rho_grad: Mutex::new(vec![0.0f64; n_pts * 4]),
-                                wv: Mutex::new(vec![0.0f64; n_pts * 4]),
+                                weights_resident,
+                                rho_grad: Mutex::new(if weights_resident { Vec::new() } else { vec![0.0f64; n_pts * 4] }),
+                                wv: Mutex::new(if weights_resident { Vec::new() } else { vec![0.0f64; n_pts * 4] }),
                             }),
                             shells: Vec::new(),
                             cached_batches: Vec::new(),
@@ -1141,7 +1170,7 @@ impl RksVxcEngine {
                 let mut coords = Vec::with_capacity(b);
                 let mut weights = Vec::with_capacity(b);
                 for &orig_g in pt_idxs {
-                    let gp = &grid.points[orig_g];
+                    let gp = &pts_slice[orig_g];
                     coords.push(gp.coords);
                     weights.push(gp.weight);
                 }
@@ -1183,7 +1212,7 @@ impl RksVxcEngine {
                 let mut coords = Vec::with_capacity(b);
                 let mut weights = Vec::with_capacity(b);
                 for &orig_g in pt_idxs {
-                    let gp = &grid.points[orig_g];
+                    let gp = &pts_slice[orig_g];
                     coords.push(gp.coords);
                     weights.push(gp.weight);
                 }
@@ -1208,8 +1237,7 @@ impl RksVxcEngine {
         }
     }
 
-    /// Evaluates closed-shell $(E_{\text{xc}}, V^{\text{xc}})$ using GPU FP64 kernels if resident,
-    /// else batched BLAS-3 GEMM on cached AO grid, else streaming CPU fallback.
+    /// Evaluates closed-shell $(E_{\text{xc}}, V^{\text{xc}})$ in full FP64 precision.
     pub fn evaluate(
         &self,
         basis: &BasisSet,
@@ -1217,10 +1245,53 @@ impl RksVxcEngine {
         func: XcFunctional,
         density_total: &Matrix2D,
     ) -> (f64, Matrix2D) {
+        self.evaluate_with_precision(basis, grid, func, density_total, true)
+    }
+
+    /// Evaluates closed-shell $(E_{\text{xc}}, V^{\text{xc}})$ using GPU-resident fused kernels
+    /// (`use_fp64 = false` for early/mid SCF FP32-compute/FP64-accumulate, `true` for polish/final).
+    pub fn evaluate_with_precision(
+        &self,
+        basis: &BasisSet,
+        grid: &MolecularGrid,
+        func: XcFunctional,
+        density_total: &Matrix2D,
+        use_fp64: bool,
+    ) -> (f64, Matrix2D) {
         let n = self.n_ao;
         if let Some(ref gpu_state) = self.gpu {
+            if gpu_state.weights_resident {
+                let mut v_lower = vec![0.0f64; n * n];
+                if let Some(e_xc) = gpu_state.grid.eval_rks_vxc(
+                    &density_total.data,
+                    func.gpu_func_id(),
+                    func.is_gga(),
+                    use_fp64,
+                    &mut v_lower,
+                ) {
+                    self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
+                    let mut v_mat = Matrix2D {
+                        rows: n,
+                        cols: n,
+                        data: v_lower,
+                    };
+                    for i in 0..n {
+                        for j in 0..i {
+                            v_mat.data[j * n + i] = v_mat.data[i * n + j];
+                        }
+                    }
+                    return (e_xc, v_mat);
+                }
+            }
             let mut rho_grad = gpu_state.rho_grad.lock().unwrap();
             let mut wv = gpu_state.wv.lock().unwrap();
+            let req_len = gpu_state.weights.len() * 4;
+            if rho_grad.len() != req_len {
+                rho_grad.resize(req_len, 0.0);
+            }
+            if wv.len() != req_len {
+                wv.resize(req_len, 0.0);
+            }
             if gpu_state
                 .grid
                 .eval_rho_grad(&density_total.data, &mut rho_grad)
@@ -2068,6 +2139,7 @@ impl UksVxcEngine {
                         gpu: Some(GpuVxcState {
                             grid: gpu_grid,
                             weights,
+                            weights_resident: false,
                             rho_grad: Mutex::new(vec![0.0f64; n_pts * 4]),
                             wv: Mutex::new(vec![0.0f64; n_pts * 4]),
                         }),
@@ -3327,7 +3399,7 @@ mod tests {
         let pa = make_positive_density(n, 3);
         let pb = make_positive_density(n, 8);
 
-        for func in [XcFunctional::Svwn5, XcFunctional::Pbe, XcFunctional::B3lyp, XcFunctional::CamB3lyp] {
+        for func in [XcFunctional::Svwn5, XcFunctional::Blyp, XcFunctional::Pbe, XcFunctional::B3lyp, XcFunctional::B3lyp5, XcFunctional::Pbe0, XcFunctional::CamB3lyp, XcFunctional::Wb97x, XcFunctional::Wb97xd] {
             let (e_m, v_m) = evaluate_vxc_rks(&basis, &grid_mat, func, &p_tot);
             let (e_s, v_s) = evaluate_vxc_rks(&basis, &grid_stream, func, &p_tot);
             assert!(
@@ -3378,7 +3450,7 @@ mod tests {
         assert!(gpu_eng.gpu.is_some(), "GPU Vxc engine should initialize on CUDA device");
         let cpu_eng = RksVxcEngine::new_with_gpu(&basis, &grid, false);
 
-        for func in [XcFunctional::Svwn5, XcFunctional::Pbe, XcFunctional::B3lyp, XcFunctional::CamB3lyp] {
+        for func in [XcFunctional::Svwn5, XcFunctional::Blyp, XcFunctional::Pbe, XcFunctional::B3lyp, XcFunctional::B3lyp5, XcFunctional::Pbe0, XcFunctional::CamB3lyp, XcFunctional::Wb97x, XcFunctional::Wb97xd] {
             let (e_ref, v_ref) = evaluate_vxc_rks(&basis, &grid, func, &p_tot);
             let (e_cpu, v_cpu) = cpu_eng.evaluate(&basis, &grid, func, &p_tot);
             let (e_gpu, v_gpu) = gpu_eng.evaluate(&basis, &grid, func, &p_tot);
@@ -3407,7 +3479,7 @@ mod tests {
             );
         }
         let (k, fb) = gpu_eng.telemetry();
-        assert!(k >= 8 && fb == 0, "Expected GPU Vxc telemetry k>=8 fb==0, got k={k} fb={fb}");
+        assert!(k >= 9 && fb == 0, "Expected GPU Vxc telemetry k>=9 fb==0, got k={k} fb={fb}");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+#![allow(clippy::excessive_precision)]
 use std::f64::consts::PI;
 
 /// High-precision rational Chebyshev approximation of `erf(x)` (Cody, Math. Comp. 23, 631 (1969)),
@@ -210,7 +211,7 @@ unsafe fn exp_neg_16_avx512(
     let zero = _mm512_setzero_pd();
     let x0 = _mm512_sub_pd(zero, t0);
     let x1 = _mm512_sub_pd(zero, t1);
-    let inv_ln2 = _mm512_set1_pd(1.4426950408889634074);
+    let inv_ln2 = _mm512_set1_pd(std::f64::consts::LOG2_E);
     let ln2_hi = _mm512_set1_pd(0.6931471803691238);
     let ln2_lo = _mm512_set1_pd(1.9082149292705877e-10);
     let k0 = _mm512_roundscale_pd::<0x08>(_mm512_mul_pd(x0, inv_ln2));

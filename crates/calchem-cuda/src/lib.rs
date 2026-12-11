@@ -122,6 +122,9 @@ pub struct Grad3cAuxPrimGpu {
 #[derive(Debug, Clone, Copy)]
 pub struct CosxShellPairGpu {
     pub pair_bound: f64,
+    pub p_center: [f64; 3],
+    pub p_radius: f64,
+    pub q_multipole: [f64; 7],
     pub ao_off_a: i32,
     pub ao_off_b: i32,
     pub na: i32,
@@ -378,6 +381,22 @@ extern "C" {
         n_pts: i32,
         n_ao: i32,
     ) -> i32;
+    fn calchem_cuda_vxc_upload_weights(
+        grid_id: u64,
+        h_weights: *const f64,
+        n_pts: i32,
+    ) -> i32;
+    fn calchem_cuda_vxc_eval_rks(
+        grid_id: u64,
+        h_p_mat: *const f64,
+        func_id: i32,
+        is_gga: i32,
+        use_fp64: i32,
+        h_vxc_out: *mut f64,
+        h_exc_out: *mut f64,
+        n_pts: i32,
+        n_ao: i32,
+    ) -> i32;
     fn calchem_cuda_vxc_release(grid_id: u64) -> i32;
     fn calchem_cuda_direct_recommended_cache_bytes(
         memory_limit_bytes: usize,
@@ -563,6 +582,33 @@ extern "C" {
         n_vecs: i32,
         omega: f64,
         has_omega: i32,
+        thresh: f64,
+    ) -> i32;
+    fn calchem_cuda_cosx_contract_rsh(
+        cosx_id: u64,
+        h_coords: *const f64,
+        h_f_in: *const f64,
+        h_ao_max: *const f64,
+        h_g_out: *mut f64,
+        n_pts: i32,
+        n_ao: i32,
+        n_spin: i32,
+        omega: f64,
+        has_omega: i32,
+        rsh_alpha: f64,
+        rsh_beta: f64,
+        thresh: f64,
+    ) -> i32;
+    fn calchem_cuda_cosx_build_k_batch_rsh(
+        cosx_id: u64,
+        h_m_eff_packed: *const f64,
+        h_khat_packed: *mut f64,
+        n_ao: i32,
+        n_vecs: i32,
+        omega: f64,
+        has_omega: i32,
+        rsh_alpha: f64,
+        rsh_beta: f64,
         thresh: f64,
     ) -> i32;
     fn calchem_cuda_cosx_release(cosx_id: u64) -> i32;
@@ -1413,6 +1459,64 @@ impl GpuVxcGrid {
         }
     }
 
+    /// Uploads quadrature weights (`n_pts` doubles) to VRAM for fused GPU-resident RKS Vxc evaluation.
+    pub fn upload_weights(&self, weights: &[f64]) -> bool {
+        if !is_cuda_available() || weights.len() != self.n_pts {
+            return false;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_vxc_upload_weights(self.grid_id, weights.as_ptr(), self.n_pts as i32) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            false
+        }
+    }
+
+    /// Evaluates closed-shell `(E_xc, V_xc)` completely in VRAM (1x AO eval, 0 D2H/H2D of rho/wv).
+    /// When `use_fp64 == false`, uses FP32 AO/rho/SYR2K with FP64 local XC & FP64 matrix accumulation.
+    pub fn eval_rks_vxc(
+        &self,
+        p_mat: &[f64],
+        func_id: i32,
+        is_gga: bool,
+        use_fp64: bool,
+        vxc_out: &mut [f64],
+    ) -> Option<f64> {
+        let Some(nn) = self.n_ao.checked_mul(self.n_ao) else {
+            return None;
+        };
+        if !is_cuda_available() || p_mat.len() != nn || vxc_out.len() != nn {
+            return None;
+        }
+        let mut exc = 0.0f64;
+        #[cfg(not(no_cuda))]
+        let ok = unsafe {
+            calchem_cuda_vxc_eval_rks(
+                self.grid_id,
+                p_mat.as_ptr(),
+                func_id,
+                if is_gga { 1 } else { 0 },
+                if use_fp64 { 1 } else { 0 },
+                vxc_out.as_mut_ptr(),
+                &mut exc as *mut f64,
+                self.n_pts as i32,
+                self.n_ao as i32,
+            ) == 0
+        };
+        #[cfg(no_cuda)]
+        let ok = {
+            let _ = (func_id, is_gga, use_fp64);
+            false
+        };
+        if ok && exc.is_finite() {
+            Some(exc)
+        } else {
+            None
+        }
+    }
+
     /// Uploads precomputed TD-DFT adiabatic $f_{\text{xc}}$ singlet and triplet point invariants
     /// (`7` doubles per grid point: `[w*k_rr, w*k_rg, w*k_gg, w*u_iso, gs_x, gs_y, gs_z]`) to VRAM.
     pub fn upload_fxc(&self, fxc_singlet: &[f64], fxc_triplet: &[f64]) -> bool {
@@ -1592,6 +1696,7 @@ impl GpuCosxContext {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn contract_chunk(
         &self,
         coords: &[f64],
@@ -1643,6 +1748,111 @@ impl GpuCosxContext {
         }
         #[cfg(no_cuda)]
         {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn contract_chunk_rsh(
+        &self,
+        coords: &[f64],
+        f_in: &[f64],
+        ao_max: &[f64],
+        g_out: &mut [f64],
+        n_pts: usize,
+        n_spin: usize,
+        omega: f64,
+        rsh_alpha: f64,
+        rsh_beta: f64,
+        thresh: f64,
+    ) -> bool {
+        if n_pts == 0 || n_pts > i32::MAX as usize || (n_spin != 1 && n_spin != 2) {
+            return false;
+        }
+        let (Some(c_len), Some(fg_len)) = (
+            n_pts.checked_mul(3),
+            self.n_ao
+                .checked_mul(n_pts)
+                .and_then(|v| v.checked_mul(n_spin)),
+        ) else {
+            return false;
+        };
+        if coords.len() != c_len
+            || f_in.len() != fg_len
+            || g_out.len() != fg_len
+            || ao_max.len() != self.n_ao
+        {
+            return false;
+        }
+        let has_omega = if omega.abs() > 1e-12 { 1i32 } else { 0i32 };
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_cosx_contract_rsh(
+                self.cosx_id,
+                coords.as_ptr(),
+                f_in.as_ptr(),
+                ao_max.as_ptr(),
+                g_out.as_mut_ptr(),
+                n_pts as i32,
+                self.n_ao as i32,
+                n_spin as i32,
+                omega,
+                has_omega,
+                rsh_alpha,
+                rsh_beta,
+                thresh,
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (omega, has_omega, rsh_alpha, rsh_beta, thresh);
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_k_batch_rsh(
+        &self,
+        m_eff_packed: &[f64],
+        khat_packed: &mut [f64],
+        n_vecs: usize,
+        omega: f64,
+        rsh_alpha: f64,
+        rsh_beta: f64,
+        thresh: f64,
+    ) -> bool {
+        if n_vecs == 0 || n_vecs > i32::MAX as usize {
+            return false;
+        }
+        let Some(tot_elems) = self
+            .n_ao
+            .checked_mul(self.n_ao)
+            .and_then(|nn| nn.checked_mul(n_vecs))
+        else {
+            return false;
+        };
+        if m_eff_packed.len() != tot_elems || khat_packed.len() != tot_elems {
+            return false;
+        }
+        let has_omega = if omega.abs() > 1e-12 { 1i32 } else { 0i32 };
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_cosx_build_k_batch_rsh(
+                self.cosx_id,
+                m_eff_packed.as_ptr(),
+                khat_packed.as_mut_ptr(),
+                self.n_ao as i32,
+                n_vecs as i32,
+                omega,
+                has_omega,
+                rsh_alpha,
+                rsh_beta,
+                thresh,
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (omega, has_omega, rsh_alpha, rsh_beta, thresh);
             false
         }
     }

@@ -128,6 +128,22 @@ impl XcFunctional {
     pub fn is_gga(self) -> bool {
         !matches!(self, Self::Svwn5)
     }
+
+    /// Numeric functional ID matching `eval_xc_rks_dev` in `calchem-cuda`.
+    #[inline]
+    pub fn gpu_func_id(self) -> i32 {
+        match self {
+            Self::Svwn5 => 0,
+            Self::Blyp => 1,
+            Self::Pbe => 2,
+            Self::B3lyp => 3,
+            Self::B3lyp5 => 4,
+            Self::Pbe0 => 5,
+            Self::CamB3lyp => 6,
+            Self::Wb97x => 7,
+            Self::Wb97xd => 8,
+        }
+    }
 }
 
 /// Volumetric XC energy density $f_{\text{xc}}$ (so $E_{\text{xc}} = \int f_{\text{xc}}\,d^3\mathbf{r}$)

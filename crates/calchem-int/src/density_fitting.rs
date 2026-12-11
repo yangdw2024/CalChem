@@ -3164,7 +3164,7 @@ impl RiJEngine {
         let cache_limit = std::env::var("CALCHEM_MAX_DF_BYTES")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(2usize << 30);
+            .unwrap_or(4usize << 30);
         Self::build(mol, primary, cache_limit, use_gpu, choice, true)
     }
 
@@ -3397,7 +3397,7 @@ impl RiJEngine {
                 .max(256usize << 20)
                 .min(gpu_limit);
             let resident_cap = (max_df_bytes as u128).min(vram_res_cap as u128);
-            if bytes <= resident_cap {
+            if bytes <= resident_cap || (bytes / 2) <= resident_cap {
                 gpu_packed_b = calchem_cuda::ResidentRijTensor::build_eri3c_gpu_resident(
                     &gpu_aux_shells,
                     &gpu_aux_prims,

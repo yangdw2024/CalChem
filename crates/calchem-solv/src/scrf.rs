@@ -957,13 +957,34 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
     let mut prev_diis_err = f64::INFINITY;
 
     let mut acc = RksFockAccumulator::new(n, &p, scf_opts.conv_density);
+    let coarse_mg = if use_direct
+        && !acc.in_tight_pass()
+        && matches!(grid.level, calchem_dft::GridLevel::Fine | calchem_dft::GridLevel::UltraFine)
+        && (grid.points.len() > 80_000 || grid.streaming.is_some())
+        && std::env::var_os("CALCHEM_NO_MULTIGRID").is_none()
+    {
+        let cg = calchem_dft::MolecularGrid::build_for_basis(mol, basis, calchem_dft::GridLevel::Coarse);
+        let cv = RksVxcEngine::new_with_gpu(basis, &cg, scf_opts.use_gpu);
+        Some((cg, cv))
+    } else {
+        None
+    };
 
     for iter in 1..=scf_opts.max_iter {
         used_iter = iter;
 
         let was_coarse = !acc.in_tight_pass();
         let (e_solv_elec, v_rf, _q) = rf.reaction_field(&p)?;
-        let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, &p);
+        let (e_xc, v_xc) = if !acc.in_tight_pass() {
+            if let Some((ref cg, ref cv)) = coarse_mg {
+                cv.evaluate_with_precision(basis, cg, xc, &p, false)
+            } else {
+                vxc_engine.evaluate_with_precision(basis, grid, xc, &p, false)
+            }
+        } else {
+            let use_fp64_vxc = prev_diis_err < 8e-5 || last_rms_d < 1e-5;
+            vxc_engine.evaluate_with_precision(basis, grid, xc, &p, use_fp64_vxc)
+        };
 
         let mut f = Matrix2D::zeros(n, n);
         let mut e_1e = 0.0;
@@ -991,7 +1012,7 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
                 }
             }
         }
-        if was_coarse && acc.in_tight_pass() && scf_opts.use_cosx {
+        if was_coarse && acc.in_tight_pass() && (coarse_mg.is_some() || scf_opts.use_cosx) {
             diis = DiisState::from_scf_options(scf_opts);
             diis_pushed = 0;
         }
@@ -1090,7 +1111,7 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
             xc.range_separated_params(),
             acc.tight_base(),
         );
-        let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, p_cur);
+        let (e_xc, v_xc) = vxc_engine.evaluate_with_precision(basis, grid, xc, p_cur, true);
         let mut f = Matrix2D::zeros(n, n);
         let mut e_1e_2e = 0.0;
         for i in 0..n * n {
@@ -1200,8 +1221,9 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
     let engines = fock_builder.reusable_engines();
     let (f_gpu_k, f_gpu_fb, rij_trunc) = fock_builder.telemetry();
     let (vxc_gpu_k, vxc_gpu_fb) = vxc_engine.telemetry();
-    let gpu_k = f_gpu_k + vxc_gpu_k;
-    let gpu_fb = f_gpu_fb + vxc_gpu_fb;
+    let (cv_k, cv_fb) = coarse_mg.as_ref().map(|(_, cv)| cv.telemetry()).unwrap_or((0, 0));
+    let gpu_k = f_gpu_k + vxc_gpu_k + cv_k;
+    let gpu_fb = f_gpu_fb + vxc_gpu_fb + cv_fb;
 
     let diag = ScfDiagnostics {
         iterations: used_iter,

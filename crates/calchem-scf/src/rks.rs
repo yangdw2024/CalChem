@@ -282,12 +282,13 @@ pub fn rks_with_grid_and_guess_with_engines(
         let t_vx0 = Instant::now();
         let (e_xc, v_xc) = if !in_tight_now {
             if let Some((ref cg, ref cv)) = coarse_mg {
-                cv.evaluate(basis, cg, xc, &p)
+                cv.evaluate_with_precision(basis, cg, xc, &p, false)
             } else {
-                vxc_engine.evaluate(basis, grid, xc, &p)
+                vxc_engine.evaluate_with_precision(basis, grid, xc, &p, false)
             }
         } else {
-            vxc_engine.evaluate(basis, grid, xc, &p)
+            let use_fp64_vxc = prev_diis_err < 8e-5 || last_rms_d < 1e-5;
+            vxc_engine.evaluate_with_precision(basis, grid, xc, &p, use_fp64_vxc)
         };
         d_vxc += t_vx0.elapsed();
         for i in 0..n * n {
@@ -419,7 +420,7 @@ pub fn rks_with_grid_and_guess_with_engines(
             f_mat.data[i] = h_core.data[i] + g_2e.data[i];
             e_1e_2e += p_cur.data[i] * (h_core.data[i] + 0.5 * g_2e.data[i]);
         }
-        let (e_xc, v_xc) = vxc_engine.evaluate(basis, grid, xc, p_cur);
+        let (e_xc, v_xc) = vxc_engine.evaluate_with_precision(basis, grid, xc, p_cur, true);
         for i in 0..n * n {
             f_mat.data[i] += v_xc.data[i];
         }

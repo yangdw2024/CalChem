@@ -354,7 +354,7 @@ unsafe fn accum_prim_exp_16_avx512(
     let vtwo_a = _mm512_set1_pd(-2.0 * alpha);
     let vcut = _mm512_set1_pd(prim_cut2);
     let vmax_x = _mm512_set1_pd(48.0);
-    let vinv_ln2 = _mm512_set1_pd(1.44269504088896340736_f64);
+    let vinv_ln2 = _mm512_set1_pd(std::f64::consts::LOG2_E);
     let vln2_hi = _mm512_set1_pd(6.93147180369123816490e-01_f64);
     let vln2_lo = _mm512_set1_pd(1.90821469736590643151e-10_f64);
     let vc1 = _mm512_set1_pd(1.0);
@@ -429,7 +429,7 @@ unsafe fn accum_prim_exp_16_avx2(
     let vtwo_a = _mm256_set1_pd(-2.0 * alpha);
     let vcut = _mm256_set1_pd(prim_cut2);
     let vmax_x = _mm256_set1_pd(48.0);
-    let vinv_ln2 = _mm256_set1_pd(1.44269504088896340736_f64);
+    let vinv_ln2 = _mm256_set1_pd(std::f64::consts::LOG2_E);
     let vln2_hi = _mm256_set1_pd(6.93147180369123816490e-01_f64);
     let vln2_lo = _mm256_set1_pd(1.90821469736590643151e-10_f64);
     let v1023 = _mm256_set1_epi64x(1023);

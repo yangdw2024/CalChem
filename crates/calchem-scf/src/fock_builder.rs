@@ -1154,7 +1154,7 @@ impl RksFockAccumulator {
         last_rms_d: f64,
         prev_diis_err: f64,
     ) -> &Matrix2D {
-        if self.pass == 0 && iter >= 2 && last_rms_d < 1.5e-4 && prev_diis_err < 3e-3 {
+        if self.pass == 0 && iter >= 2 && ((last_rms_d < 1.5e-4 && prev_diis_err < 3e-3) || (iter >= 8 && last_rms_d < 1e-3 && prev_diis_err < 1e-2)) {
             self.pass = 1;
             self.pending_tight_rebuild = true;
         }
@@ -1251,7 +1251,7 @@ impl RksFockAccumulator {
                         if self.pass == 1 {
                             (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(2e-14)
                         } else {
-                            (base_thresh * dp_max.sqrt().min(1.0).max(1e-2)).max(1e-12)
+                            (base_thresh * dp_max.sqrt().min(1.0).max(1e-1)).max(1e-10)
                         }
                     } else {
                         inc_thresh
