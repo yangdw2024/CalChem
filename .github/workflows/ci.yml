@@ -23,6 +23,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Run Cargo Tests
         run: cargo test --workspace --no-fail-fast --jobs 4
       - name: Run Clippy
