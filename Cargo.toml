@@ -17,6 +17,15 @@ members = [
     "crates/calchem-cli",
 ]
 
+
+[workspace.package]
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["yangdw2024"]
+repository = "https://github.com/yangdw2024/CalChem"
+homepage = "https://yangdw2024.github.io/CalChem/"
+
 [workspace.dependencies]
 faer = { version = "0.20", features = ["rayon", "std"] }
 rayon = "1.10"

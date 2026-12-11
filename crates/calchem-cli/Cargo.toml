@@ -3,24 +3,29 @@ name = "calchem-cli"
 version = "0.5.0"
 edition = "2021"
 
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "CalChem native quantum chemistry CLI workstation and Gaussian/ORCA/PySCF driver."
 [[bin]]
 name = "calchem_cli"
 path = "src/main.rs"
 
 [dependencies]
-calchem-model = { path = "../calchem-model" }
-calchem-basis = { path = "../calchem-basis" }
-calchem-tensor = { path = "../calchem-tensor" }
-calchem-int = { path = "../calchem-int" }
-calchem-dft = { path = "../calchem-dft" }
-calchem-scf = { path = "../calchem-scf" }
-calchem-grad = { path = "../calchem-grad" }
-calchem-opt = { path = "../calchem-opt" }
-calchem-solv = { path = "../calchem-solv" }
-calchem-tddft = { path = "../calchem-tddft" }
-calchem-vib = { path = "../calchem-vib" }
-calchem-prop = { path = "../calchem-prop" }
-calchem-cuda = { path = "../calchem-cuda" }
+calchem-model = { path = "../calchem-model", version = "0.5.0" }
+calchem-basis = { path = "../calchem-basis", version = "0.5.0" }
+calchem-tensor = { path = "../calchem-tensor", version = "0.5.0" }
+calchem-int = { path = "../calchem-int", version = "0.5.0" }
+calchem-dft = { path = "../calchem-dft", version = "0.5.0" }
+calchem-scf = { path = "../calchem-scf", version = "0.5.0" }
+calchem-grad = { path = "../calchem-grad", version = "0.5.0" }
+calchem-opt = { path = "../calchem-opt", version = "0.5.0" }
+calchem-solv = { path = "../calchem-solv", version = "0.5.0" }
+calchem-tddft = { path = "../calchem-tddft", version = "0.5.0" }
+calchem-vib = { path = "../calchem-vib", version = "0.5.0" }
+calchem-prop = { path = "../calchem-prop", version = "0.5.0" }
+calchem-cuda = { path = "../calchem-cuda", version = "0.5.0" }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }

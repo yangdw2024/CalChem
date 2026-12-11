@@ -3,9 +3,14 @@ name = "calchem-int"
 version = "0.5.0"
 edition = "2021"
 
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "One-electron and two-electron Gaussian integral engine (overlap, kinetic, nuclear, ERI, RI, ECP) for CalChem."
 [dependencies]
-calchem-model = { path = "../calchem-model" }
-calchem-basis = { path = "../calchem-basis" }
-calchem-tensor = { path = "../calchem-tensor" }
-calchem-cuda = { path = "../calchem-cuda" }
+calchem-model = { path = "../calchem-model", version = "0.5.0" }
+calchem-basis = { path = "../calchem-basis", version = "0.5.0" }
+calchem-tensor = { path = "../calchem-tensor", version = "0.5.0" }
+calchem-cuda = { path = "../calchem-cuda", version = "0.5.0" }
 rayon = { workspace = true }

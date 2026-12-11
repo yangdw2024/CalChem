@@ -3,7 +3,12 @@ name = "calchem-cuda"
 version = "0.5.0"
 edition = "2021"
 
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Optional CUDA ERI and direct-Fock GPU acceleration kernels with safe CPU fallback for CalChem."
 [dependencies]
-calchem-model = { path = "../calchem-model" }
-calchem-tensor = { path = "../calchem-tensor" }
+calchem-model = { path = "../calchem-model", version = "0.5.0" }
+calchem-tensor = { path = "../calchem-tensor", version = "0.5.0" }
 thiserror = { workspace = true }

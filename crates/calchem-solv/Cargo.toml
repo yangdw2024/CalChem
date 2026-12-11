@@ -3,15 +3,20 @@ name = "calchem-solv"
 version = "0.5.0"
 edition = "2021"
 
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Implicit solvation models (PCM / SMD) for ground and excited states in CalChem."
 [dependencies]
-calchem-model = { path = "../calchem-model" }
-calchem-basis = { path = "../calchem-basis" }
-calchem-tensor = { path = "../calchem-tensor" }
-calchem-int = { path = "../calchem-int" }
-calchem-dft = { path = "../calchem-dft" }
-calchem-scf = { path = "../calchem-scf" }
-calchem-prop = { path = "../calchem-prop" }
-calchem-tddft = { path = "../calchem-tddft" }
+calchem-model = { path = "../calchem-model", version = "0.5.0" }
+calchem-basis = { path = "../calchem-basis", version = "0.5.0" }
+calchem-tensor = { path = "../calchem-tensor", version = "0.5.0" }
+calchem-int = { path = "../calchem-int", version = "0.5.0" }
+calchem-dft = { path = "../calchem-dft", version = "0.5.0" }
+calchem-scf = { path = "../calchem-scf", version = "0.5.0" }
+calchem-prop = { path = "../calchem-prop", version = "0.5.0" }
+calchem-tddft = { path = "../calchem-tddft", version = "0.5.0" }
 faer = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }

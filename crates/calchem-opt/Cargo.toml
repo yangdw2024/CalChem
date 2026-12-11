@@ -3,13 +3,18 @@ name = "calchem-opt"
 version = "0.5.0"
 edition = "2021"
 
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Geometry optimization drivers (BFGS / internal coordinates) for CalChem."
 [dependencies]
-calchem-model = { path = "../calchem-model" }
-calchem-basis = { path = "../calchem-basis" }
-calchem-scf = { path = "../calchem-scf" }
-calchem-grad = { path = "../calchem-grad" }
-calchem-tensor = { path = "../calchem-tensor" }
-calchem-dft = { path = "../calchem-dft" }
-calchem-vib = { path = "../calchem-vib" }
-calchem-solv = { path = "../calchem-solv" }
+calchem-model = { path = "../calchem-model", version = "0.5.0" }
+calchem-basis = { path = "../calchem-basis", version = "0.5.0" }
+calchem-scf = { path = "../calchem-scf", version = "0.5.0" }
+calchem-grad = { path = "../calchem-grad", version = "0.5.0" }
+calchem-tensor = { path = "../calchem-tensor", version = "0.5.0" }
+calchem-dft = { path = "../calchem-dft", version = "0.5.0" }
+calchem-vib = { path = "../calchem-vib", version = "0.5.0" }
+calchem-solv = { path = "../calchem-solv", version = "0.5.0" }
 serde = { version = "1.0", features = ["derive"] }

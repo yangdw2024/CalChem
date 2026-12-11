@@ -3,6 +3,11 @@ name = "calchem-model"
 version = "0.5.0"
 edition = "2021"
 
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Core molecular geometry, atomic coordinates, basis/symmetry data structures, and SCF options for CalChem."
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
