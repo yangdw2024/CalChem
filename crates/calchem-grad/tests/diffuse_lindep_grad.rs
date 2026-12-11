@@ -106,12 +106,14 @@ fn test_rks_and_uks_gradient_5d_spherical_and_canonical_lindep_matches_fd() {
     assert_grad_close(&ana_oh, &fd_oh, 1e-5, "OH B3LYP/def2-SVPD 5D");
 
     // 3. Genuine near-linear dependence at default lindep_thresh = 1e-6 (close heavy-atom pair carrying diffuse SP shells):
+    // Extreme 0.35 Bohr Ne2 with dropped diffuse mode plateaus around ~4e-10 rms_d at delta_e=0.0;
+    // 1e-9 density convergence is well below the 1e-5 Eh/Bohr FD gradient check tolerance.
     let opts_ld = ScfOptions {
         spherical: true,
         lindep_thresh: 1e-6,
         conv_energy: 1e-12,
-        conv_density: 1e-11,
-        max_iter: 120,
+        conv_density: 1e-9,
+        max_iter: 200,
         ..Default::default()
     };
     let ne_close = Molecule::new(
