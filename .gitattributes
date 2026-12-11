@@ -4,3 +4,4 @@ benchmarks/** linguist-vendored
 crates/calchem-dft/data/** linguist-vendored
 crates/calchem-basis/data/** linguist-vendored
 docs/audits/** linguist-documentation
+docs/** linguist-vendored
