@@ -149,4 +149,45 @@ mod tests {
         assert_eq!(res_fb.gpu_kernel_invocations, 0);
         assert!(res_fb.gpu_fallback_invocations > 0);
     }
+
+    #[test]
+    fn test_liquid_phase_smd_freq_h2o_has_three_real_modes() {
+        let _guard = VIB_ENV_LOCK.lock().unwrap();
+        // Near-equilibrium H2O geometry for STO-3G SMD(water)
+        let h2o = Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.127]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.758, -0.509]).unwrap(),
+                Atom::from_angstrom("H", [0.0, -0.758, -0.509]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let mut opts = FreqOptions::default();
+        opts.scf_options.use_gpu = false;
+        opts.solvation = Some(calchem_solv::SolvationOptions {
+            solvent: calchem_solv::Solvent::water(),
+            model: calchem_solv::SolventModel::Smd,
+            ..Default::default()
+        });
+        let res = compute_frequencies_and_thermo(&h2o, "sto-3g", VibMethod::Rhf, &opts).unwrap();
+        assert_eq!(res.vibrational_analysis.modes.len(), 3);
+        let n_imag = res
+            .vibrational_analysis
+            .modes
+            .iter()
+            .filter(|m| m.frequency_cm < 0.0)
+            .count();
+        assert_eq!(
+            n_imag, 0,
+            "Expected 0 imaginary modes for H2O SMD(water), got {:?}",
+            res.vibrational_analysis
+                .modes
+                .iter()
+                .map(|m| m.frequency_cm)
+                .collect::<Vec<_>>()
+        );
+        assert!(res.thermochemistry.zpve_hartree > 0.015);
+        assert!(res.thermochemistry.gibbs_free_energy_hartree.is_finite());
+    }
 }

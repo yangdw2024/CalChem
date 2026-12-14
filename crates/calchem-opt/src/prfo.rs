@@ -105,6 +105,7 @@ pub(super) fn compute_initial_hessian(
         pressure_pa: 101325.0,
         symmetry_number: None,
         scf_options: scf_options.clone(),
+        solvation: None,
     };
     let (hess, _, _) = compute_cartesian_hessian_and_apt(mol, basis_name, vib_method, &freq_opts)?;
     Ok(hess)

@@ -29,6 +29,7 @@ fn test_water_b3lyp_vibrational_frequencies_and_thermo() {
             conv_density: 1e-9,
             ..Default::default()
         },
+        solvation: None,
     };
 
     let res =
@@ -139,6 +140,7 @@ fn test_diatomic_linear_hbr_ecp_frequencies() {
             conv_density: 1e-9,
             ..Default::default()
         },
+        solvation: None,
     };
 
     let res =

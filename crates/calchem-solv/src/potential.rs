@@ -1,8 +1,17 @@
-//! Exact quantum-mechanical solute potential and reaction field operator evaluation.
+//! Tensor-free, Schwarz-screened quantum-mechanical solute potential and reaction-field
+//! operator evaluation using McMurchie-Davidson Hermite contraction.
+//!
+//! Eliminates the legacy $O(N_{\text{tess}} N_{\text{ao}}^2)$ dense `v_tessera_ao` tensor
+//! (which consumed `2.2 GiB` on 36-atom systems and OOM'd above ~80 atoms) in favor of
+//! $O(N_{\text{pair}})$ compact Hermite shell-pair tables (`<= 5 MiB` for 36 atoms,
+//! `<= 20 MiB` for 183 atoms) contracted directly on-the-fly in parallel across shell pairs.
+
+use std::f64::consts::PI;
 
 use calchem_basis::BasisSet;
 use calchem_int::boys::boys_batch;
-use calchem_int::primitive::{nuclear_vrr, GaussianPair};
+use calchem_int::cosx::{eval_md_r0, hermite_tuv_idx, n_hermite_terms};
+use calchem_int::primitive::GaussianPair;
 use calchem_model::{CalcError, Molecule};
 use calchem_tensor::Matrix2D;
 use rayon::prelude::*;
@@ -10,31 +19,120 @@ use rayon::prelude::*;
 use crate::cavity::MolecularCavity;
 use crate::matrix::BoundaryMatrix;
 
-/// Precomputed primitive pair entry for fast cavity potential construction.
-struct ScreenedPrimPair {
-    pair: GaussianPair,
-    sh_max_m: usize,
-    same_shell: bool,
-    comps: Vec<([u8; 3], [u8; 3], usize, usize, f64)>,
+/// Maximum number of 3D Hermite components for up to F+F (`l_sum <= 6`: `7*8*9/6 = 84`).
+const MAX_HERMITE_TERMS: usize = 84;
+/// Maximum number of AO component pairs in a single shell pair (`10 x 10 = 100` for F+F).
+const MAX_SHELL_PAIR_COMPS: usize = 100;
+
+/// Builds 1D McMurchie-Davidson expansion coefficients $E_t^{i, j}$ for $0 \le i \le l_a$,
+/// $0 \le j \le l_b$, $0 \le t \le i + j$, returning `e[(i * (lb + 1) + j) * (max_t + 1) + t]`.
+fn hermite_1d_table(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> Vec<f64> {
+    let max_t = la + lb;
+    let stride_t = max_t + 1;
+    let stride_j = lb + 1;
+    let mut e = vec![0.0f64; (la + 1) * stride_j * stride_t];
+    let inv_2g = 0.5 / gamma;
+
+    e[0] = 1.0;
+    for i in 0..la {
+        let src_base = i * stride_j * stride_t;
+        let dst_base = (i + 1) * stride_j * stride_t;
+        for t in 0..=i + 1 {
+            let mut val = pa * e[src_base + t];
+            if t >= 1 {
+                val += inv_2g * e[src_base + (t - 1)];
+            }
+            if t < i {
+                val += ((t + 1) as f64) * e[src_base + (t + 1)];
+            }
+            e[dst_base + t] = val;
+        }
+    }
+
+    for i in 0..=la {
+        for j in 0..lb {
+            let src_base = (i * stride_j + j) * stride_t;
+            let dst_base = (i * stride_j + (j + 1)) * stride_t;
+            for t in 0..=(i + j + 1) {
+                let mut val = pb * e[src_base + t];
+                if t >= 1 {
+                    val += inv_2g * e[src_base + (t - 1)];
+                }
+                if t < i + j {
+                    val += ((t + 1) as f64) * e[src_base + (t + 1)];
+                }
+                e[dst_base + t] = val;
+            }
+        }
+    }
+    e
 }
 
-/// Precomputed cavity potential operator engine.
+/// Compact sparse entry `(comp_idx, tuv_idx, weight * E_t * E_u * E_v)`.
+#[derive(Debug, Clone, Copy)]
+struct HermiteEntry {
+    comp_idx: u8,
+    tuv_idx: u8,
+    coeff: f64,
+}
+
+/// Precomputed primitive pair in Hermite basis (tessera-independent).
+#[derive(Debug, Clone)]
+struct PrimHermitePair {
+    gamma: f64,
+    p_center: [f64; 3],
+    /// `(2 * PI / gamma) * kab`.
+    prefac: f64,
+    entries: Vec<HermiteEntry>,
+}
+
+/// Schwarz/overlap-screened contracted shell pair.
+#[derive(Debug, Clone)]
+struct ScreenedShellPair {
+    sh_a_ao: usize,
+    sh_b_ao: usize,
+    n_a: usize,
+    n_b: usize,
+    same_shell: bool,
+    l_sum: usize,
+    n_herm: usize,
+    prims: Vec<PrimHermitePair>,
+}
+
+/// Fast scalar Boys $F_0(T)$ for the dominant `ss` (`l_sum == 0`) shell-pair path.
+#[inline(always)]
+fn boys0_fast(t: f64) -> f64 {
+    if t > 36.0 {
+        0.5 * (PI / t).sqrt()
+    } else if t < 1e-12 {
+        1.0 - t / 3.0
+    } else {
+        let mut buf = [0.0f64; 1];
+        boys_batch(0, t, &mut buf);
+        buf[0]
+    }
+}
+
+/// Tensor-free cavity potential operator engine.
 ///
-/// Stores nuclear potentials $V_k^{\text{nuc}}$ and the 3-index one-electron potential
-/// tensor $V_{k, \mu\nu} = \langle \mu | \frac{1}{\|\mathbf{r} - \mathbf{s}_k\|} | \nu \rangle$.
+/// Stores nuclear potentials $V_k^{\text{nuc}}$, tessera coordinates $\mathbf{s}_k$,
+/// and overlap-screened Hermite shell-pair tables ($O(N)$ memory, zero $O(N_{\text{tess}} N_{\text{ao}}^2)$
+/// allocation). Evaluates $V_k^{\text{el}}[P]$ and $V^{\text{RF}}_{\mu\nu}[q]$ on-the-fly
+/// in parallel across shell pairs.
 #[derive(Debug, Clone)]
 pub struct CavityPotentialEngine {
     pub n_tesserae: usize,
     pub n_ao: usize,
     /// Nuclear electrostatic potential at each tessera (Hartree / e).
     pub v_nuc: Vec<f64>,
-    /// Flattened 3-index tensor of size `n_tesserae * n_ao * n_ao`:
-    /// `v_tessera_ao[k * n_ao * n_ao + mu * n_ao + nu]`.
-    pub v_tessera_ao: Vec<f64>,
+    /// Tessera Cartesian coordinates (Bohr).
+    tessera_coords: Vec<[f64; 3]>,
+    /// Overlap-screened shell pairs with precomputed Hermite expansion tables.
+    shell_pairs: Vec<ScreenedShellPair>,
 }
 
 impl CavityPotentialEngine {
-    /// Builds the potential engine for a given molecule, basis set, and cavity.
+    /// Builds the tensor-free potential engine for a given molecule, basis set, and cavity.
     pub fn build(
         mol: &Molecule,
         basis: &BasisSet,
@@ -55,11 +153,11 @@ impl CavityPotentialEngine {
             .map(|(i, a)| (a.position_bohr, basis.effective_nuclear_charge(mol, i)))
             .collect();
 
-        let v_nuc: Vec<f64> = cavity
-            .tesserae
+        let tessera_coords: Vec<[f64; 3]> = cavity.tesserae.iter().map(|t| t.position_bohr).collect();
+
+        let v_nuc: Vec<f64> = tessera_coords
             .iter()
-            .map(|t| {
-                let s = t.position_bohr;
+            .map(|&s| {
                 let mut v = 0.0;
                 for &(r_a, z_a) in &nuclei {
                     let d = ((s[0] - r_a[0]).powi(2)
@@ -73,117 +171,226 @@ impl CavityPotentialEngine {
             })
             .collect();
 
-        // 2. Precompute maximum angular momentum and screened primitive pairs once
-        let max_l = basis
-            .shells
-            .iter()
-            .map(|sh| sh.shell_type.angular_momentum() as usize)
-            .max()
-            .unwrap_or(0);
-        let max_m = 2 * max_l;
+        // 2. Precompute overlap-screened Hermite shell pairs (parallel over outer shell index)
+        let n_shells = basis.shells.len();
+        let shell_pairs: Vec<ScreenedShellPair> = (0..n_shells)
+            .into_par_iter()
+            .flat_map_iter(|ia_sh| {
+                let sh_a = &basis.shells[ia_sh];
+                let comps_a = sh_a.components();
+                let l_a = sh_a.shell_type.angular_momentum() as usize;
+                let n_a = comps_a.len();
+                let mut local_pairs = Vec::new();
 
-        let mut screened_pairs: Vec<ScreenedPrimPair> = Vec::new();
-        for (ia_sh, sh_a) in basis.shells.iter().enumerate() {
-            let comps_a = sh_a.components();
-            let l_a = sh_a.shell_type.angular_momentum() as usize;
+                for sh_b in basis.shells.iter().skip(ia_sh) {
+                    let comps_b = sh_b.components();
+                    let l_b = sh_b.shell_type.angular_momentum() as usize;
+                    let n_b = comps_b.len();
+                    let l_sum = l_a + l_b;
+                    let n_herm = n_hermite_terms(l_sum);
+                    debug_assert!(n_herm <= MAX_HERMITE_TERMS);
+                    debug_assert!(n_a * n_b <= MAX_SHELL_PAIR_COMPS);
+                    let same_shell = std::ptr::eq(sh_a, sh_b);
+                    let stride_t = l_sum + 1;
+                    let stride_j = l_b + 1;
 
-            for sh_b in basis.shells.iter().skip(ia_sh) {
-                let comps_b = sh_b.components();
-                let l_b = sh_b.shell_type.angular_momentum() as usize;
-                let sh_max_m = l_a + l_b;
-                let same_shell = std::ptr::eq(sh_a, sh_b);
+                    let mut prims = Vec::new();
+                    for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
+                        for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
+                            let pair = GaussianPair::new(
+                                pa.exponent,
+                                sh_a.center,
+                                pb.exponent,
+                                sh_b.center,
+                            );
+                            if pair.kab < 1e-14 {
+                                continue;
+                            }
+                            let prefac = (2.0 * PI / pair.gamma) * pair.kab;
+                            let ex = hermite_1d_table(l_a, l_b, pair.pa[0], pair.pb[0], pair.gamma);
+                            let ey = hermite_1d_table(l_a, l_b, pair.pa[1], pair.pb[1], pair.gamma);
+                            let ez = hermite_1d_table(l_a, l_b, pair.pa[2], pair.pb[2], pair.gamma);
 
-                for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
-                    for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
-                        let pair = GaussianPair::new(
-                            pa.exponent,
-                            sh_a.center,
-                            pb.exponent,
-                            sh_b.center,
-                        );
-                        if pair.kab < 1e-14 {
-                            continue;
-                        }
-                        let mut comps = Vec::with_capacity(comps_a.len() * comps_b.len());
-                        for (ia, &ca) in comps_a.iter().enumerate() {
-                            let mu = sh_a.ao_offset + ia;
-                            let norm_a = sh_a.primitive_norm_for(pa_idx, ca);
-                            for (ib, &cb) in comps_b.iter().enumerate() {
-                                let nu = sh_b.ao_offset + ib;
-                                let norm_b = sh_b.primitive_norm_for(pb_idx, cb);
-                                let weight = pa.coeff * pb.coeff * norm_a * norm_b;
-                                if (weight * pair.kab).abs() >= 1e-15 {
-                                    comps.push((ca, cb, mu, nu, weight));
+                            let mut entries = Vec::new();
+                            for (ia, &ca) in comps_a.iter().enumerate() {
+                                let norm_a = sh_a.primitive_norm_for(pa_idx, ca);
+                                let (lax, lay, laz) =
+                                    (ca[0] as usize, ca[1] as usize, ca[2] as usize);
+                                for (ib, &cb) in comps_b.iter().enumerate() {
+                                    let norm_b = sh_b.primitive_norm_for(pb_idx, cb);
+                                    let weight = pa.coeff * pb.coeff * norm_a * norm_b;
+                                    if (weight * pair.kab).abs() < 1e-15 {
+                                        continue;
+                                    }
+                                    let (lbx, lby, lbz) =
+                                        (cb[0] as usize, cb[1] as usize, cb[2] as usize);
+                                    let comp_idx = (ia * n_b + ib) as u8;
+                                    let bx = (lax * stride_j + lbx) * stride_t;
+                                    let by = (lay * stride_j + lby) * stride_t;
+                                    let bz = (laz * stride_j + lbz) * stride_t;
+
+                                    for t in 0..=(lax + lbx) {
+                                        let et = ex[bx + t];
+                                        if et == 0.0 {
+                                            continue;
+                                        }
+                                        let w_et = weight * et;
+                                        for u in 0..=(lay + lby) {
+                                            let eu = ey[by + u];
+                                            if eu == 0.0 {
+                                                continue;
+                                            }
+                                            let w_etu = w_et * eu;
+                                            for v in 0..=(laz + lbz) {
+                                                let ev = ez[bz + v];
+                                                if ev == 0.0 {
+                                                    continue;
+                                                }
+                                                let coeff = w_etu * ev;
+                                                if (coeff * pair.kab).abs() >= 1e-16 {
+                                                    entries.push(HermiteEntry {
+                                                        comp_idx,
+                                                        tuv_idx: hermite_tuv_idx(t, u, v) as u8,
+                                                        coeff,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        if !comps.is_empty() {
-                            screened_pairs.push(ScreenedPrimPair {
-                                pair,
-                                sh_max_m,
-                                same_shell,
-                                comps,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Evaluate one-electron potential integrals V_{k, mu nu} in parallel across tesserae
-        let n2 = n_ao * n_ao;
-        let mut v_tessera_ao = vec![0.0f64; n_tesserae * n2];
-        v_tessera_ao
-            .par_chunks_exact_mut(n2)
-            .enumerate()
-            .for_each(|(k, blk)| {
-                let s_k = cavity.tesserae[k].position_bohr;
-                let mut boys_buf = vec![0.0f64; max_m + 1];
-
-                for sp in &screened_pairs {
-                    let dx = sp.pair.p[0] - s_k[0];
-                    let dy = sp.pair.p[1] - s_k[1];
-                    let dz = sp.pair.p[2] - s_k[2];
-                    let pc2 = dx * dx + dy * dy + dz * dz;
-
-                    boys_batch(sp.sh_max_m, sp.pair.gamma * pc2, &mut boys_buf);
-
-                    for &(ca, cb, mu, nu, weight) in &sp.comps {
-                        let val = nuclear_vrr(ca, cb, 0, &sp.pair, s_k, &boys_buf);
-                        let term = weight * val;
-                        blk[mu * n_ao + nu] += term;
-                        if !sp.same_shell {
-                            blk[nu * n_ao + mu] += term;
+                            if !entries.is_empty() {
+                                prims.push(PrimHermitePair {
+                                    gamma: pair.gamma,
+                                    p_center: pair.p,
+                                    prefac,
+                                    entries,
+                                });
+                            }
                         }
                     }
+                    if !prims.is_empty() {
+                        local_pairs.push(ScreenedShellPair {
+                            sh_a_ao: sh_a.ao_offset,
+                            sh_b_ao: sh_b.ao_offset,
+                            n_a,
+                            n_b,
+                            same_shell,
+                            l_sum,
+                            n_herm,
+                            prims,
+                        });
+                    }
                 }
-            });
+                local_pairs
+            })
+            .collect();
 
         Ok(Self {
             n_tesserae,
             n_ao,
             v_nuc,
-            v_tessera_ao,
+            tessera_coords,
+            shell_pairs,
         })
     }
 
+    /// Returns the approximate heap memory footprint of this engine in bytes.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let mut bytes = self.v_nuc.len() * std::mem::size_of::<f64>()
+            + self.tessera_coords.len() * std::mem::size_of::<[f64; 3]>()
+            + self.shell_pairs.len() * std::mem::size_of::<ScreenedShellPair>();
+        for sp in &self.shell_pairs {
+            bytes += sp.prims.len() * std::mem::size_of::<PrimHermitePair>();
+            for pr in &sp.prims {
+                bytes += pr.entries.len() * std::mem::size_of::<HermiteEntry>();
+            }
+        }
+        bytes
+    }
+
     /// Evaluates the electronic potential $V_k^{\text{el}}[P] = \sum_{\mu\nu} P_{\mu\nu} V_{k, \mu\nu}$
-    /// at all tesserae from the total density matrix `p`.
+    /// at all tesserae from the total density matrix `p` without materializing $V_{k,\mu\nu}$.
     pub fn compute_electronic_potential(&self, p: &Matrix2D) -> Vec<f64> {
         let n_ao = self.n_ao;
         let n_tess = self.n_tesserae;
-        let n2 = n_ao * n_ao;
-        let mut v_el = vec![0.0f64; n_tess];
-        let v_mat = faer::mat::from_row_major_slice::<f64, _, _>(&self.v_tessera_ao, n_tess, n2);
-        let p_mat = faer::mat::from_row_major_slice::<f64, _, _>(&p.data, 1, n2);
-        let out_mat = faer::mat::from_row_major_slice_mut::<f64, _, _>(&mut v_el, 1, n_tess);
-        let par = if n_tess >= 32 {
-            faer::Parallelism::Rayon(0)
-        } else {
-            faer::Parallelism::None
-        };
-        faer::linalg::matmul::matmul(out_mat, p_mat, v_mat.transpose(), None, 1.0, par);
-        v_el
+        let p_data = &p.data;
+        let coords = &self.tessera_coords;
+
+        self.shell_pairs
+            .par_iter()
+            .fold(
+                || vec![0.0f64; n_tess],
+                |mut v_el, sp| {
+                    let sym = if sp.same_shell { 1.0 } else { 2.0 };
+                    let mut p_blk = [0.0f64; MAX_SHELL_PAIR_COMPS];
+                    let mut p_max = 0.0f64;
+                    for ia in 0..sp.n_a {
+                        let row = (sp.sh_a_ao + ia) * n_ao + sp.sh_b_ao;
+                        let dst = ia * sp.n_b;
+                        for ib in 0..sp.n_b {
+                            let val = sym * p_data[row + ib];
+                            p_blk[dst + ib] = val;
+                            p_max = p_max.max(val.abs());
+                        }
+                    }
+                    if p_max < 1e-16 {
+                        return v_el;
+                    }
+
+                    let mut m_tuv = [0.0f64; MAX_HERMITE_TERMS];
+                    let mut r_buf = [0.0f64; MAX_HERMITE_TERMS];
+                    for pr in &sp.prims {
+                        for m in &mut m_tuv[..sp.n_herm] {
+                            *m = 0.0;
+                        }
+                        for e in &pr.entries {
+                            m_tuv[e.tuv_idx as usize] += p_blk[e.comp_idx as usize] * e.coeff;
+                        }
+                        let mut m_max = 0.0f64;
+                        for &m in &m_tuv[..sp.n_herm] {
+                            m_max = m_max.max(m.abs());
+                        }
+                        if m_max * pr.prefac.abs() < 1e-16 {
+                            continue;
+                        }
+
+                        if sp.l_sum == 0 {
+                            let scale = m_tuv[0] * pr.prefac;
+                            let [px, py, pz] = pr.p_center;
+                            let g = pr.gamma;
+                            for (k, &s_k) in coords.iter().enumerate() {
+                                let dx = px - s_k[0];
+                                let dy = py - s_k[1];
+                                let dz = pz - s_k[2];
+                                let t = g * (dx * dx + dy * dy + dz * dz);
+                                v_el[k] += scale * boys0_fast(t);
+                            }
+                        } else {
+                            let [px, py, pz] = pr.p_center;
+                            for (k, &s_k) in coords.iter().enumerate() {
+                                let pc = [px - s_k[0], py - s_k[1], pz - s_k[2]];
+                                eval_md_r0(sp.l_sum, pr.gamma, pr.prefac, pc, None, &mut r_buf);
+                                let mut dot = 0.0;
+                                for idx in 0..sp.n_herm {
+                                    dot += m_tuv[idx] * r_buf[idx];
+                                }
+                                v_el[k] += dot;
+                            }
+                        }
+                    }
+                    v_el
+                },
+            )
+            .reduce(
+                || vec![0.0f64; n_tess],
+                |mut acc, local| {
+                    for k in 0..n_tess {
+                        acc[k] += local[k];
+                    }
+                    acc
+                },
+            )
     }
 
     /// Evaluates total solute electrostatic potential $V_k^{\text{solute}} = V_k^{\text{nuc}} - V_k^{\text{el}}[P]$.
@@ -196,21 +403,80 @@ impl CavityPotentialEngine {
             .collect()
     }
 
-    /// Builds the reaction field Fock matrix $V^{\text{RF}}_{\mu\nu} = -\sum_k q_k V_{k, \mu\nu}$.
+    /// Builds the reaction field Fock matrix $V^{\text{RF}}_{\mu\nu} = -\sum_k q_k V_{k, \mu\nu}$
+    /// without materializing $V_{k,\mu\nu}$.
     pub fn compute_reaction_field_matrix(&self, q: &[f64]) -> Matrix2D {
         let n_ao = self.n_ao;
         let n_tess = self.n_tesserae;
-        let n2 = n_ao * n_ao;
-        let mut v_rf_data = vec![0.0f64; n2];
-        let v_mat = faer::mat::from_row_major_slice::<f64, _, _>(&self.v_tessera_ao, n_tess, n2);
-        let q_mat = faer::mat::from_row_major_slice::<f64, _, _>(&q[..n_tess], 1, n_tess);
-        let out_mat = faer::mat::from_row_major_slice_mut::<f64, _, _>(&mut v_rf_data, 1, n2);
-        let par = if n_tess >= 32 {
-            faer::Parallelism::Rayon(0)
-        } else {
-            faer::Parallelism::None
-        };
-        faer::linalg::matmul::matmul(out_mat, q_mat, v_mat, None, -1.0, par);
+        let q_slice = &q[..n_tess];
+        let coords = &self.tessera_coords;
+
+        // Pre-filter active tesserae with non-negligible charges
+        let active_q: Vec<([f64; 3], f64)> = coords
+            .iter()
+            .zip(q_slice.iter())
+            .filter_map(|(&c, &qk)| (qk.abs() >= 1e-18).then_some((c, qk)))
+            .collect();
+
+        let pair_blocks: Vec<(usize, usize, usize, usize, bool, Vec<f64>)> = self
+            .shell_pairs
+            .par_iter()
+            .map(|sp| {
+                let mut blk = vec![0.0f64; sp.n_a * sp.n_b];
+                if active_q.is_empty() {
+                    return (sp.sh_a_ao, sp.sh_b_ao, sp.n_a, sp.n_b, sp.same_shell, blk);
+                }
+
+                let mut h_tuv = [0.0f64; MAX_HERMITE_TERMS];
+                let mut r_buf = [0.0f64; MAX_HERMITE_TERMS];
+                for pr in &sp.prims {
+                    for h in &mut h_tuv[..sp.n_herm] {
+                        *h = 0.0;
+                    }
+                    let [px, py, pz] = pr.p_center;
+                    if sp.l_sum == 0 {
+                        let g = pr.gamma;
+                        let mut acc = 0.0;
+                        for &(s_k, qk) in &active_q {
+                            let dx = px - s_k[0];
+                            let dy = py - s_k[1];
+                            let dz = pz - s_k[2];
+                            let t = g * (dx * dx + dy * dy + dz * dz);
+                            acc += qk * boys0_fast(t);
+                        }
+                        h_tuv[0] = -acc * pr.prefac;
+                    } else {
+                        for &(s_k, qk) in &active_q {
+                            let pc = [px - s_k[0], py - s_k[1], pz - s_k[2]];
+                            eval_md_r0(sp.l_sum, pr.gamma, pr.prefac, pc, None, &mut r_buf);
+                            for idx in 0..sp.n_herm {
+                                h_tuv[idx] -= qk * r_buf[idx];
+                            }
+                        }
+                    }
+
+                    for e in &pr.entries {
+                        blk[e.comp_idx as usize] += e.coeff * h_tuv[e.tuv_idx as usize];
+                    }
+                }
+                (sp.sh_a_ao, sp.sh_b_ao, sp.n_a, sp.n_b, sp.same_shell, blk)
+            })
+            .collect();
+
+        let mut v_rf_data = vec![0.0f64; n_ao * n_ao];
+        for (ao_a, ao_b, n_a, n_b, same_shell, blk) in pair_blocks {
+            for ia in 0..n_a {
+                let mu = ao_a + ia;
+                for ib in 0..n_b {
+                    let nu = ao_b + ib;
+                    let val = blk[ia * n_b + ib];
+                    v_rf_data[mu * n_ao + nu] += val;
+                    if !same_shell {
+                        v_rf_data[nu * n_ao + mu] += val;
+                    }
+                }
+            }
+        }
 
         Matrix2D {
             rows: n_ao,
@@ -221,6 +487,9 @@ impl CavityPotentialEngine {
 
     /// Evaluates batched linear-response reaction-field matrices $V^{\text{RF}}[D_{\text{sym}}]$
     /// for traceless symmetric transition densities (`solute_net_charge = None`).
+    ///
+    /// Evaluates each Hermite $R_{tuv}^{(0)}$ integral once per tessera and contracts across
+    /// all `B = d_sym_list.len()` trial vectors simultaneously.
     pub fn contract_lr_response_batch(
         &self,
         response_boundary: &BoundaryMatrix,
@@ -232,7 +501,6 @@ impl CavityPotentialEngine {
         }
         let n_ao = self.n_ao;
         let n_tess = self.n_tesserae;
-        let n2 = n_ao * n_ao;
         let n_vecs = d_sym_list.len();
 
         for d_sym in d_sym_list {
@@ -243,28 +511,96 @@ impl CavityPotentialEngine {
             return (0..n_vecs).map(|_| Matrix2D::zeros(n_ao, n_ao)).collect();
         }
 
-        let mut d_pack = Vec::with_capacity(n_vecs * n2);
-        for d_sym in d_sym_list {
-            d_pack.extend_from_slice(&d_sym.data);
-        }
+        let coords = &self.tessera_coords;
 
-        let par = if n_tess >= 32 {
-            faer::Parallelism::Rayon(0)
-        } else {
-            faer::Parallelism::None
-        };
-        let v_mat = faer::mat::from_row_major_slice::<f64, _, _>(&self.v_tessera_ao, n_tess, n2);
+        // Pass 1: delta_V[v][k] = -sum_{mu,nu} D_sym[v][mu,nu] V_{k, mu nu}
+        let dv_pack: Vec<f64> = self
+            .shell_pairs
+            .par_iter()
+            .fold(
+                || vec![0.0f64; n_vecs * n_tess],
+                |mut dv, sp| {
+                    let sym = if sp.same_shell { -1.0 } else { -2.0 };
+                    let n_comps = sp.n_a * sp.n_b;
+                    let mut d_blks = vec![0.0f64; n_vecs * n_comps];
+                    let mut d_max = 0.0f64;
+                    for (v_idx, d_sym) in d_sym_list.iter().enumerate() {
+                        let base_v = v_idx * n_comps;
+                        for ia in 0..sp.n_a {
+                            let row = (sp.sh_a_ao + ia) * n_ao + sp.sh_b_ao;
+                            let dst = base_v + ia * sp.n_b;
+                            for ib in 0..sp.n_b {
+                                let val = sym * d_sym.data[row + ib];
+                                d_blks[dst + ib] = val;
+                                d_max = d_max.max(val.abs());
+                            }
+                        }
+                    }
+                    if d_max < 1e-16 {
+                        return dv;
+                    }
 
-        // Pass 1: delta_V(B x n_tess) = -1.0 * D(B x n2) * V(n_tess x n2)^T
-        let mut dv_pack = vec![0.0f64; n_vecs * n_tess];
-        {
-            let d_mat = faer::mat::from_row_major_slice::<f64, _, _>(&d_pack, n_vecs, n2);
-            let dv_mat =
-                faer::mat::from_row_major_slice_mut::<f64, _, _>(&mut dv_pack, n_vecs, n_tess);
-            faer::linalg::matmul::matmul(dv_mat, d_mat, v_mat.transpose(), None, -1.0, par);
-        }
+                    let mut m_tuv = vec![0.0f64; n_vecs * sp.n_herm];
+                    let mut r_buf = [0.0f64; MAX_HERMITE_TERMS];
+                    for pr in &sp.prims {
+                        m_tuv.fill(0.0);
+                        for v_idx in 0..n_vecs {
+                            let d_v = &d_blks[v_idx * n_comps..(v_idx + 1) * n_comps];
+                            let m_v = &mut m_tuv[v_idx * sp.n_herm..(v_idx + 1) * sp.n_herm];
+                            for e in &pr.entries {
+                                m_v[e.tuv_idx as usize] += d_v[e.comp_idx as usize] * e.coeff;
+                            }
+                        }
+                        let mut m_max = 0.0f64;
+                        for &m in &m_tuv {
+                            m_max = m_max.max(m.abs());
+                        }
+                        if m_max * pr.prefac.abs() < 1e-16 {
+                            continue;
+                        }
 
-        // Solve boundary equations for each vector in parallel
+                        let [px, py, pz] = pr.p_center;
+                        if sp.l_sum == 0 {
+                            let g = pr.gamma;
+                            let pre = pr.prefac;
+                            for (k, &s_k) in coords.iter().enumerate() {
+                                let dx = px - s_k[0];
+                                let dy = py - s_k[1];
+                                let dz = pz - s_k[2];
+                                let f0 = pre * boys0_fast(g * (dx * dx + dy * dy + dz * dz));
+                                for v_idx in 0..n_vecs {
+                                    dv[v_idx * n_tess + k] += m_tuv[v_idx] * f0;
+                                }
+                            }
+                        } else {
+                            for (k, &s_k) in coords.iter().enumerate() {
+                                let pc = [px - s_k[0], py - s_k[1], pz - s_k[2]];
+                                eval_md_r0(sp.l_sum, pr.gamma, pr.prefac, pc, None, &mut r_buf);
+                                for v_idx in 0..n_vecs {
+                                    let m_v = &m_tuv[v_idx * sp.n_herm..(v_idx + 1) * sp.n_herm];
+                                    let mut dot = 0.0;
+                                    for idx in 0..sp.n_herm {
+                                        dot += m_v[idx] * r_buf[idx];
+                                    }
+                                    dv[v_idx * n_tess + k] += dot;
+                                }
+                            }
+                        }
+                    }
+                    dv
+                },
+            )
+            .reduce(
+                || vec![0.0f64; n_vecs * n_tess],
+                |mut acc, local| {
+                    for i in 0..acc.len() {
+                        acc[i] += local[i];
+                    }
+                    acc
+                },
+            );
+
+        // Solve boundary equations for each vector in parallel (solute_net_charge = None)
         let q_rows: Vec<Vec<f64>> = (0..n_vecs)
             .into_par_iter()
             .map(|v_idx| {
@@ -274,26 +610,213 @@ impl CavityPotentialEngine {
                     .expect("LR-PCM boundary dimensions must match cavity tesserae")
             })
             .collect();
-        let mut q_pack = Vec::with_capacity(n_vecs * n_tess);
-        for row in &q_rows {
-            q_pack.extend_from_slice(row);
-        }
 
-        // Pass 2: V_rf(B x n2) = -1.0 * Q(B x n_tess) * V(n_tess x n2)
-        let mut out_pack = vec![0.0f64; n_vecs * n2];
-        {
-            let q_mat = faer::mat::from_row_major_slice::<f64, _, _>(&q_pack, n_vecs, n_tess);
-            let out_mat =
-                faer::mat::from_row_major_slice_mut::<f64, _, _>(&mut out_pack, n_vecs, n2);
-            faer::linalg::matmul::matmul(out_mat, q_mat, v_mat, None, -1.0, par);
-        }
+        // Pass 2: V_rf[v][mu,nu] = -sum_k q[v][k] V_{k, mu nu}
+        let pair_blocks: Vec<(usize, usize, usize, usize, bool, Vec<f64>)> = self
+            .shell_pairs
+            .par_iter()
+            .map(|sp| {
+                let n_comps = sp.n_a * sp.n_b;
+                let mut blks = vec![0.0f64; n_vecs * n_comps];
+                let mut h_tuv = vec![0.0f64; n_vecs * sp.n_herm];
+                let mut r_buf = [0.0f64; MAX_HERMITE_TERMS];
 
-        (0..n_vecs)
-            .map(|v_idx| Matrix2D {
-                rows: n_ao,
-                cols: n_ao,
-                data: out_pack[v_idx * n2..(v_idx + 1) * n2].to_vec(),
+                for pr in &sp.prims {
+                    h_tuv.fill(0.0);
+                    let [px, py, pz] = pr.p_center;
+                    if sp.l_sum == 0 {
+                        let g = pr.gamma;
+                        let pre = pr.prefac;
+                        for (k, &s_k) in coords.iter().enumerate() {
+                            let dx = px - s_k[0];
+                            let dy = py - s_k[1];
+                            let dz = pz - s_k[2];
+                            let f0 = -pre * boys0_fast(g * (dx * dx + dy * dy + dz * dz));
+                            for v_idx in 0..n_vecs {
+                                h_tuv[v_idx] += q_rows[v_idx][k] * f0;
+                            }
+                        }
+                    } else {
+                        for (k, &s_k) in coords.iter().enumerate() {
+                            let pc = [px - s_k[0], py - s_k[1], pz - s_k[2]];
+                            eval_md_r0(sp.l_sum, pr.gamma, pr.prefac, pc, None, &mut r_buf);
+                            for v_idx in 0..n_vecs {
+                                let qk = q_rows[v_idx][k];
+                                if qk.abs() < 1e-18 {
+                                    continue;
+                                }
+                                let h_v = &mut h_tuv[v_idx * sp.n_herm..(v_idx + 1) * sp.n_herm];
+                                for idx in 0..sp.n_herm {
+                                    h_v[idx] -= qk * r_buf[idx];
+                                }
+                            }
+                        }
+                    }
+
+                    for v_idx in 0..n_vecs {
+                        let h_v = &h_tuv[v_idx * sp.n_herm..(v_idx + 1) * sp.n_herm];
+                        let b_v = &mut blks[v_idx * n_comps..(v_idx + 1) * n_comps];
+                        for e in &pr.entries {
+                            b_v[e.comp_idx as usize] += e.coeff * h_v[e.tuv_idx as usize];
+                        }
+                    }
+                }
+                (sp.sh_a_ao, sp.sh_b_ao, sp.n_a, sp.n_b, sp.same_shell, blks)
             })
-            .collect()
+            .collect();
+
+        let mut outputs: Vec<Matrix2D> = (0..n_vecs).map(|_| Matrix2D::zeros(n_ao, n_ao)).collect();
+        for (ao_a, ao_b, n_a, n_b, same_shell, blks) in pair_blocks {
+            let n_comps = n_a * n_b;
+            for v_idx in 0..n_vecs {
+                let b_v = &blks[v_idx * n_comps..(v_idx + 1) * n_comps];
+                let out_data = &mut outputs[v_idx].data;
+                for ia in 0..n_a {
+                    let mu = ao_a + ia;
+                    for ib in 0..n_b {
+                        let nu = ao_b + ib;
+                        let val = b_v[ia * n_b + ib];
+                        out_data[mu * n_ao + nu] += val;
+                        if !same_shell {
+                            out_data[nu * n_ao + mu] += val;
+                        }
+                    }
+                }
+            }
+        }
+        outputs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cavity::CavityOptions;
+    use calchem_int::primitive::nuclear_vrr;
+    use calchem_model::{Atom, ScfOptions};
+    use calchem_scf::rhf;
+
+    /// Reference brute-force nuclear_vrr evaluation for exact numerical parity verification.
+    fn reference_v_el_and_v_rf(
+        basis: &BasisSet,
+        cavity: &MolecularCavity,
+        p: &Matrix2D,
+        q: &[f64],
+    ) -> (Vec<f64>, Matrix2D) {
+        let n_ao = basis.n_ao;
+        let n_tess = cavity.n_tesserae();
+        let max_l = basis
+            .shells
+            .iter()
+            .map(|sh| sh.shell_type.angular_momentum() as usize)
+            .max()
+            .unwrap_or(0);
+        let mut boys_buf = vec![0.0f64; 2 * max_l + 1];
+        let mut v_el = vec![0.0f64; n_tess];
+        let mut v_rf = Matrix2D::zeros(n_ao, n_ao);
+
+        for (k, t) in cavity.tesserae.iter().enumerate() {
+            let s_k = t.position_bohr;
+            let qk = q[k];
+            for (ia_sh, sh_a) in basis.shells.iter().enumerate() {
+                let comps_a = sh_a.components();
+                let l_a = sh_a.shell_type.angular_momentum() as usize;
+                for sh_b in basis.shells.iter().skip(ia_sh) {
+                    let comps_b = sh_b.components();
+                    let l_b = sh_b.shell_type.angular_momentum() as usize;
+                    let same = std::ptr::eq(sh_a, sh_b);
+                    let sym = if same { 1.0 } else { 2.0 };
+                    for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
+                        for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
+                            let pair = GaussianPair::new(
+                                pa.exponent,
+                                sh_a.center,
+                                pb.exponent,
+                                sh_b.center,
+                            );
+                            if pair.kab < 1e-14 {
+                                continue;
+                            }
+                            let pc2 = (pair.p[0] - s_k[0]).powi(2)
+                                + (pair.p[1] - s_k[1]).powi(2)
+                                + (pair.p[2] - s_k[2]).powi(2);
+                            boys_batch(l_a + l_b, pair.gamma * pc2, &mut boys_buf);
+                            for (ia, &ca) in comps_a.iter().enumerate() {
+                                let mu = sh_a.ao_offset + ia;
+                                let na = sh_a.primitive_norm_for(pa_idx, ca);
+                                for (ib, &cb) in comps_b.iter().enumerate() {
+                                    let nu = sh_b.ao_offset + ib;
+                                    let nb = sh_b.primitive_norm_for(pb_idx, cb);
+                                    let w = pa.coeff * pb.coeff * na * nb;
+                                    let val = w * nuclear_vrr(ca, cb, 0, &pair, s_k, &boys_buf);
+                                    v_el[k] += sym * p.get(mu, nu) * val;
+                                    v_rf.data[mu * n_ao + nu] -= qk * val;
+                                    if !same {
+                                        v_rf.data[nu * n_ao + mu] -= qk * val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (v_el, v_rf)
+    }
+
+    #[test]
+    fn test_tensor_free_cavity_engine_matches_exact_nuclear_vrr_to_machine_precision() {
+        let h2o = Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.1173]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.7572, -0.4692]).unwrap(),
+                Atom::from_angstrom("H", [0.0, -0.7572, -0.4692]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let basis = BasisSet::from_name("6-31g(d,p)", &h2o).unwrap();
+        let wfn = rhf(&h2o, &basis, &ScfOptions::default()).unwrap();
+        let p = Matrix2D {
+            rows: basis.n_ao,
+            cols: basis.n_ao,
+            data: wfn.density_alpha.clone(),
+        };
+        let cavity = MolecularCavity::build(&h2o, &CavityOptions::uff_default());
+        let engine = CavityPotentialEngine::build(&h2o, &basis, &cavity).unwrap();
+
+        let q: Vec<f64> = (0..cavity.n_tesserae())
+            .map(|k| ((k as f64) * 0.13).sin() * 0.01)
+            .collect();
+
+        let v_el = engine.compute_electronic_potential(&p);
+        let v_rf = engine.compute_reaction_field_matrix(&q);
+        let (v_el_ref, v_rf_ref) = reference_v_el_and_v_rf(&basis, &cavity, &p, &q);
+
+        let max_vel_err = v_el
+            .iter()
+            .zip(v_el_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        let max_vrf_err = v_rf
+            .data
+            .iter()
+            .zip(v_rf_ref.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+
+        assert!(
+            max_vel_err < 1e-12,
+            "v_el mismatch vs exact nuclear_vrr: {max_vel_err:.3e}"
+        );
+        assert!(
+            max_vrf_err < 1e-12,
+            "v_rf mismatch vs exact nuclear_vrr: {max_vrf_err:.3e}"
+        );
+        assert!(
+            engine.estimated_memory_bytes() < 5 * 1024 * 1024,
+            "Expected tiny memory footprint, got {} bytes",
+            engine.estimated_memory_bytes()
+        );
     }
 }

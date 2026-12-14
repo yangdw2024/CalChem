@@ -67,11 +67,56 @@ pub fn bondi_vdw_radius(atomic_number: u8) -> f64 {
     }
 }
 
+/// UFF (Rappe et al., JACS 1992, 114, 10024) atomic radii `x_1 / 2` in Angstroms.
+///
+/// Gaussian 09/16 `SCRF=(IEFPCM/CPCM)` uses UFF radii with explicit hydrogens scaled by
+/// `alpha = 1.10` as its default continuum cavity definition.
+pub fn uff_vdw_radius(atomic_number: u8) -> f64 {
+    match atomic_number {
+        1 => 1.443,   // H  (2.886 / 2)
+        2 => 1.181,   // He (2.362 / 2)
+        3 => 1.2255,  // Li (2.451 / 2)
+        4 => 1.3725,  // Be (2.745 / 2)
+        5 => 2.0415,  // B  (4.083 / 2)
+        6 => 1.9255,  // C  (3.851 / 2)
+        7 => 1.830,   // N  (3.660 / 2)
+        8 => 1.750,   // O  (3.500 / 2)
+        9 => 1.682,   // F  (3.364 / 2)
+        10 => 1.6215, // Ne (3.243 / 2)
+        11 => 1.4915, // Na (2.983 / 2)
+        12 => 1.5105, // Mg (3.021 / 2)
+        13 => 2.2495, // Al (4.499 / 2)
+        14 => 2.1475, // Si (4.295 / 2)
+        15 => 2.0735, // P  (4.147 / 2)
+        16 => 2.0175, // S  (4.035 / 2)
+        17 => 1.9735, // Cl (3.947 / 2)
+        18 => 1.934,  // Ar (3.868 / 2)
+        19 => 1.906,  // K  (3.812 / 2)
+        20 => 1.6995, // Ca (3.399 / 2)
+        26 => 1.456,  // Fe (2.912 / 2)
+        27 => 1.436,  // Co (2.872 / 2)
+        28 => 1.417,  // Ni (2.834 / 2)
+        29 => 1.7475, // Cu (3.495 / 2)
+        30 => 1.3815, // Zn (2.763 / 2)
+        35 => 2.0945, // Br (4.189 / 2)
+        36 => 2.0705, // Kr (4.141 / 2)
+        46 => 1.4495, // Pd (2.899 / 2)
+        47 => 1.574,  // Ag (3.148 / 2)
+        53 => 2.250,  // I  (4.500 / 2)
+        54 => 2.202,  // Xe (4.404 / 2)
+        78 => 1.377,  // Pt (2.754 / 2)
+        79 => 1.6465, // Au (3.293 / 2)
+        _ => bondi_vdw_radius(atomic_number),
+    }
+}
+
 /// Cavity atomic radii definition mode.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum CavityRadiiMode {
-    /// Bondi vdW radii scaled by `scaling_factor` + `probe_radius_angstrom` (standard C-PCM / COSMO / IEF-PCM).
+    /// Bondi vdW radii scaled by `scaling_factor` + `probe_radius_angstrom` (legacy COSMO / C-PCM).
     BondiScaled,
+    /// UFF atomic radii scaled by `scaling_factor` (default `1.10`) + `probe_radius_angstrom` (Gaussian 16 default IEF-PCM / C-PCM).
+    UffScaled,
     /// Unscaled SMD intrinsic Coulomb radii (Marenich-Cramer-Truhlar 2009 Eq. 16).
     SmdIntrinsic { alpha: f64 },
     /// Mantina/Bondi vdW radii + 0.40 Angstrom solvent probe radius (for SMD CDS SASA).
@@ -136,8 +181,22 @@ impl Default for CavityOptions {
     }
 }
 
+impl CavityOptions {
+    /// Gaussian 16 default `IEF-PCM` / `C-PCM` cavity radii: UFF radii scaled by `alpha = 1.10`.
+    pub fn uff_default() -> Self {
+        Self {
+            scaling_factor: 1.10,
+            radii_mode: CavityRadiiMode::UffScaled,
+            ..Self::default()
+        }
+    }
+}
+
 /// Half-width (Bohr) of the C^2 SwiG/York-Karplus sphere-intersection switching window.
-pub const SWIG_HALF_WIDTH_BOHR: f64 = 0.05;
+/// Set to `0.25` Bohr (0.50 Bohr full width, matching Lange-Herbert SwiG-PCM smoothness)
+/// so sphere intersections never introduce artificial $O(1/\delta^2)$ curvature spikes in
+/// geometry optimizations and vibrational Hessians.
+pub const SWIG_HALF_WIDTH_BOHR: f64 = 0.25;
 
 /// Minimum switching factor `F_k` retained in the active cavity boundary.
 pub const SWIG_KEEP_THRESHOLD: f64 = 1e-8;
@@ -217,6 +276,9 @@ impl MolecularCavity {
                 let r_ang = match opts.radii_mode {
                     CavityRadiiMode::BondiScaled => {
                         opts.scaling_factor * bondi_vdw_radius(a.z) + opts.probe_radius_angstrom
+                    }
+                    CavityRadiiMode::UffScaled => {
+                        opts.scaling_factor * uff_vdw_radius(a.z) + opts.probe_radius_angstrom
                     }
                     CavityRadiiMode::SmdIntrinsic { alpha } => smd_intrinsic_radius(a.z, alpha),
                     CavityRadiiMode::SmdSasa => bondi_vdw_radius(a.z) + 0.40,

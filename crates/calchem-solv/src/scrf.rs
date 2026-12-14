@@ -1773,6 +1773,32 @@ pub fn run_scrf(
     run_scrf_with_grid(mol, basis, scf_opts, opts, method, xc, default_grid)
 }
 
+/// Executes closed-shell SCRF in solution without running a separate gas-phase reference SCF.
+/// Ideal for nuclear gradients, geometry optimizations, and finite-difference Hessians.
+pub fn run_scrf_solvated_only_with_grid(
+    mol: &Molecule,
+    basis: &BasisSet,
+    scf_opts: &ScfOptions,
+    opts: &SolvationOptions,
+    xc: Option<XcFunctional>,
+    grid: Option<&MolecularGrid>,
+) -> Result<SolvationResult, CalcError> {
+    opts.model.validate_native()?;
+    let rf = ReactionFieldSolver::build(mol, basis, opts)?;
+    match xc {
+        None => run_scrf_rhf_inner(mol, basis, scf_opts, opts, &rf, false),
+        Some(func) => {
+            func.validate_native()?;
+            if let Some(g) = grid {
+                run_scrf_rks_inner(mol, basis, scf_opts, opts, func, g, &rf, false)
+            } else {
+                let g = MolecularGrid::build_for_basis(mol, basis, GridLevel::Medium);
+                run_scrf_rks_inner(mol, basis, scf_opts, opts, func, &g, &rf, false)
+            }
+        }
+    }
+}
+
 /// Unified entrypoint for SCRF solvation calculations across HF and DFT on an explicit DFT grid.
 pub fn run_scrf_with_grid(
     mol: &Molecule,

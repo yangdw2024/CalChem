@@ -57,6 +57,9 @@ pub struct FreqOptions {
     pub symmetry_number: Option<usize>,
     /// Underlying SCF convergence options.
     pub scf_options: ScfOptions,
+    /// Optional continuum solvation (SCRF: IEF-PCM / C-PCM / SMD) environment for liquid-phase frequencies.
+    #[serde(default)]
+    pub solvation: Option<calchem_solv::SolvationOptions>,
 }
 
 impl Default for FreqOptions {
@@ -72,12 +75,14 @@ impl Default for FreqOptions {
                 conv_density: 1e-9,
                 ..Default::default()
             },
+            solvation: None,
         }
     }
 }
 
 /// Evaluates analytical nuclear gradient and electric dipole moment (in a.u.) at a geometry,
 /// reusing a single DFT grid and an optional center-geometry orbital projection guess.
+#[allow(clippy::too_many_arguments)]
 fn eval_grad_and_dipole(
     mol: &Molecule,
     basis_name: &str,
@@ -86,10 +91,110 @@ fn eval_grad_and_dipole(
     grid_level: GridLevel,
     scf_opts: &ScfOptions,
     guess: Option<&InitialGuess>,
+    solvation: Option<&calchem_solv::SolvationOptions>,
 ) -> Result<(Vec<f64>, [f64; 3], usize, usize), CalcError> {
     let bs = BasisSet::from_name(basis_name, mol)?;
     let use_gpu = scf_opts.use_gpu;
-    let (mut grad_atoms, dipole_au, scf_k, scf_fb, grad_k, grad_fb) = match method {
+    let (mut grad_atoms, dipole_au, scf_k, scf_fb, grad_k, grad_fb) = if let Some(solv_opts) =
+        solvation
+    {
+        match method {
+            VibMethod::Rhf => {
+                let res = calchem_solv::run_scrf_solvated_only_with_grid(
+                    mol, &bs, scf_opts, solv_opts, None, None,
+                )?;
+                if !res.converged {
+                    return Err(CalcError::NotConverged {
+                        iterations: res.scf_iterations,
+                        delta_e: f64::INFINITY,
+                        rms_d: f64::INFINITY,
+                    });
+                }
+                let wfn = &res.wavefunction;
+                let mut g_res = rhf_gradient_with_gpu(mol, &bs, wfn, use_gpu)?;
+                let p_mat = Matrix2D {
+                    rows: bs.n_ao,
+                    cols: bs.n_ao,
+                    data: wfn.density_alpha.clone(),
+                };
+                let g_pcm =
+                    calchem_solv::compute_pcm_gradient_analytic(mol, &bs, &p_mat, solv_opts)?;
+                for (ga, gp) in g_res.gradient.iter_mut().zip(g_pcm.iter()) {
+                    ga[0] += gp[0];
+                    ga[1] += gp[1];
+                    ga[2] += gp[2];
+                }
+                let (dip_deb, _) = compute_dipole(mol, &bs, &wfn.density_alpha);
+                let dip_au = [
+                    dip_deb[0] / AU_TO_DEBYE,
+                    dip_deb[1] / AU_TO_DEBYE,
+                    dip_deb[2] / AU_TO_DEBYE,
+                ];
+                (
+                    g_res.gradient,
+                    dip_au,
+                    wfn.diagnostics.gpu_kernel_invocations,
+                    wfn.diagnostics.gpu_fallback_invocations,
+                    g_res.gpu_kernel_invocations,
+                    g_res.gpu_fallback_invocations,
+                )
+            }
+            VibMethod::Rks(func) => {
+                let grid = MolecularGrid::build_for_basis(mol, &bs, grid_level);
+                let res = calchem_solv::run_scrf_solvated_only_with_grid(
+                    mol,
+                    &bs,
+                    scf_opts,
+                    solv_opts,
+                    Some(func),
+                    Some(&grid),
+                )?;
+                if !res.converged {
+                    return Err(CalcError::NotConverged {
+                        iterations: res.scf_iterations,
+                        delta_e: f64::INFINITY,
+                        rms_d: f64::INFINITY,
+                    });
+                }
+                let wfn = &res.wavefunction;
+                let mut g_res =
+                    rks_gradient_with_grid_and_gpu(mol, &bs, func, &grid, wfn, use_gpu)?;
+                let p_mat = Matrix2D {
+                    rows: bs.n_ao,
+                    cols: bs.n_ao,
+                    data: wfn.density_alpha.clone(),
+                };
+                let g_pcm =
+                    calchem_solv::compute_pcm_gradient_analytic(mol, &bs, &p_mat, solv_opts)?;
+                for (ga, gp) in g_res.gradient.iter_mut().zip(g_pcm.iter()) {
+                    ga[0] += gp[0];
+                    ga[1] += gp[1];
+                    ga[2] += gp[2];
+                }
+                let (dip_deb, _) = compute_dipole(mol, &bs, &wfn.density_alpha);
+                let dip_au = [
+                    dip_deb[0] / AU_TO_DEBYE,
+                    dip_deb[1] / AU_TO_DEBYE,
+                    dip_deb[2] / AU_TO_DEBYE,
+                ];
+                (
+                    g_res.gradient,
+                    dip_au,
+                    wfn.diagnostics.gpu_kernel_invocations,
+                    wfn.diagnostics.gpu_fallback_invocations,
+                    g_res.gpu_kernel_invocations,
+                    g_res.gpu_fallback_invocations,
+                )
+            }
+            VibMethod::Uhf | VibMethod::Uks(_) => {
+                return Err(CalcError::UnsupportedMethod(
+                    "Open-shell SCRF frequencies are not yet implemented; use closed-shell RHF/RKS"
+                        .into(),
+                ));
+            }
+        }
+    } else {
+        match method {
         VibMethod::Rhf => {
             let wfn = rhf_with_guess(mol, &bs, scf_opts, guess)?;
             let g_res = rhf_gradient_with_gpu(mol, &bs, &wfn, use_gpu)?;
@@ -165,6 +270,7 @@ fn eval_grad_and_dipole(
                 g_res.gpu_kernel_invocations,
                 g_res.gpu_fallback_invocations,
             )
+        }
         }
     };
     if let Some(model) = d3 { model.add_gradient(&mol.atoms, &mut grad_atoms)?; }
@@ -317,28 +423,88 @@ pub fn compute_hessian_with_checkpoint_and_telemetry(
     }
 
     let center_bs = BasisSet::from_name(basis_name, mol)?;
-    let (center, center_guess) = match method {
-        VibMethod::Rhf => {
-            let wfn = rhf_with_guess(mol, &center_bs, &opts.scf_options, None)?;
-            let guess = InitialGuess::Restricted { n_ao: wfn.n_ao, mo_coefficients: wfn.mo_coefficients.clone() };
-            (ScfSummary::from(&wfn), guess)
+    let (center, center_guess) = if let Some(ref solv_opts) = opts.solvation {
+        match method {
+            VibMethod::Rhf => {
+                let res = calchem_solv::run_scrf_solvated_only_with_grid(
+                    mol,
+                    &center_bs,
+                    &opts.scf_options,
+                    solv_opts,
+                    None,
+                    None,
+                )?;
+                if !res.converged {
+                    return Err(CalcError::NotConverged {
+                        iterations: res.scf_iterations,
+                        delta_e: f64::INFINITY,
+                        rms_d: f64::INFINITY,
+                    });
+                }
+                let mut summary = ScfSummary::from(&res.wavefunction);
+                summary.total_energy_hartree = res.solvated_energy;
+                let guess = InitialGuess::Restricted {
+                    n_ao: res.wavefunction.n_ao,
+                    mo_coefficients: res.wavefunction.mo_coefficients.clone(),
+                };
+                (summary, guess)
+            }
+            VibMethod::Rks(xc) => {
+                let grid = MolecularGrid::build_for_basis(mol, &center_bs, opts.grid_level);
+                let res = calchem_solv::run_scrf_solvated_only_with_grid(
+                    mol,
+                    &center_bs,
+                    &opts.scf_options,
+                    solv_opts,
+                    Some(xc),
+                    Some(&grid),
+                )?;
+                if !res.converged {
+                    return Err(CalcError::NotConverged {
+                        iterations: res.scf_iterations,
+                        delta_e: f64::INFINITY,
+                        rms_d: f64::INFINITY,
+                    });
+                }
+                let mut summary = ScfSummary::from(&res.wavefunction);
+                summary.total_energy_hartree = res.solvated_energy;
+                let guess = InitialGuess::Restricted {
+                    n_ao: res.wavefunction.n_ao,
+                    mo_coefficients: res.wavefunction.mo_coefficients.clone(),
+                };
+                (summary, guess)
+            }
+            VibMethod::Uhf | VibMethod::Uks(_) => {
+                return Err(CalcError::UnsupportedMethod(
+                    "Open-shell SCRF frequencies are not yet implemented; use closed-shell RHF/RKS"
+                        .into(),
+                ));
+            }
         }
-        VibMethod::Uhf => {
-            let wfn = uhf_with_guess(mol, &center_bs, &opts.scf_options, None)?;
-            let guess = InitialGuess::Unrestricted { n_ao: wfn.n_ao, mo_alpha: wfn.mo_coefficients_alpha.clone(), mo_beta: wfn.mo_coefficients_beta.clone() };
-            (ScfSummary::from(&wfn), guess)
-        }
-        VibMethod::Rks(xc) => {
-            let grid = MolecularGrid::build_for_basis(mol, &center_bs, opts.grid_level);
-            let wfn = rks_with_grid_and_guess(mol, &center_bs, xc, &grid, &opts.scf_options, None)?;
-            let guess = InitialGuess::Restricted { n_ao: wfn.n_ao, mo_coefficients: wfn.mo_coefficients.clone() };
-            (ScfSummary::from(&wfn), guess)
-        }
-        VibMethod::Uks(xc) => {
-            let grid = MolecularGrid::build_for_basis(mol, &center_bs, opts.grid_level);
-            let wfn = uks_with_grid_and_guess(mol, &center_bs, xc, &grid, &opts.scf_options, None)?;
-            let guess = InitialGuess::Unrestricted { n_ao: wfn.n_ao, mo_alpha: wfn.mo_coefficients_alpha.clone(), mo_beta: wfn.mo_coefficients_beta.clone() };
-            (ScfSummary::from(&wfn), guess)
+    } else {
+        match method {
+            VibMethod::Rhf => {
+                let wfn = rhf_with_guess(mol, &center_bs, &opts.scf_options, None)?;
+                let guess = InitialGuess::Restricted { n_ao: wfn.n_ao, mo_coefficients: wfn.mo_coefficients.clone() };
+                (ScfSummary::from(&wfn), guess)
+            }
+            VibMethod::Uhf => {
+                let wfn = uhf_with_guess(mol, &center_bs, &opts.scf_options, None)?;
+                let guess = InitialGuess::Unrestricted { n_ao: wfn.n_ao, mo_alpha: wfn.mo_coefficients_alpha.clone(), mo_beta: wfn.mo_coefficients_beta.clone() };
+                (ScfSummary::from(&wfn), guess)
+            }
+            VibMethod::Rks(xc) => {
+                let grid = MolecularGrid::build_for_basis(mol, &center_bs, opts.grid_level);
+                let wfn = rks_with_grid_and_guess(mol, &center_bs, xc, &grid, &opts.scf_options, None)?;
+                let guess = InitialGuess::Restricted { n_ao: wfn.n_ao, mo_coefficients: wfn.mo_coefficients.clone() };
+                (ScfSummary::from(&wfn), guess)
+            }
+            VibMethod::Uks(xc) => {
+                let grid = MolecularGrid::build_for_basis(mol, &center_bs, opts.grid_level);
+                let wfn = uks_with_grid_and_guess(mol, &center_bs, xc, &grid, &opts.scf_options, None)?;
+                let guess = InitialGuess::Unrestricted { n_ao: wfn.n_ao, mo_alpha: wfn.mo_coefficients_alpha.clone(), mo_beta: wfn.mo_coefficients_beta.clone() };
+                (ScfSummary::from(&wfn), guess)
+            }
         }
     };
     let correction = d3.map(|m| m.energy(&mol.atoms)).transpose()?.unwrap_or(0.0);
@@ -364,6 +530,7 @@ pub fn compute_hessian_with_checkpoint_and_telemetry(
                 opts.grid_level,
                 &opts.scf_options,
                 Some(&center_guess),
+                opts.solvation.as_ref(),
             )?;
 
             // -delta displacement
@@ -377,6 +544,7 @@ pub fn compute_hessian_with_checkpoint_and_telemetry(
                 opts.grid_level,
                 &opts.scf_options,
                 Some(&center_guess),
+                opts.solvation.as_ref(),
             )?;
 
             let mut h_col = vec![0.0f64; dim];

@@ -53,6 +53,7 @@ struct CliArgs {
     diis_max_vecs: usize,
     solv_model: Option<String>,
     solvent: Option<String>,
+    cav_radii: Option<String>,
     solv_eq: bool,
     dispersion: Option<String>,
     tda: bool,
@@ -67,6 +68,7 @@ struct CliArgs {
     opt_max_cycles: usize,
     json: bool,
     out_path: Option<String>,
+    write_fchk: Option<String>,
 }
 
 fn print_usage() {
@@ -99,6 +101,7 @@ fn print_usage() {
          Physical Environments & Properties:\n\
          \t--solv <pcm|iefpcm|cpcm|smd>         Implicit continuum solvation model (SCRF)\n\
          \t--solvent <name>                     Solvent name (e.g. water, chloroform)\n\
+         \t--cav-radii <uff|bondi|smd>          Cavity radii set (default: uff alpha=1.10 for IEF-PCM/C-PCM, smd for SMD)\n\
          \t--solv-eq                            Use equilibrium (eps_0) instead of optical (n^2) dielectric for solvated TD-DFT\n\
          \t--disp <d3bj>                        Grimme D3(BJ) dispersion correction\n\
          \t--nstates <uint>                     Excited states count for TD-DFT (default: 3)\n\
@@ -111,6 +114,7 @@ fn print_usage() {
          Output Formats:\n\
          \t--json                               Emit structured machine-readable JSON\n\
          \t--out <file>                         Write output to specified file\n\
+         \t--write-fchk <file>                  Export Gaussian v3 formatted checkpoint (.fchk) for Multiwfn\n\
          \t-V, --version                        Show CalChem version\n\
          \t-h, --help                           Show this help message"
     );
@@ -169,6 +173,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut diis_max_vecs = default_scf.diis_max_vecs;
     let mut solv_model = None;
     let mut solvent = None;
+    let mut cav_radii = None;
     let mut solv_eq = false;
     let mut dispersion = None;
     let mut tda = true;
@@ -183,6 +188,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut opt_max_cycles = 50usize;
     let mut json = false;
     let mut out_path = None;
+    let mut write_fchk = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -316,6 +322,15 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--solv" => solv_model = Some(next_val(&mut i, "--solv")?.to_ascii_lowercase()),
             "--solvent" => solvent = Some(next_val(&mut i, "--solvent")?.to_ascii_lowercase()),
+            "--cav-radii" => {
+                let v = next_val(&mut i, "--cav-radii")?.to_ascii_lowercase();
+                if !matches!(v.as_str(), "uff" | "bondi" | "smd") {
+                    return Err(format!(
+                        "Unknown --cav-radii '{v}'; expected uff, bondi, or smd"
+                    ));
+                }
+                cav_radii = Some(v);
+            }
             "--solv-eq" => solv_eq = true,
             "--disp" => dispersion = Some(next_val(&mut i, "--disp")?.to_ascii_lowercase()),
             "--td-mode" => {
@@ -374,6 +389,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--json" => json = true,
             "--out" => out_path = Some(next_val(&mut i, "--out")?),
+            "--write-fchk" => write_fchk = Some(next_val(&mut i, "--write-fchk")?),
             s if s.starts_with('-') => return Err(format!("Unknown option flag '{s}'")),
             pos => {
                 if input_path.is_some() {
@@ -400,8 +416,19 @@ fn parse_args() -> Result<CliArgs, String> {
     if solv_eq && solv_model.is_none() {
         return Err("--solv-eq requires --solv".into());
     }
+    if cav_radii.is_some() && solv_model.is_none() {
+        return Err("--cav-radii requires --solv".into());
+    }
+    if solv_model.as_deref() == Some("smd")
+        && cav_radii.as_deref().is_some_and(|r| r != "smd")
+    {
+        return Err("--solv smd requires SMD intrinsic radii (--cav-radii smd)".into());
+    }
     if solv_eq && task != Task::TdDft {
         return Err("--solv-eq is only supported with --task tddft".into());
+    }
+    if write_fchk.is_some() && task == Task::Freq {
+        return Err("--write-fchk is supported for energy, grad, opt, and tddft tasks".into());
     }
     if matches!(method, Method::Rhf | Method::Uhf) && (xc_set || grid_set) {
         return Err("--xc/--grid cannot be used with Hartree-Fock methods (rhf/uhf)".into());
@@ -436,6 +463,7 @@ fn parse_args() -> Result<CliArgs, String> {
         diis_max_vecs,
         solv_model,
         solvent,
+        cav_radii,
         solv_eq,
         dispersion,
         tda, spin, threads, freq_step, freq_jobs, optimizer, checkpoint, resume,
@@ -443,6 +471,7 @@ fn parse_args() -> Result<CliArgs, String> {
         opt_max_cycles,
         json,
         out_path,
+        write_fchk,
     })
 }
 
@@ -752,10 +781,51 @@ fn emit_output(report: &JsonReport, as_json: bool, out_file: Option<&str>) -> Re
     Ok(())
 }
 
+fn build_solvation_options(
+    model: calchem_solv::SolventModel,
+    solvent: calchem_solv::Solvent,
+    cav_radii: Option<&str>,
+) -> calchem_solv::SolvationOptions {
+    let cavity_opts = match model {
+        calchem_solv::SolventModel::Smd => calchem_solv::CavityOptions::default(),
+        _ => match cav_radii {
+            None | Some("uff") => calchem_solv::CavityOptions::uff_default(),
+            Some("bondi") => calchem_solv::CavityOptions::default(),
+            Some("smd") => calchem_solv::CavityOptions {
+                scaling_factor: 1.0,
+                radii_mode: calchem_solv::CavityRadiiMode::SmdIntrinsic {
+                    alpha: solvent.smd.alpha,
+                },
+                ..Default::default()
+            },
+            _ => calchem_solv::CavityOptions::uff_default(),
+        },
+    };
+    calchem_solv::SolvationOptions {
+        solvent,
+        model,
+        cavity_opts,
+        ..Default::default()
+    }
+}
+
+enum OwnedFchkWfn {
+    Restricted(calchem_model::ScfWavefunction),
+    Unrestricted(calchem_model::UhfWavefunction),
+}
+
 fn run() -> Result<(), String> {
     let cli = parse_args()?;
     if cli.out_path.as_deref().is_some_and(|out| Path::new(out) == Path::new(&cli.input_path)) {
         return Err("--out path must be separate from input file".into());
+    }
+    if let Some(ref fchk_p) = cli.write_fchk {
+        let fp = Path::new(fchk_p);
+        if fp == Path::new(&cli.input_path)
+            || cli.out_path.as_deref().is_some_and(|out| fp == Path::new(out))
+        {
+            return Err("--write-fchk path must be separate from input and --out files".into());
+        }
     }
     if cli.resume.is_some() && cli.task != Task::Opt {
         return Err("--resume requires --task opt".into());
@@ -859,8 +929,18 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
-    if solv.is_some() && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt | Task::TdDft) {
-        return Err("CLI continuum solvation (SCRF) is supported for energy, grad, opt, and tddft tasks; freq requires a solvent Hessian".into());
+    let resolved_cav_radii = solv.map(|m| {
+        if m == calchem_solv::SolventModel::Smd {
+            "smd".to_string()
+        } else {
+            cli.cav_radii.clone().unwrap_or_else(|| "uff".to_string())
+        }
+    });
+    if cli.task == Task::Freq && solv.is_some() && matches!(cli.method, Method::Uhf | Method::Uks) {
+        return Err("Liquid-phase --task freq currently requires a closed-shell restricted reference (rhf/rks)".into());
+    }
+    if cli.write_fchk.is_some() && solv.is_some() && matches!(cli.method, Method::Uhf | Method::Uks) {
+        return Err("--write-fchk with --solv currently requires a closed-shell restricted reference (rhf/rks)".into());
     }
     if cli.task == Task::TdDft && matches!(cli.method, Method::Uhf | Method::Uks) {
         return Err("TD response requires a closed-shell restricted reference".into());
@@ -883,6 +963,7 @@ fn run() -> Result<(), String> {
     let mut total_gpu_fallbacks_override: Option<usize> = None;
     let mut extra_gpu_kernels = 0usize;
     let mut extra_gpu_fallbacks = 0usize;
+    let mut fchk_payload: Option<(Molecule, BasisSet, OwnedFchkWfn)> = None;
     let final_energy;
     let e_disp;
     match cli.task {
@@ -896,11 +977,7 @@ fn run() -> Result<(), String> {
                 Method::Rks => "rks",
                 Method::Uks => "uks",
             };
-            let solv_opts = calchem_solv::SolvationOptions {
-                solvent,
-                model,
-                ..Default::default()
-            };
+            let solv_opts = build_solvation_options(model, solvent, cli.cav_radii.as_deref());
             let start = Instant::now();
             let res = calchem_solv::run_scrf_with_grid(
                 &mol,
@@ -915,6 +992,13 @@ fn run() -> Result<(), String> {
             scf_time = start.elapsed();
             scf = (&res.wavefunction).into();
             task_converged = res.converged;
+            if cli.write_fchk.is_some() {
+                fchk_payload = Some((
+                    mol.clone(),
+                    basis.clone(),
+                    OwnedFchkWfn::Restricted(res.wavefunction.clone()),
+                ));
+            }
             e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
             let disp_val = e_disp.unwrap_or(0.0);
             final_energy = res.solvated_energy + disp_val;
@@ -923,6 +1007,7 @@ fn run() -> Result<(), String> {
                 "solvation": "scrf",
                 "model": model,
                 "solvent": name,
+                "cav_radii": resolved_cav_radii,
                 "gas_energy_hartree": res.gas_energy + disp_val,
                 "solvated_energy_hartree": final_energy,
                 "delta_g_solv_kcal_mol": res.delta_g_solv_kcal_mol,
@@ -938,6 +1023,7 @@ fn run() -> Result<(), String> {
                     dispersion: cli.dispersion.clone(),
                     solvent: Some(name),
                     solvent_model: cli.solv_model.clone(),
+                    cav_radii: cli.cav_radii.clone(),
                     scf_options: opts.clone(),
                     ..calchem_opt::OptOptions::default()
                 };
@@ -969,11 +1055,7 @@ fn run() -> Result<(), String> {
             } else {
                 calchem_solv::SolvationResponseMode::NonEquilibrium
             };
-            let solv_opts = calchem_solv::SolvationOptions {
-                solvent,
-                model,
-                ..Default::default()
-            };
+            let solv_opts = build_solvation_options(model, solvent, cli.cav_radii.as_deref());
             let td_opts = calchem_tddft::TddftOptions {
                 n_states: cli.nstates,
                 tda: cli.tda,
@@ -1001,6 +1083,13 @@ fn run() -> Result<(), String> {
             }
             scf = (&res.wavefunction).into();
             task_converged = res.converged;
+            if cli.write_fchk.is_some() {
+                fchk_payload = Some((
+                    mol.clone(),
+                    basis.clone(),
+                    OwnedFchkWfn::Restricted(res.wavefunction.clone()),
+                ));
+            }
             e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
             let disp_val = e_disp.unwrap_or(0.0);
             final_energy = res.solvated_energy_hartree + disp_val;
@@ -1010,6 +1099,7 @@ fn run() -> Result<(), String> {
                 "solvation": "lr_pcm",
                 "model": model,
                 "solvent": name,
+                "cav_radii": resolved_cav_radii,
                 "response_mode": res.response_mode,
                 "response_epsilon": res.response_epsilon,
                 "solvated_energy_hartree": final_energy,
@@ -1047,6 +1137,13 @@ fn run() -> Result<(), String> {
             let point = GasPoint::solve(&mol, &basis, reference, grid_level, &opts).map_err(|e|e.to_string())?;
             scf_time = start.elapsed();
             scf = point.summary();
+            if cli.write_fchk.is_some() {
+                let owned = match &point {
+                    GasPoint::Restricted(w, _, _) => OwnedFchkWfn::Restricted(w.clone()),
+                    GasPoint::Unrestricted(w, _, _) => OwnedFchkWfn::Unrestricted(w.clone()),
+                };
+                fchk_payload = Some((mol.clone(), basis.clone(), owned));
+            }
             e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e|e.to_string())?;
             final_energy = point.energy() + e_disp.unwrap_or(0.0);
             if cli.task == Task::Gradient {
@@ -1141,7 +1238,8 @@ fn run() -> Result<(), String> {
                 dispersion: cli.dispersion.clone(),
                 solvent: resolved_solvent.as_ref().map(|(n, _)| n.clone()),
                 solvent_model: cli.solv_model.clone(),
-                scf_options: opt_scf_opts,
+                cav_radii: cli.cav_radii.clone(),
+                scf_options: opt_scf_opts.clone(),
                 ..cli.optimizer.clone()
             };
             let mut progress = checkpoint::Progress::new(&cli, &mol, &opt_opts)?;
@@ -1188,8 +1286,53 @@ fn run() -> Result<(), String> {
                 });
             }
             opt_atoms_out = Some(atoms_list);
+            if cli.write_fchk.is_some() && opt_res.converged {
+                let opt_mol = opt_res.molecule.clone();
+                let opt_basis =
+                    BasisSet::from_name(&cli.basis, &opt_mol).map_err(|e| e.to_string())?;
+                let owned = if let (Some(model), Some((_, solvent))) = (solv, resolved_solvent) {
+                    let solv_opts =
+                        build_solvation_options(model, solvent, cli.cav_radii.as_deref());
+                    let res = calchem_solv::run_scrf_solvated_only_with_grid(
+                        &opt_mol,
+                        &opt_basis,
+                        &opt_scf_opts,
+                        &solv_opts,
+                        is_dft.then_some(xc),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    OwnedFchkWfn::Restricted(res.wavefunction)
+                } else {
+                    let pt = GasPoint::solve(
+                        &opt_mol,
+                        &opt_basis,
+                        reference,
+                        grid_level,
+                        &opt_scf_opts,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    match pt {
+                        GasPoint::Restricted(w, _, _) => OwnedFchkWfn::Restricted(w),
+                        GasPoint::Unrestricted(w, _, _) => OwnedFchkWfn::Unrestricted(w),
+                    }
+                };
+                fchk_payload = Some((opt_mol, opt_basis, owned));
+            }
         }
         Task::Freq => {
+            let solv_opts_opt = match (solv, resolved_solvent.as_ref()) {
+                (Some(model), Some((_, solvent))) => {
+                    let mut s = build_solvation_options(
+                        model,
+                        solvent.clone(),
+                        cli.cav_radii.as_deref(),
+                    );
+                    s.cavity_opts.lebedev_order = calchem_solv::CavityLebedevOrder::N110;
+                    Some(s)
+                }
+                _ => None,
+            };
             let freq_opts = calchem_vib::FreqOptions {
                 step_bohr: cli.freq_step,
                 grid_level,
@@ -1197,6 +1340,7 @@ fn run() -> Result<(), String> {
                 pressure_pa: 101325.0,
                 symmetry_number: None,
                 scf_options: opts.clone(),
+                solvation: solv_opts_opt,
             };
             let vib_method = match cli.method {
                 Method::Rks => calchem_vib::VibMethod::Rks(xc),
@@ -1231,6 +1375,10 @@ fn run() -> Result<(), String> {
                 "displacement_jobs": cli.freq_jobs,
                 "displaced_gradients": 6 * mol.atoms.len(),
                 "checkpoint_dir": cli.checkpoint,
+                "solvation": solv.map(|_| "scrf"),
+                "model": solv,
+                "solvent": resolved_solvent.as_ref().map(|(n, _)| n.as_str()),
+                "cav_radii": resolved_cav_radii,
                 "freq_gpu_kernel_invocations": f_res.gpu_kernel_invocations,
                 "freq_gpu_fallback_invocations": f_res.gpu_fallback_invocations
             });
@@ -1244,6 +1392,45 @@ fn run() -> Result<(), String> {
     let all_converged = scf.converged && task_converged;
     if !all_converged {
         return Err("Calculation did not converge".into());
+    }
+    if let (Some(ref fchk_path), Some((ref fchk_mol, ref fchk_basis, ref owned_wfn))) =
+        (&cli.write_fchk, &fchk_payload)
+    {
+        let job_type = match cli.task {
+            Task::Energy => "SP",
+            Task::Gradient => "Force",
+            Task::Opt => "FOpt",
+            Task::TdDft => "TD",
+            Task::Freq => "Freq",
+        };
+        let spin_prefix = match cli.method {
+            Method::Rhf | Method::Rks => "R",
+            Method::Uhf | Method::Uks => "U",
+        };
+        let method_label = format!("{spin_prefix}{}", functional.to_ascii_uppercase());
+        let meta = calchem_prop::FchkMetadata {
+            title: format!("CalChem {} ({})", cli.input_path, cli.basis),
+            job_type: job_type.to_string(),
+            method_label,
+            basis_name: cli.basis.clone(),
+            spherical: opts.spherical,
+            total_energy_hartree: Some(final_energy),
+        };
+        let wfn_ref = match owned_wfn {
+            OwnedFchkWfn::Restricted(w) => calchem_prop::FchkWavefunction::Restricted(w),
+            OwnedFchkWfn::Unrestricted(w) => calchem_prop::FchkWavefunction::Unrestricted(w),
+        };
+        calchem_prop::write_fchk_atomic(
+            Path::new(fchk_path),
+            fchk_mol,
+            fchk_basis,
+            wfn_ref,
+            &meta,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(obj) = settings.as_object_mut() {
+            obj.insert("fchk_path".to_string(), serde_json::json!(fchk_path));
+        }
     }
     let total_gpu_kernels =
         total_gpu_kernels_override.unwrap_or(scf.diagnostics.gpu_kernel_invocations + extra_gpu_kernels);

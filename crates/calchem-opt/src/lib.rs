@@ -105,6 +105,10 @@ pub struct OptOptions {
     /// Defaults to `"cpcm"` when `None`.
     #[serde(default)]
     pub solvent_model: Option<String>,
+    /// Cavity atomic radii set when `solvent` is set (`"uff"`, `"bondi"`, `"smd"`).
+    /// Defaults to `"uff"` (`alpha = 1.10`) for `IEF-PCM`/`C-PCM`, or `"smd"` for `SMD`.
+    #[serde(default)]
+    pub cav_radii: Option<String>,
     /// Use Delocalized Internal Coordinates (DLC; Baker et al. 1996) for polyatomic molecules
     /// (`n_atoms >= 3`). Automatically falls back to Cartesian BFGS if disabled or degenerate.
     #[serde(default = "default_use_dlc")]
@@ -136,6 +140,7 @@ impl Default for OptOptions {
             dispersion: None,
             solvent: None,
             solvent_model: None,
+            cav_radii: None,
             use_dlc: true,
         }
     }
@@ -206,9 +211,35 @@ fn resolve_solvation_options(opts: &OptOptions) -> Result<calchem_solv::Solvatio
             )))
         }
     };
+    let mut cavity_opts = match model {
+        calchem_solv::SolventModel::Smd => calchem_solv::CavityOptions::default(),
+        _ => match opts
+            .cav_radii
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("uff") => calchem_solv::CavityOptions::uff_default(),
+            Some("bondi") => calchem_solv::CavityOptions::default(),
+            Some("smd") => calchem_solv::CavityOptions {
+                scaling_factor: 1.0,
+                radii_mode: calchem_solv::CavityRadiiMode::SmdIntrinsic {
+                    alpha: solvent.smd.alpha,
+                },
+                ..Default::default()
+            },
+            Some(other) => {
+                return Err(CalcError::UnsupportedMethod(format!(
+                    "Unsupported cavity radii '{other}'; expected uff, bondi, or smd"
+                )))
+            }
+        },
+    };
+    cavity_opts.lebedev_order = calchem_solv::CavityLebedevOrder::N110;
     Ok(calchem_solv::SolvationOptions {
         solvent,
         model,
+        cavity_opts,
         ..Default::default()
     })
 }

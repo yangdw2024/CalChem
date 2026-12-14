@@ -12,6 +12,7 @@ calchem-dft = { path = "../calchem-dft" }
 calchem-scf = { path = "../calchem-scf" }
 calchem-grad = { path = "../calchem-grad" }
 calchem-prop = { path = "../calchem-prop" }
+calchem-solv = { path = "../calchem-solv" }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }

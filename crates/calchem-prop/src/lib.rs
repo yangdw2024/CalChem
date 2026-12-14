@@ -1,4 +1,5 @@
 pub mod esp;
+pub mod fchk;
 pub mod marching_cubes;
 
 use std::fmt::Write as _;
@@ -14,6 +15,7 @@ pub use esp::{
     encode_esp_surface_binary, population_analysis, EspEvaluator, EspSurface, PopulationAnalysis,
     CCESP_HEADER_BYTES, CCESP_MAGIC,
 };
+pub use fchk::{format_fchk, write_fchk_atomic, FchkMetadata, FchkWavefunction};
 pub use marching_cubes::{
     decode_dual_mesh_binary, encode_dual_mesh_binary, extract_dual_isosurface, extract_isosurface,
     DualOrbitalMesh, IsosurfaceMesh, CCMSH_HEADER_BYTES, CCMSH_MAGIC,
