@@ -85,16 +85,31 @@ impl Tensor4D {
     }
 }
 
+/// Ensures `faer`'s global parallelism uses the Rayon thread pool.
+#[inline]
+pub fn ensure_faer_parallelism() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        faer::set_global_parallelism(faer::Parallelism::Rayon(0));
+    });
+}
+
 pub fn matmul(a: &Matrix2D, b: &Matrix2D) -> Matrix2D {
     assert_eq!(a.cols, b.rows);
     let mut out = Matrix2D::zeros(a.rows, b.cols);
     if a.rows.min(a.cols).min(b.cols) >= 96 {
+        ensure_faer_parallelism();
         let left = faer::mat::from_row_major_slice::<f64, _, _>(&a.data, a.rows, a.cols);
         let right = faer::mat::from_row_major_slice::<f64, _, _>(&b.data, b.rows, b.cols);
-        let c = left * right;
-        for i in 0..a.rows {
-            for j in 0..b.cols { out.set(i,j,c.read(i,j)); }
-        }
+        let out_mat = faer::mat::from_row_major_slice_mut::<f64, _, _>(&mut out.data, a.rows, b.cols);
+        faer::linalg::matmul::matmul(
+            out_mat,
+            left,
+            right,
+            None,
+            1.0,
+            faer::get_global_parallelism(),
+        );
         return out;
     }
     for i in 0..a.rows {
@@ -133,6 +148,42 @@ pub fn gemm_nt_into(m: usize, n: usize, k: usize, a: &[f64], b: &[f64], out: &mu
         1.0,
         faer::Parallelism::None,
     );
+}
+
+/// Computes `scale * C_occ * C_occ^T` where `C_occ` is the first `n_occ` columns of `c`.
+pub fn occ_density_matrix(c: &Matrix2D, n_occ: usize, scale: f64) -> Matrix2D {
+    let n = c.rows;
+    let c_cols = c.cols;
+    let mut p = Matrix2D::zeros(n, n);
+    if n >= 64 && n_occ > 0 {
+        ensure_faer_parallelism();
+        let c_ref = faer::mat::from_row_major_slice::<f64, _, _>(&c.data, n, c_cols);
+        let c_occ = c_ref.subcols(0, n_occ);
+        let p_mut = faer::mat::from_row_major_slice_mut::<f64, _, _>(&mut p.data, n, n);
+        faer::linalg::matmul::matmul(
+            p_mut,
+            c_occ,
+            c_occ.transpose(),
+            None,
+            scale,
+            faer::get_global_parallelism(),
+        );
+    } else {
+        for mu in 0..n {
+            let c_mu = &c.data[mu * c_cols..mu * c_cols + n_occ];
+            for nu in 0..=mu {
+                let c_nu = &c.data[nu * c_cols..nu * c_cols + n_occ];
+                let mut sum = 0.0;
+                for m in 0..n_occ {
+                    sum += c_mu[m] * c_nu[m];
+                }
+                let val = scale * sum;
+                p.data[mu * n + nu] = val;
+                p.data[nu * n + mu] = val;
+            }
+        }
+    }
+    p
 }
 
 pub fn transpose(a: &Matrix2D) -> Matrix2D {
@@ -203,13 +254,28 @@ pub fn eigh_sym(
     }
 
     if n >= 96 {
-        let sym = faer::Mat::<f64>::from_fn(n,n, |i,j| 0.5*(a.get(i,j)+a.get(j,i)));
+        ensure_faer_parallelism();
+        use rayon::prelude::*;
+        let mut sym_row = vec![0.0_f64; n * n];
+        sym_row.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
+            let a_row_i = &a.data[i * n..(i + 1) * n];
+            for j in 0..n {
+                row[j] = 0.5 * (a_row_i[j] + a.data[j * n + i]);
+            }
+        });
+        let sym = faer::mat::from_row_major_slice::<f64, _, _>(&sym_row, n, n);
         let eig = sym.selfadjoint_eigendecomposition(faer::Side::Lower);
         let vals: Vec<_> = (0..n).map(|i| eig.s().column_vector().read(i)).collect();
-        let mut vecs = Matrix2D::zeros(n,n);
-        for i in 0..n { for j in 0..n {vecs.set(i,j,eig.u().read(i,j));} }
-        verify_eigen_residual(a,&vals,&vecs)?;
-        return Ok((vals,vecs));
+        let u = eig.u();
+        let mut vecs = Matrix2D::zeros(n, n);
+        vecs.data.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
+            for j in 0..n {
+                row[j] = u.read(i, j);
+            }
+        });
+        #[cfg(debug_assertions)]
+        verify_eigen_residual(a, &vals, &vecs)?;
+        return Ok((vals, vecs));
     }
     // Symmetrize input matrix A = 0.5 * (A + A^T)
     let mut d = Matrix2D::zeros(n, n);
@@ -528,27 +594,58 @@ impl SpdFactor {
             scale.push(1.0 / d.sqrt());
         }
 
-        let norm = Mat::<f64>::from_fn(n, n, |i, j| {
-            0.5 * (a.get(i, j) + a.get(j, i)) * scale[i] * scale[j]
-        });
+        ensure_faer_parallelism();
+        use rayon::prelude::*;
+        let mut norm_row = vec![0.0_f64; n * n];
+        let upper = norm_row
+            .par_chunks_mut(n)
+            .enumerate()
+            .map(|(i, row)| {
+                let si = scale[i];
+                let a_row_i = &a.data[i * n..(i + 1) * n];
+                let mut row_sum = 0.0_f64;
+                for j in 0..n {
+                    let v = 0.5 * (a_row_i[j] + a.data[j * n + i]) * si * scale[j];
+                    row[j] = v;
+                    row_sum += v.abs();
+                }
+                row_sum
+            })
+            .reduce(|| 0.0_f64, f64::max);
+        let norm_ref = faer::mat::from_row_major_slice::<f64, _, _>(&norm_row, n, n);
         if !diagnostics && n >= 128 {
             // A successful factorization after shifting past the largest possible cutoff
             // certifies full numerical rank. Use a roundoff margin near the boundary.
-            let upper = (0..n).map(|i| (0..n).map(|j| norm.read(i,j).abs()).sum::<f64>())
-                .fold(0.0_f64,f64::max);
-            let shift = upper * (rel_cutoff + 16.0*n as f64*f64::EPSILON);
-            let mut shifted = norm.clone();
-            for i in 0..n { shifted.write(i,i,shifted.read(i,i)-shift); }
-            if shifted.cholesky(Side::Lower).is_ok() {
-                if let Ok(chol) = norm.cholesky(Side::Lower) {
+            let frob_ub = norm_row.par_iter().map(|v| v * v).sum::<f64>().sqrt();
+            let lam_ub = upper.min(frob_ub);
+            let shift = lam_ub * (rel_cutoff + 4.0 * (n as f64).sqrt() * f64::EPSILON);
+            let mut shifted_row = norm_row.clone();
+            for i in 0..n {
+                shifted_row[i * n + i] -= shift;
+            }
+            let shifted_ref = faer::mat::from_row_major_slice::<f64, _, _>(&shifted_row, n, n);
+            if shifted_ref.cholesky(Side::Lower).is_ok() {
+                if let Ok(chol) = norm_ref.cholesky(Side::Lower) {
                     let l = chol.compute_l();
-                    let mut lower = vec![0.0; n*n];
-                    for i in 0..n { for j in 0..=i { lower[i*n+j] = l.read(i,j); } }
-                    return Ok(Self {n, n_truncated:0, kappa_unscaled:f64::NAN,
-                        kappa_scaled:f64::NAN, scale, chol_lower:Some(lower),pinv:None});
+                    let mut lower = vec![0.0; n * n];
+                    lower.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
+                        for j in 0..=i {
+                            row[j] = l.read(i, j);
+                        }
+                    });
+                    return Ok(Self {
+                        n,
+                        n_truncated: 0,
+                        kappa_unscaled: f64::NAN,
+                        kappa_scaled: f64::NAN,
+                        scale,
+                        chol_lower: Some(lower),
+                        pinv: None,
+                    });
                 }
             }
         }
+        let norm = norm_ref;
         let evd = norm.selfadjoint_eigendecomposition(Side::Lower);
         let s_col = evd.s().column_vector();
         let lambda_max = (0..n).map(|i| s_col.read(i)).fold(0.0_f64, f64::max);

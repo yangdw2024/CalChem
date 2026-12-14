@@ -11,7 +11,7 @@ use crate::one_electron::compute_overlap;
 use crate::primitive::GaussianPair;
 use crate::screening::shell_pair_bounds;
 use calchem_basis::{BasisSet, Shell};
-use calchem_cuda::{CosxPrimPairGpu, CosxShellPairGpu, GpuCosxContext};
+use calchem_cuda::{CosxGradPairGpu, CosxGradPrimGpu, CosxPrimPairGpu, CosxShellPairGpu, GpuCosxContext, GpuCosxGradTermACtx};
 use calchem_tensor::{eigh_sym, gemm_nn_into, gemm_nt_into, Matrix2D};
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -1907,6 +1907,7 @@ pub(crate) struct CosxSpatialBatch {
     pub(crate) host_atoms: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub(crate) struct CosxPrimPair {
     pub(crate) gamma: f64,
     pub(crate) p: [f64; 3],
@@ -1917,6 +1918,7 @@ pub(crate) struct CosxPrimPair {
     pub(crate) q_sum: f64,
 }
 
+#[derive(Clone)]
 pub(crate) struct CosxShellPair {
     pub(crate) shell_a: usize,
     pub(crate) shell_b: usize,
@@ -1983,6 +1985,7 @@ pub(crate) struct CosxEngineInner {
     pub(crate) r_fit: Vec<f64>,
     pub(crate) gpu_ctx: Option<Arc<GpuCosxContext>>,
     pub(crate) gpu_grid_resident: bool,
+    pub(crate) gpu_grid_resident_df: bool,
     pub(crate) gpu_kernel_invocations: AtomicUsize,
     pub(crate) gpu_fallback_invocations: AtomicUsize,
 }
@@ -1998,6 +2001,21 @@ impl CosxEngine {
     /// AO batches, symmetric Cholesky overlap fitting $R = L_S L_{\tilde{S}}^{-1}$,
     /// Hermite 3c1e pair tables, and optional GPU residency.
     pub fn new(basis: &BasisSet, grid_pts: &[CosxGridPoint], use_gpu: bool) -> Self {
+        Self::new_internal(basis, grid_pts, use_gpu, None)
+    }
+
+    /// Builds a secondary [`CosxEngine`] on `grid_pts` (e.g. a coarse Stage-0 grid)
+    /// while reusing precomputed overlap and Hermite 3c1e shell-pair tables from `self`.
+    pub fn with_shared_pairs(&self, basis: &BasisSet, grid_pts: &[CosxGridPoint], use_gpu: bool) -> Self {
+        Self::new_internal(basis, grid_pts, use_gpu, Some(&self.inner))
+    }
+
+    fn new_internal(
+        basis: &BasisSet,
+        grid_pts: &[CosxGridPoint],
+        use_gpu: bool,
+        shared: Option<&CosxEngineInner>,
+    ) -> Self {
         let n_ao = basis.n_ao;
         let n_shells = basis.shells.len();
 
@@ -2135,7 +2153,9 @@ impl CosxEngine {
 
         let total_pts: usize = batches.iter().map(|b| b.coords.len()).sum();
 
-        let s_exact = if n_ao > 0 {
+        let s_exact = if let Some(src) = shared {
+            src.s_exact.clone()
+        } else if n_ao > 0 {
             compute_overlap(basis).data
         } else {
             Vec::new()
@@ -2180,7 +2200,18 @@ impl CosxEngine {
             (Vec::new(), None)
         };
 
-        // Build precomputed significant shell pairs (a >= b) with 3D Hermite tensors.
+        // Build precomputed significant shell pairs (a >= b) with 3D Hermite tensors
+        // (or reuse them verbatim when constructing a secondary multi-grid engine).
+        let (pairs, prims, h_coeff, h_nz_offs, h_nz_idx, h_nz_val) = if let Some(src) = shared {
+            (
+                src.pairs.clone(),
+                src.prims.clone(),
+                src.h_coeff.clone(),
+                src.h_nz_offs.clone(),
+                src.h_nz_idx.clone(),
+                src.h_nz_val.clone(),
+            )
+        } else {
         let bounds = shell_pair_bounds(basis);
         let mut pair_specs = Vec::new();
         for a in 0..n_shells {
@@ -2511,6 +2542,8 @@ impl CosxEngine {
                 n_prims,
             });
         }
+        (pairs, prims, h_coeff, h_nz_offs, h_nz_idx, h_nz_val)
+        };
         if std::env::var_os("CALCHEM_PROFILE").is_some() {
             let one_c_pairs = pairs.iter().filter(|p| p.atom_a == p.atom_b).count();
             let one_c_prims: usize = pairs.iter().filter(|p| p.atom_a == p.atom_b).map(|p| p.n_prims).sum();
@@ -2556,11 +2589,14 @@ impl CosxEngine {
         };
 
         let mut gpu_grid_resident = false;
+        let mut gpu_grid_resident_df = false;
         if let Some(ref gpu) = gpu_ctx {
             let x_bytes = (n_ao as u128) * (total_pts as u128) * 4;
             if x_bytes > 0 && x_bytes <= (2560u128 << 20) {
+                let want_df = x_bytes <= (256u128 << 20);
                 let mut flat_coords = Vec::with_capacity(total_pts * 3);
                 let mut x_f32 = vec![0.0f32; n_ao * total_pts];
+                let mut x_lo_f32 = if want_df { vec![0.0f32; n_ao * total_pts] } else { Vec::new() };
                 let mut pt_off = 0usize;
                 for batch in &batches {
                     let b_len = batch.coords.len();
@@ -2570,13 +2606,25 @@ impl CosxEngine {
                     for (local_i, &mu) in batch.ao_indices.iter().enumerate() {
                         let src = &batch.x_mat[local_i * b_len..(local_i + 1) * b_len];
                         let dst = &mut x_f32[mu * total_pts + pt_off..mu * total_pts + pt_off + b_len];
-                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                            *d = s as f32;
+                        if want_df {
+                            let dst_lo = &mut x_lo_f32[mu * total_pts + pt_off..mu * total_pts + pt_off + b_len];
+                            for ((d, d_lo), &s) in dst.iter_mut().zip(dst_lo.iter_mut()).zip(src.iter()) {
+                                let hi = s as f32;
+                                *d = hi;
+                                *d_lo = (s - hi as f64) as f32;
+                            }
+                        } else {
+                            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                                *d = s as f32;
+                            }
                         }
                     }
                     pt_off += b_len;
                 }
                 gpu_grid_resident = gpu.upload_grid_x(&flat_coords, &x_f32, total_pts);
+                if gpu_grid_resident && want_df {
+                    gpu_grid_resident_df = gpu.upload_grid_x_lo(&x_lo_f32, total_pts);
+                }
             }
         }
 
@@ -2605,6 +2653,7 @@ impl CosxEngine {
                 r_fit,
                 gpu_ctx,
                 gpu_grid_resident,
+                gpu_grid_resident_df,
                 gpu_kernel_invocations: AtomicUsize::new(0),
                 gpu_fallback_invocations: AtomicUsize::new(0),
             }),
@@ -3570,7 +3619,7 @@ impl CosxEngine {
             let n_spin = if p_eff_b.is_some() { 2 } else { 1 };
             let m_max = p_eff_a.iter().fold(0.0f64, |acc, &v| acc.max(v.abs())).max(p_eff_b.as_ref().map_or(0.0, |vb| vb.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()))));
             let try_gpu_res = self.inner.gpu_grid_resident
-                && (thresh >= 1e-10 || (thresh >= 5e-12 && m_max <= 0.15))
+                && (self.inner.gpu_grid_resident_df || thresh >= 1e-10 || (thresh >= 5e-12 && m_max <= 0.15))
                 && std::env::var_os("CALCHEM_COSX_NO_GPU_RESIDENT").is_none();
             if try_gpu_res {
                 let mut m_packed = Vec::with_capacity(n_spin * n * n);
@@ -3915,7 +3964,7 @@ impl CosxEngine {
             let n_spin = if p_eff_b.is_some() { 2 } else { 1 };
             let m_max = p_eff_a.iter().fold(0.0f64, |acc, &v| acc.max(v.abs())).max(p_eff_b.as_ref().map_or(0.0, |vb| vb.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()))));
             let try_gpu_res = self.inner.gpu_grid_resident
-                && (thresh >= 1e-10 || (thresh >= 5e-12 && m_max <= 0.15))
+                && (self.inner.gpu_grid_resident_df || thresh >= 1e-10 || m_max <= 0.15)
                 && std::env::var_os("CALCHEM_COSX_NO_GPU_RESIDENT").is_none();
             if try_gpu_res {
                 let mut m_packed = Vec::with_capacity(n_spin * n * n);
@@ -4876,6 +4925,71 @@ impl CosxEngine {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
+        let mut has_high_l_pairs = false;
+        let gpu_term_a_ctx: Option<GpuCosxGradTermACtx> = if gpu_ctx.is_some()
+            && !passes.is_empty()
+            && std::env::var_os("CALCHEM_COSX_GRAD_CPU_TERM_A").is_none()
+        {
+            let mut g_pairs = Vec::new();
+            let mut g_prims = Vec::new();
+            let mut g_da_hx = Vec::new();
+            let mut g_da_hy = Vec::new();
+            let mut g_da_hz = Vec::new();
+            for (pair_idx, sp) in self.inner.pairs.iter().enumerate() {
+                if sp.l_sum > 4 {
+                    has_high_l_pairs = true;
+                    continue;
+                }
+                let (ref da_tables_ref, ref q_grad_arr) = pair_da_and_bounds[pair_idx];
+                let p_start = g_prims.len() as i32;
+                let prim_slice = &self.inner.prims[sp.prim_start..sp.prim_start + sp.n_prims];
+                for (pr_i, pr) in prim_slice.iter().enumerate() {
+                    let da_off = if let Some(ref dt) = da_tables_ref {
+                        let off = g_da_hx.len() as u64;
+                        let d = &dt[pr_i];
+                        g_da_hx.extend_from_slice(&d.hx);
+                        g_da_hy.extend_from_slice(&d.hy);
+                        g_da_hz.extend_from_slice(&d.hz);
+                        off
+                    } else {
+                        u64::MAX
+                    };
+                    g_prims.push(CosxGradPrimGpu {
+                        gamma: pr.gamma,
+                        p: pr.p,
+                        prefac: pr.prefac,
+                        h_offset: pr.h_offset as u64,
+                        da_offset: da_off,
+                    });
+                }
+                let mut qg8 = [0.0f64; 8];
+                let copy_len = q_grad_arr.len().min(8);
+                qg8[..copy_len].copy_from_slice(&q_grad_arr[..copy_len]);
+                g_pairs.push(CosxGradPairGpu {
+                    pair_bound: sp.pair_bound,
+                    p_center: sp.p_center,
+                    p_radius: sp.p_radius,
+                    q_grad: qg8,
+                    atom_a: sp.atom_a as i32,
+                    atom_b: sp.atom_b as i32,
+                    ao_off_a: sp.ao_off_a as i32,
+                    ao_off_b: sp.ao_off_b as i32,
+                    na: sp.na as i32,
+                    nb: sp.nb as i32,
+                    l_sum: sp.l_sum as i32,
+                    prim_start: p_start,
+                    n_prims: sp.n_prims as i32,
+                    n_herm: sp.n_herm as i32,
+                    n_herm_g: n_hermite_terms(sp.l_sum + 1) as i32,
+                    _pad: 0,
+                });
+            }
+            GpuCosxGradTermACtx::upload(&g_pairs, &g_prims, &self.inner.h_coeff, &g_da_hx, &g_da_hy, &g_da_hz, n)
+        } else {
+            has_high_l_pairs = true;
+            None
+        };
+
         let max_pts_by_mem = if gpu_ctx.is_some() {
             ((64usize << 20) / (n * 16 + 24).max(1)).clamp(256, 8192)
         } else {
@@ -4897,12 +5011,14 @@ impl CosxEngine {
             let chunk_pt_base = batch_pt_base[start_b];
 
             let mut flat_coords: Vec<[f64; 3]> = Vec::new();
+            let mut flat_host_atoms: Vec<i32> = Vec::new();
             let mut batch_local_offsets = Vec::with_capacity(batch_slice.len());
             let mut cur_off = 0usize;
             for batch in batch_slice {
                 batch_local_offsets.push(cur_off);
                 if gpu_ctx.is_some() {
                     flat_coords.extend_from_slice(&batch.coords);
+                    flat_host_atoms.extend(batch.host_atoms.iter().map(|&a| a as i32));
                 }
                 cur_off += batch.coords.len();
             }
@@ -4921,6 +5037,7 @@ impl CosxEngine {
                 // (f_b, sh_fmax, sh_pt_fmax) per batch for active spins in this chunk
                 let mut f_spins: Vec<Option<Vec<(Vec<f64>, Vec<f64>, Vec<f64>)>>> =
                     Vec::with_capacity(n_spins);
+                let mut f_chunks_gpu: Vec<(f64, Vec<f64>, Vec<f64>)> = Vec::with_capacity(n_spins);
 
                 for s in 0..n_spins {
                     let t_fg0 = std::time::Instant::now();
@@ -4989,7 +5106,11 @@ impl CosxEngine {
                             .map(|row_slice| row_slice.iter().map(|v| v.abs()).fold(0.0f64, f64::max))
                             .collect();
                         let mut g_chunk = vec![0.0f64; n * chunk_pts];
-                        if gpu.contract_chunk(&flat_coords_f64, &f_chunk, &ao_max, &mut g_chunk, chunk_pts, omega, thresh) {
+                        let ok_chunk_gpu = gpu.contract_chunk(&flat_coords_f64, &f_chunk, &ao_max, &mut g_chunk, chunk_pts, omega, thresh);
+                        if gpu_term_a_ctx.is_some() {
+                            f_chunks_gpu.push((eta, f_chunk, ao_max));
+                        }
+                        if ok_chunk_gpu {
                             self.inner
                                 .gpu_kernel_invocations
                                 .fetch_add(1, Ordering::Relaxed);
@@ -5180,12 +5301,57 @@ impl CosxEngine {
                 let ta_blocks = std::sync::atomic::AtomicU64::new(0);
                 let ta_groups = std::sync::atomic::AtomicU64::new(0);
 
-                // Term A: batch-screened 3c1e potential derivative using contiguous batch_f_mats
-                let term_a_grad: Vec<[f64; 3]> = self
+                let mut gpu_term_a_ok = false;
+                if let Some(ref gctx) = gpu_term_a_ctx {
+                    if !f_chunks_gpu.is_empty() && f_chunks_gpu.len() <= 2 {
+                        let ns_act = f_chunks_gpu.len();
+                        let mut f_packed = Vec::with_capacity(ns_act * n * chunk_pts);
+                        let mut ao_max_act = vec![0.0f64; n];
+                        for (_, fc, am) in &f_chunks_gpu {
+                            f_packed.extend_from_slice(fc);
+                            for i in 0..n {
+                                if am[i] > ao_max_act[i] {
+                                    ao_max_act[i] = am[i];
+                                }
+                            }
+                        }
+                        let eta0 = f_chunks_gpu[0].0;
+                        let eta1 = if ns_act > 1 { f_chunks_gpu[1].0 } else { 0.0 };
+                        let mut grad_gpu_out = vec![0.0f64; n_atoms * 3];
+                        if gctx.run_chunk(
+                            &flat_coords_f64,
+                            &flat_host_atoms,
+                            &f_packed,
+                            &ao_max_act,
+                            eta0,
+                            eta1,
+                            ns_act,
+                            chunk_pts,
+                            n_atoms,
+                            omega,
+                            thresh,
+                            &mut grad_gpu_out,
+                        ) {
+                            self.inner.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
+                            for a in 0..n_atoms {
+                                for q in 0..3 {
+                                    grad_atoms[a][q] += grad_gpu_out[a * 3 + q];
+                                }
+                            }
+                            gpu_term_a_ok = true;
+                        }
+                    }
+                }
+
+                // Term A: batch-screened 3c1e potential derivative (CPU fallback / l_sum > 4 only)
+                let term_a_grad: Vec<[f64; 3]> = if gpu_term_a_ok && !has_high_l_pairs {
+                    vec![[0.0; 3]; n_atoms]
+                } else { self
                     .inner
                     .pairs
                     .par_iter()
                     .enumerate()
+                    .filter(|(_, sp)| !(gpu_term_a_ok && sp.l_sum <= 4))
                     .fold(
                         || {
                             (
@@ -5260,13 +5426,14 @@ impl CosxEngine {
                                     let fmax = &bf[local_b].1;
                                     sum_box += etas[s].abs() * mult_ab * fmax[sp.shell_a] * fmax[sp.shell_b];
                                 }
-                                if sum_box == 0.0 || sum_box * eff_grad_box < thresh || sum_box * sp.pair_bound < thresh {
+                                let thresh_ta = thresh * 0.01;
+                                if sum_box == 0.0 || sum_box * eff_grad_box < thresh_ta || sum_box * sp.pair_bound < thresh_ta {
                                     continue;
                                 }
 
                                 let b_len = batch.coords.len();
                                 let bound_pt = eff_grad_box.min(sp.pair_bound);
-                                let pt_thresh_eff = thresh / (bound_pt.max(1e-300) * mult_ab);
+                                let pt_thresh_eff = thresh_ta / (bound_pt.max(1e-300) * mult_ab);
                                 for g in 0..b_len {
                                     let h_atom = batch.host_atoms[g];
                                     if same_ab && sp.atom_a == h_atom {
@@ -5306,7 +5473,7 @@ impl CosxEngine {
                                         }
                                     }
                                     let max_d = d_row.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
-                                    if sp.pair_bound * max_d >= thresh && eff_grad_box * max_d >= thresh {
+                                    if sp.pair_bound * max_d >= thresh_ta && eff_grad_box * max_d >= thresh_ta {
                                         host_pts[h_atom].push(batch.coords[g]);
                                         host_d_act[h_atom].extend_from_slice(&d_row);
                                     }
@@ -5552,7 +5719,8 @@ impl CosxEngine {
                             }
                             a
                         },
-                    );
+                    )
+                };
                 for a in 0..n_atoms {
                     for q in 0..3 {
                         grad_atoms[a][q] += term_a_grad[a][q];

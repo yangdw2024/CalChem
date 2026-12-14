@@ -1103,6 +1103,8 @@ pub struct RksFockAccumulator {
     pending_tight_rebuild: bool,
     tight_base: f64,
     has_lindep: bool,
+    had_f32_inc: bool,
+    last_full_was_df: bool,
     coarse_base: f64,
 }
 
@@ -1123,6 +1125,8 @@ impl RksFockAccumulator {
             pending_tight_rebuild: false,
             tight_base,
             has_lindep: false,
+            had_f32_inc: false,
+            last_full_was_df: false,
             coarse_base,
         }
     }
@@ -1132,6 +1136,18 @@ impl RksFockAccumulator {
 
     pub fn in_tight_pass(&self) -> bool {
         self.pass == 1 && !self.pending_tight_rebuild
+    }
+
+    pub fn had_f32_inc(&self) -> bool {
+        self.had_f32_inc
+    }
+
+    pub fn is_clean_tight(&self) -> bool {
+        self.pass == 1
+            && !self.pending_tight_rebuild
+            && self.last_full_was_df
+            && !self.had_f32_inc
+            && self.cum_dp_rms < 1e-4
     }
 
     #[inline]
@@ -1158,7 +1174,15 @@ impl RksFockAccumulator {
         last_rms_d: f64,
         prev_diis_err: f64,
     ) -> &Matrix2D {
-        if self.pass == 0 && iter >= 2 && ((last_rms_d < 1.5e-4 && prev_diis_err < 3e-3) || (iter >= 8 && last_rms_d < 1e-3 && prev_diis_err < 1e-2)) {
+        let coarse_done = if self.has_lindep {
+            (last_rms_d < 1.5e-4 && prev_diis_err < 3e-3)
+                || (iter >= 11 && last_rms_d < 1.5e-3 && prev_diis_err < 3e-3)
+                || (iter >= 14 && last_rms_d < 1e-3 && prev_diis_err < 1e-2)
+        } else {
+            (last_rms_d < 1.5e-4 && prev_diis_err < 3e-3)
+                || (iter >= 8 && last_rms_d < 1e-3 && prev_diis_err < 1e-2)
+        };
+        if self.pass == 0 && iter >= 2 && coarse_done {
             self.pass = 1;
             self.pending_tight_rebuild = true;
         }
@@ -1186,17 +1210,24 @@ impl RksFockAccumulator {
                 sum_sq += d * d;
             }
             dp_rms = (sum_sq / ((n * n).max(1) as f64)).sqrt();
-            if dp_rms >= 0.01
-                || dp_max >= 0.15
+            let fp32_dp_floor_chk = if self.has_lindep { 1.5e-3 } else { 2e-6 };
+            if dp_rms >= 0.05
+                || (self.inc_steps > 0 && (dp_rms >= 0.015 || dp_max >= 0.30))
                 || self.cum_dp_rms + dp_rms >= 0.05
-                || self.cum_dp_max + dp_max >= 0.25
-                || self.inc_steps >= 8
+                || self.cum_dp_max + dp_max >= 0.45
+                || self.inc_steps >= 20
+                || (self.pass == 1 && self.had_f32_inc && dp_max < fp32_dp_floor_chk)
             {
                 force_full = true;
             }
         }
 
         let use_coarse_cosx = self.pass == 0;
+        let full_k_thresh = if self.pass == 1 && ((iter == 1 && last_rms_d == 0.0 && prev_diis_err == 0.0) || self.has_lindep) {
+            base_thresh.min(5e-13)
+        } else {
+            base_thresh
+        };
         if force_full {
             match builder {
                 RksFockBuilder::DensityFitting(rij, _, _) => {
@@ -1206,7 +1237,7 @@ impl RksFockAccumulator {
                         p,
                         exx,
                         range_sep,
-                        base_thresh,
+                        full_k_thresh,
                         use_coarse_cosx,
                     ) {
                         self.k_df_cur = k_w;
@@ -1233,6 +1264,8 @@ impl RksFockAccumulator {
             self.cum_dp_rms = 0.0;
             self.cum_dp_max = 0.0;
             self.inc_steps = 0;
+            self.had_f32_inc = false;
+            self.last_full_was_df = self.pass == 1 && full_k_thresh < 5e-12;
             self.pending_tight_rebuild = false;
         } else if dp_max > 0.0 {
             let inc_thresh = if self.pass == 1 {
@@ -1253,7 +1286,13 @@ impl RksFockAccumulator {
                     };
                     let k_thresh = if cosx_opt.is_some() {
                         if self.pass == 1 {
-                            let fp32_dp_floor = if self.has_lindep { 5e-4 } else { 2e-6 }; if dp_max >= fp32_dp_floor { (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(5e-12) } else { (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(2e-14) }
+                            let fp32_dp_floor = if self.has_lindep { 1.5e-3 } else { 2e-6 };
+                            if dp_max >= fp32_dp_floor {
+                                self.had_f32_inc = true;
+                                (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(5e-12)
+                            } else {
+                                (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(5e-13)
+                            }
                         } else {
                             (base_thresh * dp_max.sqrt().min(1.0).max(1e-1)).max(1e-10)
                         }
@@ -1409,7 +1448,7 @@ impl UksFockAccumulator {
                 || dp_max >= 0.15
                 || self.cum_dp_rms + dp_rms >= 0.05
                 || self.cum_dp_max + dp_max >= 0.25
-                || self.inc_steps >= 8
+                || self.inc_steps >= 20
             {
                 force_full = true;
             }

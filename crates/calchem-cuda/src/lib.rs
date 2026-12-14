@@ -146,6 +146,37 @@ pub struct CosxPrimPairGpu {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct CosxGradPairGpu {
+    pub pair_bound: f64,
+    pub p_center: [f64; 3],
+    pub p_radius: f64,
+    pub q_grad: [f64; 8],
+    pub atom_a: i32,
+    pub atom_b: i32,
+    pub ao_off_a: i32,
+    pub ao_off_b: i32,
+    pub na: i32,
+    pub nb: i32,
+    pub l_sum: i32,
+    pub prim_start: i32,
+    pub n_prims: i32,
+    pub n_herm: i32,
+    pub n_herm_g: i32,
+    pub _pad: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CosxGradPrimGpu {
+    pub gamma: f64,
+    pub p: [f64; 3],
+    pub prefac: f64,
+    pub h_offset: u64,
+    pub da_offset: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct Grad3cShellPairGpu {
     pub q_ij: f64,
     pub ab_vec: [f64; 3],
@@ -573,6 +604,42 @@ extern "C" {
         h_x_f32: *const f32,
         total_pts: i32,
         n_ao: i32,
+    ) -> i32;
+    fn calchem_cuda_cosx_upload_grid_x_lo(
+        cosx_id: u64,
+        h_x_lo_f32: *const f32,
+        total_pts: i32,
+        n_ao: i32,
+    ) -> i32;
+    fn calchem_cuda_cosx_grad_term_a_create(
+        h_pairs: *const CosxGradPairGpu,
+        n_pairs: i32,
+        h_prims: *const CosxGradPrimGpu,
+        n_prims: i32,
+        h_hcoeff: *const f64,
+        n_hcoeff: usize,
+        h_da_hx: *const f64,
+        h_da_hy: *const f64,
+        h_da_hz: *const f64,
+        n_da: usize,
+        n_ao: i32,
+    ) -> u64;
+    fn calchem_cuda_cosx_grad_term_a_free(id: u64);
+    fn calchem_cuda_cosx_grad_term_a_run(
+        id: u64,
+        h_coords: *const f64,
+        h_host_atoms: *const i32,
+        h_f_spins: *const f64,
+        h_ao_max: *const f64,
+        eta0: f64,
+        eta1: f64,
+        n_spins: i32,
+        n_pts: i32,
+        n_atoms: i32,
+        omega: f64,
+        has_omega: i32,
+        thresh: f64,
+        h_grad_out: *mut f64,
     ) -> i32;
     fn calchem_cuda_cosx_build_k_batch(
         cosx_id: u64,
@@ -1752,6 +1819,34 @@ impl GpuCosxContext {
         }
     }
 
+    /// Uploads low-order FP32 residual `X_lo = (f32)(X_f64 - (f64)X_f32)` to enable
+    /// 48-bit double-float GPU-resident COSX GEMMs at FP32 throughput.
+    pub fn upload_grid_x_lo(&self, x_lo_f32: &[f32], total_pts: usize) -> bool {
+        if total_pts == 0 || total_pts > i32::MAX as usize {
+            return false;
+        }
+        let Some(x_len) = self.n_ao.checked_mul(total_pts) else {
+            return false;
+        };
+        if x_lo_f32.len() != x_len {
+            return false;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_cosx_upload_grid_x_lo(
+                self.cosx_id,
+                x_lo_f32.as_ptr(),
+                total_pts as i32,
+                self.n_ao as i32,
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (x_lo_f32, total_pts);
+            false
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn contract_chunk_rsh(
         &self,
@@ -2735,5 +2830,124 @@ pub fn cuda_grad4c_contract(
     {
         let _ = (do_coul, exx, omega_val, has_omega, thresh, n_atoms);
         false
+    }
+}
+
+
+/// Transient GPU context holding shell-pair derivative Hermite tables for COSX gradient Term A.
+pub struct GpuCosxGradTermACtx {
+    id: u64,
+    n_ao: usize,
+}
+
+impl GpuCosxGradTermACtx {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload(
+        pairs: &[CosxGradPairGpu],
+        prims: &[CosxGradPrimGpu],
+        h_coeff: &[f64],
+        da_hx: &[f64],
+        da_hy: &[f64],
+        da_hz: &[f64],
+        n_ao: usize,
+    ) -> Option<Self> {
+        if pairs.is_empty() || prims.is_empty() || h_coeff.is_empty() || n_ao == 0 {
+            return None;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            let n_da = da_hx.len();
+            let id = calchem_cuda_cosx_grad_term_a_create(
+                pairs.as_ptr(),
+                pairs.len() as i32,
+                prims.as_ptr(),
+                prims.len() as i32,
+                h_coeff.as_ptr(),
+                h_coeff.len(),
+                if n_da > 0 { da_hx.as_ptr() } else { std::ptr::null() },
+                if n_da > 0 { da_hy.as_ptr() } else { std::ptr::null() },
+                if n_da > 0 { da_hz.as_ptr() } else { std::ptr::null() },
+                n_da,
+                n_ao as i32,
+            );
+            if id != 0 {
+                Some(Self { id, n_ao })
+            } else {
+                None
+            }
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (pairs, prims, h_coeff, da_hx, da_hy, da_hz, n_ao);
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chunk(
+        &self,
+        coords: &[f64],
+        host_atoms: &[i32],
+        f_spins: &[f64],
+        ao_max: &[f64],
+        eta0: f64,
+        eta1: f64,
+        n_spins: usize,
+        n_pts: usize,
+        n_atoms: usize,
+        omega: Option<f64>,
+        thresh: f64,
+        grad_out: &mut [f64],
+    ) -> bool {
+        if n_pts == 0 || n_atoms == 0 || n_spins == 0 || n_spins > 2 {
+            return false;
+        }
+        if coords.len() != n_pts * 3
+            || host_atoms.len() != n_pts
+            || f_spins.len() != n_spins * self.n_ao * n_pts
+            || ao_max.len() != self.n_ao
+            || grad_out.len() != n_atoms * 3
+        {
+            return false;
+        }
+        let (has_omega, omega_val) = match omega {
+            Some(w) if w.abs() > 1e-12 => (1i32, w),
+            _ => (0i32, 0.0f64),
+        };
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_cosx_grad_term_a_run(
+                self.id,
+                coords.as_ptr(),
+                host_atoms.as_ptr(),
+                f_spins.as_ptr(),
+                ao_max.as_ptr(),
+                eta0,
+                eta1,
+                n_spins as i32,
+                n_pts as i32,
+                n_atoms as i32,
+                omega_val,
+                has_omega,
+                thresh,
+                grad_out.as_mut_ptr(),
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (coords, host_atoms, f_spins, ao_max, eta0, eta1, n_spins, n_pts, n_atoms, omega_val, has_omega, thresh, grad_out);
+            false
+        }
+    }
+}
+
+impl Drop for GpuCosxGradTermACtx {
+    fn drop(&mut self) {
+        #[cfg(not(no_cuda))]
+        unsafe {
+            if self.id != 0 {
+                calchem_cuda_cosx_grad_term_a_free(self.id);
+            }
+        }
     }
 }

@@ -1102,14 +1102,21 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
     // 1 clean full tight_base rebuild at the converged density `p`, with commutator/density verification.
     let fp_density_tol = scf_opts.conv_density;
     let fp_comm_tol = (scf_opts.conv_density * 100.0).max(1e-6);
-    let build_rks_scrf_fock = |p_cur: &Matrix2D| -> Result<(Vec<f64>, Matrix2D, f64, f64), CalcError> {
+    let mut build_rks_scrf_fock = |p_cur: &Matrix2D, force_full: bool| -> Result<(Vec<f64>, Matrix2D, f64, f64), CalcError> {
         let (e_solv_elec, v_rf, q) = rf.reaction_field(p_cur)?;
-        let g_2e = fock_builder.build_2e_with_thresh(
+        if force_full {
+            acc.request_tight_pass();
+        }
+        let g_2e = acc.update(
+            &fock_builder,
             basis,
             p_cur,
             xc.exact_exchange_fraction(),
             xc.range_separated_params(),
-            acc.tight_base(),
+            if force_full { 1 } else { 2 },
+            use_direct,
+            0.0,
+            0.0,
         );
         let (e_xc, v_xc) = vxc_engine.evaluate_with_precision(basis, grid, xc, p_cur, true);
         let mut f = Matrix2D::zeros(n, n);
@@ -1125,7 +1132,7 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
         calchem_scf::scf_commutator(f_cur, p_cur, &s, &x, &xt)
     };
 
-    let (mut q_converged, mut final_fock, mut e_final, mut e_solv_elec_final) = build_rks_scrf_fock(&p)?;
+    let (mut q_converged, mut final_fock, mut e_final, mut e_solv_elec_final) = build_rks_scrf_fock(&p, true)?;
     let comm_0 = comm_mat(&final_fock, &p);
     let comm_norm_0 = frobenius_norm(&comm_0);
     let (mut final_evals, mut final_coeffs, p_cand) = diagonalize_fock_rhf(&final_fock, &x, &xt, n_occ)?;
@@ -1137,7 +1144,7 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
                 .map_err(|e| CalcError::Internal(format!("SCRF DIIS disk spill I/O error: {e}")))?;
         }
         p = p_cand;
-        let (q1, f1, e1, es1) = build_rks_scrf_fock(&p)?;
+        let (q1, f1, e1, es1) = build_rks_scrf_fock(&p, false)?;
         q_converged = q1;
         final_fock = f1;
         e_final = e1;
@@ -1171,7 +1178,7 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
             p = p_new;
             final_evals = e_new;
             final_coeffs = c_new;
-            let (qn, fn_mat, en, esn) = build_rks_scrf_fock(&p)?;
+            let (qn, fn_mat, en, esn) = build_rks_scrf_fock(&p, false)?;
             q_converged = qn;
             final_fock = fn_mat;
             e_final = en;
@@ -1183,7 +1190,7 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
                     final_evals = ee;
                     final_coeffs = ce;
                     p = pe;
-                    let (qe, fe, e_ex, ese) = build_rks_scrf_fock(&p)?;
+                    let (qe, fe, e_ex, ese) = build_rks_scrf_fock(&p, false)?;
                     q_converged = qe;
                     final_fock = fe;
                     e_final = e_ex;

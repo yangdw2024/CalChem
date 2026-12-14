@@ -323,10 +323,9 @@ pub fn build_cosx_stages_if_needed(
     if !need_exx {
         return Ok(None);
     }
-    let build_level = |level: CosxGridLevel| -> Arc<calchem_int::CosxEngine> {
+    let build_pts = |level: CosxGridLevel| -> Vec<calchem_int::CosxGridPoint> {
         let grid = calchem_dft::MolecularGrid::build_cosx(mol, basis, level);
-        let pts: Vec<calchem_int::CosxGridPoint> = grid
-            .points
+        grid.points
             .iter()
             .map(|gp| calchem_int::CosxGridPoint {
                 coords: gp.coords,
@@ -334,14 +333,15 @@ pub fn build_cosx_stages_if_needed(
                 raw_weight: gp.raw_weight,
                 host_atom: gp.host_atom,
             })
-            .collect();
-        Arc::new(calchem_int::CosxEngine::new(basis, &pts, opts.use_gpu))
+            .collect()
     };
-    let target = build_level(opts.cosx_grid);
+    let target_pts = build_pts(opts.cosx_grid);
+    let target = Arc::new(calchem_int::CosxEngine::new(basis, &target_pts, opts.use_gpu));
     let coarse = if opts.cosx_grid != CosxGridLevel::Coarse
         && std::env::var_os("CALCHEM_NO_MULTIGRID").is_none()
     {
-        Some(build_level(CosxGridLevel::Coarse))
+        let coarse_pts = build_pts(CosxGridLevel::Coarse);
+        Some(Arc::new(target.with_shared_pairs(basis, &coarse_pts, opts.use_gpu)))
     } else {
         None
     };

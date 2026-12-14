@@ -20,7 +20,6 @@ fn diagonalize_fock_with_shift(
     cp_prev: Option<&Matrix2D>,
     level_shift: f64,
 ) -> Result<(Vec<f64>, Matrix2D, Matrix2D, Matrix2D), CalcError> {
-    let n = fock.rows;
     let mut fp = matmul(&matmul(xt, fock), x);
     let n_mo = fp.rows;
     if level_shift > 0.0 {
@@ -45,22 +44,8 @@ fn diagonalize_fock_with_shift(
     }
     let (eps, cp) = eigh_sym(&fp, 100, 1e-14)?;
     let c = matmul(x, &cp);
-    let c_cols = c.cols;
     // Compute P = 2 * C_occ * C_occ^T
-    let mut p = Matrix2D::zeros(n, n);
-    for mu in 0..n {
-        let c_mu = &c.data[mu * c_cols..mu * c_cols + n_occ];
-        for nu in 0..=mu {
-            let c_nu = &c.data[nu * c_cols..nu * c_cols + n_occ];
-            let mut sum = 0.0;
-            for m in 0..n_occ {
-                sum += c_mu[m] * c_nu[m];
-            }
-            let val = 2.0 * sum;
-            p.data[mu * n + nu] = val;
-            p.data[nu * n + mu] = val;
-        }
-    }
+    let p = calchem_tensor::occ_density_matrix(&c, n_occ, 2.0);
     Ok((eps, c, p, cp))
 }
 
@@ -252,6 +237,7 @@ pub fn rks_with_grid_and_guess_with_engines(
         used_iter = iter;
 
         let was_coarse = !acc.in_tight_pass();
+        let was_had_f32 = acc.had_f32_inc();
         f = Matrix2D::zeros(n, n);
         let mut e_1e_2e = 0.0;
         let t_2e0 = Instant::now();
@@ -275,7 +261,8 @@ pub fn rks_with_grid_and_guess_with_engines(
         d_2e += t_2e0.elapsed();
 
         let in_tight_now = acc.in_tight_pass();
-        if was_coarse && in_tight_now && (coarse_mg.is_some() || opts.use_cosx) {
+        let df_reset_now = was_had_f32 && !acc.had_f32_inc() && acc.is_clean_tight();
+        if (was_coarse && in_tight_now && (coarse_mg.is_some() || opts.use_cosx)) || df_reset_now {
             diis = DiisState::from_scf_options(opts);
             diis_pushed = 0;
         }
@@ -288,7 +275,7 @@ pub fn rks_with_grid_and_guess_with_engines(
                 vxc_engine.evaluate_with_precision(basis, grid, xc, &p, false)
             }
         } else {
-            let use_fp64_vxc = prev_diis_err < 5e-4 || last_rms_d < 5e-5;
+            let use_fp64_vxc = if lindep_dropped_modes > 0 { (acc.is_clean_tight() && prev_diis_err < 1e-3) || prev_diis_err < 1e-4 || last_rms_d < 2e-5 } else { prev_diis_err < 8e-5 || last_rms_d < 1e-5 };
             vxc_engine.evaluate_with_precision(basis, grid, xc, &p, use_fp64_vxc)
         };
         d_vxc += t_vx0.elapsed();
@@ -372,8 +359,14 @@ pub fn rks_with_grid_and_guess_with_engines(
         let d_plateau = (opts.conv_density * 0.5)
             .max(1e-10)
             .min(opts.conv_density.max(1e-8));
-        let tight_plateau =
-            iter > 8 && delta_e < e_plateau && rms_d < d_plateau && diis_err < grad_tol;
+        let lindep_plateau = lindep_dropped_modes > 0
+            && acc.is_clean_tight()
+            && delta_e < e_plateau
+            && rms_d < (opts.conv_density * 10.0).max(1e-7)
+            && diis_err < grad_tol;
+        let tight_plateau = iter > 8
+            && ((delta_e < e_plateau && rms_d < d_plateau && diis_err < grad_tol)
+                || lindep_plateau);
         let criteria_met = iter > 1
             && ((delta_e < opts.conv_energy && rms_d < opts.conv_density && diis_err < grad_tol)
                 || tight_plateau);
@@ -400,6 +393,7 @@ pub fn rks_with_grid_and_guess_with_engines(
     let t_pol0 = Instant::now();
     let exx_frac = xc.exact_exchange_fraction();
     let range_sep = xc.range_separated_params();
+    let need_full_polish = !acc.is_clean_tight();
     let mut rebuild_with_acc = |p_cur: &Matrix2D, force_full: bool| -> (Matrix2D, f64) {
         if force_full {
             acc.request_tight_pass();
@@ -427,7 +421,7 @@ pub fn rks_with_grid_and_guess_with_engines(
         }
         (f_mat, e_1e_2e + e_xc)
     };
-    let (mut final_f, mut e_elec_final) = rebuild_with_acc(&p, true);
+    let (mut final_f, mut e_elec_final) = rebuild_with_acc(&p, need_full_polish);
     let mut final_p = p.clone();
     let fp_density_tol = opts.conv_density;
     let comm_scale = ((n as f64) / 25.0).sqrt().max(1.0);
