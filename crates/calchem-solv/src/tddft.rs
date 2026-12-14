@@ -135,15 +135,36 @@ pub struct SolvatedTddftResult {
     pub tddft: TddftResult,
 }
 
-/// Executes closed-shell SCRF ground state followed by LR-PCM/SMD linear-response TD-DFT / TDA.
-pub fn run_scrf_tddft(
+/// Builds a standalone linear-response reaction-field kernel (`LrPcmKernel`) for the requested
+/// dielectric response regime (`Equilibrium` uses $\varepsilon_0$; `NonEquilibrium` uses $n^2$).
+pub fn build_lr_pcm_kernel(
+    mol: &Molecule,
+    basis: &BasisSet,
+    solv_opts: &SolvationOptions,
+    response_mode: SolvationResponseMode,
+) -> Result<(LrPcmKernel, f64), CalcError> {
+    solv_opts.model.validate_native()?;
+    let rf = ReactionFieldSolver::build(mol, basis, solv_opts)?;
+    rf.into_lr_pcm_kernel(solv_opts, response_mode)
+}
+
+/// Executes closed-shell SCRF ground state followed by LR-PCM/SMD linear-response TD-DFT / TDA,
+/// also returning the SCF reusable engines and optional DFT quadrature grid for excited-state gradients.
+pub fn run_scrf_tddft_with_engines(
     mol: &Molecule,
     basis: &BasisSet,
     xc: Option<XcFunctional>,
     solv_opts: &SolvationOptions,
     td_opts: &TddftOptions,
     response_mode: SolvationResponseMode,
-) -> Result<SolvatedTddftResult, CalcError> {
+) -> Result<
+    (
+        SolvatedTddftResult,
+        calchem_scf::ScfReusableEngines,
+        Option<MolecularGrid>,
+    ),
+    CalcError,
+> {
     solv_opts.model.validate_native()?;
     if td_opts.n_states == 0 {
         return Err(CalcError::InvalidMolecule(
@@ -197,7 +218,7 @@ pub fn run_scrf_tddft(
         Some(&scf_engines),
     )?;
 
-    Ok(SolvatedTddftResult {
+    let out = SolvatedTddftResult {
         solvated_energy_hartree: scrf_res.solvated_energy,
         electrostatic_interaction_kcal_mol: scrf_res.delta_g_elec_kcal_mol,
         cds_kcal_mol: scrf_res.delta_g_cds_kcal_mol,
@@ -209,5 +230,18 @@ pub fn run_scrf_tddft(
         response_mode,
         response_epsilon,
         tddft,
-    })
+    };
+    Ok((out, scf_engines, grid_opt.map(|(_, g)| g)))
+}
+
+/// Executes closed-shell SCRF ground state followed by LR-PCM/SMD linear-response TD-DFT / TDA.
+pub fn run_scrf_tddft(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: Option<XcFunctional>,
+    solv_opts: &SolvationOptions,
+    td_opts: &TddftOptions,
+    response_mode: SolvationResponseMode,
+) -> Result<SolvatedTddftResult, CalcError> {
+    run_scrf_tddft_with_engines(mol, basis, xc, solv_opts, td_opts, response_mode).map(|(r, _, _)| r)
 }

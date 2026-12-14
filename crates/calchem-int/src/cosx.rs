@@ -4634,8 +4634,38 @@ impl CosxEngine {
         lr_omega: Option<f64>,
         thresh: f64,
     ) -> CosxGradientTerms {
+        let is_anti = vec![false; spin_densities.len()];
+        self.compute_exchange_gradient_general(
+            basis,
+            n_atoms,
+            spin_densities,
+            &is_anti,
+            std_etas,
+            lr_etas,
+            lr_omega,
+            thresh,
+        )
+    }
+
+    /// Computes exact 4-term variational analytical nuclear gradient components for COSX exchange
+    /// supporting both symmetric (is_anti[s] == false) and antisymmetric (is_anti[s] == true)
+    /// density matrices:
+    /// \ = \sum_{\text{pass}} \sum_s \eta_s^{\text{pass}} \operatorname{Tr}(P_s^T K^{\text{COSX}}[P_s])\$.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_exchange_gradient_general(
+        &self,
+        basis: &BasisSet,
+        n_atoms: usize,
+        spin_densities: &[&[f64]],
+        is_anti: &[bool],
+        std_etas: &[f64],
+        lr_etas: &[f64],
+        lr_omega: Option<f64>,
+        thresh: f64,
+    ) -> CosxGradientTerms {
         let n = self.inner.n_ao;
         let n_spins = spin_densities.len();
+        assert_eq!(is_anti.len(), n_spins);
         assert_eq!(std_etas.len(), n_spins);
         assert_eq!(lr_etas.len(), n_spins);
 
@@ -5282,10 +5312,10 @@ impl CosxEngine {
                         }
                     }
 
-                    // r_bar += (2.0 * eta) * (P_s * K_hat_s)
+                    // r_bar += (2.0 * eta) * (P_s^T * K_hat_s); for antisymmetric P_s, P_s^T = -P_s.
                     let mut p_khat = vec![0.0f64; n * n];
                     gemm_nn_into(n, n, n, spin_densities[s], &k_hat_s, &mut p_khat);
-                    let two_eta = 2.0 * eta;
+                    let two_eta = if is_anti[s] { -2.0 * eta } else { 2.0 * eta };
                     for (rb, &pk) in r_bar.iter_mut().zip(p_khat.iter()) {
                         *rb += two_eta * pk;
                     }

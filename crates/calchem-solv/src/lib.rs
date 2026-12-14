@@ -21,8 +21,8 @@ pub use cavity::{
     CavityRadiiMode, MolecularCavity, Tessera,
 };
 pub use gradient::{
-    compute_pcm_gradient_analytic, compute_pcm_gradient_fd, pcm_energy_for_density,
-    run_pcm_gradient,
+    compute_pcm_electronic_quadratic_gradient, compute_pcm_gradient_analytic,
+    compute_pcm_gradient_fd, pcm_energy_for_density, run_pcm_gradient,
 };
 pub use matrix::BoundaryMatrix;
 pub use potential::CavityPotentialEngine;
@@ -33,4 +33,7 @@ pub use scrf::{
 };
 pub use smd::compute_smd_cds_energy;
 pub use solvent::{SmdDescriptors, Solvent, SolventModel};
-pub use tddft::{run_scrf_tddft, LrPcmKernel, SolvatedTddftResult, SolvationResponseMode};
+pub use tddft::{
+    build_lr_pcm_kernel, run_scrf_tddft, run_scrf_tddft_with_engines, LrPcmKernel,
+    SolvatedTddftResult, SolvationResponseMode,
+};

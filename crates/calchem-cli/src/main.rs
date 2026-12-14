@@ -55,9 +55,11 @@ struct CliArgs {
     solvent: Option<String>,
     cav_radii: Option<String>,
     solv_eq: bool,
+    solv_neq: bool,
     dispersion: Option<String>,
     tda: bool,
     spin: SpinManifold,
+    root: Option<usize>,
     threads: Option<usize>,
     freq_step: f64,
     freq_jobs: usize,
@@ -103,8 +105,10 @@ fn print_usage() {
          \t--solvent <name>                     Solvent name (e.g. water, chloroform)\n\
          \t--cav-radii <uff|bondi|smd>          Cavity radii set (default: uff alpha=1.10 for IEF-PCM/C-PCM, smd for SMD)\n\
          \t--solv-eq                            Use equilibrium (eps_0) instead of optical (n^2) dielectric for solvated TD-DFT\n\
+         \t--solv-neq                           Use optical (n^2) non-equilibrium dielectric for solvated excited-state grad/opt\n\
          \t--disp <d3bj>                        Grimme D3(BJ) dispersion correction\n\
          \t--nstates <uint>                     Excited states count for TD-DFT (default: 3)\n\
+         \t--root <uint>                        1-based singlet excited-state root for --task grad / --task opt (e.g. 1 for S1)\n\
          \t--opt-max-cycles <uint>              Max geometry optimization steps (default: 50)\n\n\
          --aux-basis <auto-jfit|def2-jfit-f> (Cartesian auxiliary shells through f)\n\
          --threads N  --td-mode <tda|lr>  --spin <singlet|triplet|both>\n\
@@ -175,9 +179,13 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut solvent = None;
     let mut cav_radii = None;
     let mut solv_eq = false;
+    let mut solv_neq = false;
     let mut dispersion = None;
     let mut tda = true;
     let mut spin = SpinManifold::Singlet;
+    let mut root: Option<usize> = None;
+    let mut nstates_set = false;
+    let mut spin_set = false;
     let mut threads = None;
     let mut freq_step = 0.001;
     let mut freq_jobs = 1;
@@ -332,6 +340,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 cav_radii = Some(v);
             }
             "--solv-eq" => solv_eq = true,
+            "--solv-neq" => solv_neq = true,
             "--disp" => dispersion = Some(next_val(&mut i, "--disp")?.to_ascii_lowercase()),
             "--td-mode" => {
                 td_set = true;
@@ -344,7 +353,12 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--spin" => {
                 td_set = true;
+                spin_set = true;
                 spin = SpinManifold::from_name(&next_val(&mut i, arg)?).map_err(|e| e.to_string())?;
+            }
+            "--root" => {
+                let v = next_val(&mut i, "--root")?;
+                root = Some(positive_count(&v, "--root")?);
             }
             "--threads" => threads = Some(positive_count(&next_val(&mut i, arg)?, arg)?),
             "--freq-jobs" => {
@@ -379,6 +393,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--resume" => resume = Some(next_val(&mut i, arg)?),
             "--nstates" => {
                 td_set = true;
+                nstates_set = true;
                 let v = next_val(&mut i, "--nstates")?;
                 nstates = positive_count(&v, "--nstates")?;
             }
@@ -416,6 +431,12 @@ fn parse_args() -> Result<CliArgs, String> {
     if solv_eq && solv_model.is_none() {
         return Err("--solv-eq requires --solv".into());
     }
+    if solv_neq && solv_model.is_none() {
+        return Err("--solv-neq requires --solv".into());
+    }
+    if solv_eq && solv_neq {
+        return Err("--solv-eq and --solv-neq cannot be combined".into());
+    }
     if cav_radii.is_some() && solv_model.is_none() {
         return Err("--cav-radii requires --solv".into());
     }
@@ -424,8 +445,36 @@ fn parse_args() -> Result<CliArgs, String> {
     {
         return Err("--solv smd requires SMD intrinsic radii (--cav-radii smd)".into());
     }
-    if solv_eq && task != Task::TdDft {
-        return Err("--solv-eq is only supported with --task tddft".into());
+    if let Some(r) = root {
+        if !matches!(task, Task::Gradient | Task::Opt) {
+            return Err("--root is only supported with --task grad or --task opt".into());
+        }
+        if matches!(method, Method::Uhf | Method::Uks) {
+            return Err(
+                "Excited-state --root gradient/optimization requires a closed-shell restricted reference (rhf/rks)"
+                    .into(),
+            );
+        }
+        if spin_set && spin != SpinManifold::Singlet {
+            return Err(
+                "Analytical excited-state --root gradients currently support --spin singlet only"
+                    .into(),
+            );
+        }
+        if nstates_set && r > nstates {
+            return Err(format!(
+                "--root {r} cannot exceed --nstates {nstates}"
+            ));
+        }
+        if !nstates_set && r > nstates {
+            nstates = r + 2;
+        }
+    }
+    if solv_eq && task != Task::TdDft && root.is_none() {
+        return Err("--solv-eq is only supported with --task tddft or excited-state --root grad/opt".into());
+    }
+    if solv_neq && root.is_none() {
+        return Err("--solv-neq is only supported with excited-state --root grad/opt".into());
     }
     if write_fchk.is_some() && task == Task::Freq {
         return Err("--write-fchk is supported for energy, grad, opt, and tddft tasks".into());
@@ -433,8 +482,8 @@ fn parse_args() -> Result<CliArgs, String> {
     if matches!(method, Method::Rhf | Method::Uhf) && (xc_set || grid_set) {
         return Err("--xc/--grid cannot be used with Hartree-Fock methods (rhf/uhf)".into());
     }
-    if task != Task::TdDft && td_set {
-        return Err("--td-mode/--spin/--nstates require --task tddft".into());
+    if task != Task::TdDft && td_set && root.is_none() {
+        return Err("--td-mode/--spin/--nstates require --task tddft (or --root with --task grad/opt)".into());
     }
     if task != Task::Freq && freq_set {
         return Err("--freq-step/--freq-jobs require --task freq".into());
@@ -465,8 +514,9 @@ fn parse_args() -> Result<CliArgs, String> {
         solvent,
         cav_radii,
         solv_eq,
+        solv_neq,
         dispersion,
-        tda, spin, threads, freq_step, freq_jobs, optimizer, checkpoint, resume,
+        tda, spin, root, threads, freq_step, freq_jobs, optimizer, checkpoint, resume,
         nstates,
         opt_max_cycles,
         json,
@@ -786,7 +836,7 @@ fn build_solvation_options(
     solvent: calchem_solv::Solvent,
     cav_radii: Option<&str>,
 ) -> calchem_solv::SolvationOptions {
-    let cavity_opts = match model {
+    let mut cavity_opts = match model {
         calchem_solv::SolventModel::Smd => calchem_solv::CavityOptions::default(),
         _ => match cav_radii {
             None | Some("uff") => calchem_solv::CavityOptions::uff_default(),
@@ -801,6 +851,7 @@ fn build_solvation_options(
             _ => calchem_solv::CavityOptions::uff_default(),
         },
     };
+    cavity_opts.lebedev_order = calchem_solv::CavityLebedevOrder::N110;
     calchem_solv::SolvationOptions {
         solvent,
         model,
@@ -945,6 +996,12 @@ fn run() -> Result<(), String> {
     if cli.task == Task::TdDft && matches!(cli.method, Method::Uhf | Method::Uks) {
         return Err("TD response requires a closed-shell restricted reference".into());
     }
+    if cli.root.is_some() && mol.multiplicity != 1 {
+        return Err(format!(
+            "Analytical excited-state --root requires a closed-shell singlet molecule (got multiplicity={})",
+            mol.multiplicity
+        ));
+    }
     let mut scf_time = std::time::Duration::ZERO;
     let scf;
     let mut task_converged = true;
@@ -967,6 +1024,258 @@ fn run() -> Result<(), String> {
     let final_energy;
     let e_disp;
     match cli.task {
+        Task::Gradient if cli.root.is_some() && solv.is_some() => {
+            let root = cli.root.expect("root checked");
+            let (Some(model), Some((name, solvent))) = (solv, resolved_solvent) else {
+                unreachable!("solv.is_some() guarantees resolved_solvent");
+            };
+            let mut solv_opts = build_solvation_options(model, solvent, cli.cav_radii.as_deref());
+            solv_opts.cavity_opts.lebedev_order = calchem_solv::CavityLebedevOrder::N110;
+            let response_mode = if cli.solv_neq {
+                calchem_solv::SolvationResponseMode::NonEquilibrium
+            } else {
+                calchem_solv::SolvationResponseMode::Equilibrium
+            };
+            let mut grad_scf_opts = opts.clone();
+            if !cli.conv_energy_set {
+                grad_scf_opts.conv_energy = grad_scf_opts.conv_energy.min(1e-11);
+            }
+            if !cli.conv_density_set {
+                grad_scf_opts.conv_density = grad_scf_opts.conv_density.min(1e-9);
+            }
+            let td_opts = calchem_tddft::TddftOptions {
+                n_states: cli.nstates.max(root),
+                tda: cli.tda,
+                manifold: SpinManifold::Singlet,
+                grid_level,
+                max_iter: 120,
+                conv_tol: if opts.use_gpu { 1e-7 } else { 1e-8 },
+                force_davidson: false,
+                scf_options: grad_scf_opts,
+            };
+            let start = Instant::now();
+            let (res, engines, grid_opt) = calchem_solv::run_scrf_tddft_with_engines(
+                &mol,
+                &basis,
+                is_dft.then_some(xc),
+                &solv_opts,
+                &td_opts,
+                response_mode,
+            )
+            .map_err(|e| e.to_string())?;
+            scf_time = start.elapsed();
+            scf = (&res.wavefunction).into();
+            task_converged = res.converged;
+            if cli.write_fchk.is_some() {
+                fchk_payload = Some((
+                    mol.clone(),
+                    basis.clone(),
+                    OwnedFchkWfn::Restricted(res.wavefunction.clone()),
+                ));
+            }
+            let xc_grid_ref = match (is_dft.then_some(xc), grid_opt.as_ref()) {
+                (Some(f), Some(g)) => Some((f, g)),
+                _ => None,
+            };
+            let g_opts = calchem_grad::TddftGradOptions {
+                root,
+                z_tol: 1e-9,
+                z_max_iter: 120,
+                use_gpu: opts.use_gpu,
+                solvation: Some((solv_opts, response_mode)),
+            };
+            let g_res = calchem_grad::tddft_excited_gradient(
+                &mol,
+                &basis,
+                &res.tddft,
+                xc_grid_ref,
+                &g_opts,
+                Some(&engines),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut g = g_res.gradient;
+            e_disp = d3
+                .as_ref()
+                .map(|d| d.energy(&mol.atoms))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            if let Some(d) = &d3 {
+                d.add_gradient(&mol.atoms, &mut g).map_err(|e| e.to_string())?;
+            }
+            let disp_val = e_disp.unwrap_or(0.0);
+            final_energy =
+                res.solvated_energy_hartree + g_res.excitation_energy_hartree + disp_val;
+            extra_gpu_kernels +=
+                res.tddft.gpu_kernel_invocations + g_res.gpu_kernel_invocations;
+            extra_gpu_fallbacks +=
+                res.tddft.gpu_fallback_invocations + g_res.gpu_fallback_invocations;
+            let mut max_g: f64 = 0.0;
+            let mut sum_g2: f64 = 0.0;
+            for atom_g in &g {
+                for &comp in atom_g {
+                    let a = comp.abs();
+                    if a > max_g {
+                        max_g = a;
+                    }
+                    sum_g2 += comp * comp;
+                }
+            }
+            max_g_val = Some(max_g);
+            rms_g_val = Some((sum_g2 / (3.0 * mol.atoms.len() as f64)).sqrt());
+            grad_out = Some(g);
+            settings = serde_json::json!({
+                "solvation": "lr_pcm",
+                "model": model,
+                "solvent": name,
+                "cav_radii": resolved_cav_radii,
+                "response_mode": res.response_mode,
+                "response_epsilon": res.response_epsilon,
+                "td_mode": if cli.tda { "tda" } else { "lr" },
+                "root": root,
+                "state_label": g_res.state_label,
+                "ground_energy_hartree": res.solvated_energy_hartree + disp_val,
+                "excitation_energy_hartree": g_res.excitation_energy_hartree,
+                "excitation_energy_ev": g_res.excitation_energy_hartree * calchem_tddft::HARTREE_TO_EV,
+                "z_iterations": g_res.z_iterations,
+                "z_residual_inf": g_res.z_residual_inf,
+                "tddft_gpu_kernel_invocations": res.tddft.gpu_kernel_invocations,
+                "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
+                "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations,
+            });
+            excited_states_out = Some(
+                res.tddft
+                    .states
+                    .iter()
+                    .map(|state| ExcitedStateJson {
+                        state: state.state_index,
+                        label: state.label.clone(),
+                        residual_norm_hartree: state.residual_norm_hartree,
+                        multiplicity: state.multiplicity,
+                        dominant_transitions: state.dominant_transitions.clone(),
+                        energy_ev: state.excitation_energy_ev,
+                        wavelength_nm: state.wavelength_nm,
+                        oscillator_strength: state.oscillator_strength,
+                    })
+                    .collect(),
+            );
+        }
+        Task::Gradient if cli.root.is_some() => {
+            let root = cli.root.expect("root checked");
+            let mut grad_scf_opts = opts.clone();
+            if !cli.conv_energy_set {
+                grad_scf_opts.conv_energy = grad_scf_opts.conv_energy.min(1e-11);
+            }
+            if !cli.conv_density_set {
+                grad_scf_opts.conv_density = grad_scf_opts.conv_density.min(1e-9);
+            }
+            let start = Instant::now();
+            let point = GasPoint::solve(&mol, &basis, reference, grid_level, &grad_scf_opts)
+                .map_err(|e| e.to_string())?;
+            scf_time = start.elapsed();
+            scf = point.summary();
+            let GasPoint::Restricted(ref wfn, ref xc_grid, ref engines) = point else {
+                return Err("Excited-state gradient requires restricted orbitals".into());
+            };
+            if cli.write_fchk.is_some() {
+                fchk_payload = Some((
+                    mol.clone(),
+                    basis.clone(),
+                    OwnedFchkWfn::Restricted(wfn.clone()),
+                ));
+            }
+            let td_opts = calchem_tddft::TddftOptions {
+                n_states: cli.nstates.max(root),
+                tda: cli.tda,
+                manifold: SpinManifold::Singlet,
+                grid_level,
+                max_iter: 120,
+                conv_tol: if opts.use_gpu { 1e-7 } else { 1e-8 },
+                force_davidson: false,
+                scf_options: grad_scf_opts,
+            };
+            let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
+                &mol,
+                &basis,
+                wfn,
+                xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                &td_opts,
+                None,
+                Some(engines),
+            )
+            .map_err(|e| e.to_string())?;
+            let g_opts = calchem_grad::TddftGradOptions {
+                root,
+                z_tol: 1e-9,
+                z_max_iter: 120,
+                use_gpu: opts.use_gpu,
+                solvation: None,
+            };
+            let g_res = calchem_grad::tddft_excited_gradient(
+                &mol,
+                &basis,
+                &td_res,
+                xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                &g_opts,
+                Some(engines),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut g = g_res.gradient;
+            e_disp = d3
+                .as_ref()
+                .map(|d| d.energy(&mol.atoms))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            if let Some(d) = &d3 {
+                d.add_gradient(&mol.atoms, &mut g).map_err(|e| e.to_string())?;
+            }
+            let disp_val = e_disp.unwrap_or(0.0);
+            final_energy = point.energy() + g_res.excitation_energy_hartree + disp_val;
+            extra_gpu_kernels += td_res.gpu_kernel_invocations + g_res.gpu_kernel_invocations;
+            extra_gpu_fallbacks += td_res.gpu_fallback_invocations + g_res.gpu_fallback_invocations;
+            let mut max_g: f64 = 0.0;
+            let mut sum_g2: f64 = 0.0;
+            for atom_g in &g {
+                for &comp in atom_g {
+                    let a = comp.abs();
+                    if a > max_g {
+                        max_g = a;
+                    }
+                    sum_g2 += comp * comp;
+                }
+            }
+            max_g_val = Some(max_g);
+            rms_g_val = Some((sum_g2 / (3.0 * mol.atoms.len() as f64)).sqrt());
+            grad_out = Some(g);
+            settings = serde_json::json!({
+                "td_mode": if cli.tda { "tda" } else { "lr" },
+                "root": root,
+                "state_label": g_res.state_label,
+                "ground_energy_hartree": point.energy() + disp_val,
+                "excitation_energy_hartree": g_res.excitation_energy_hartree,
+                "excitation_energy_ev": g_res.excitation_energy_hartree * calchem_tddft::HARTREE_TO_EV,
+                "z_iterations": g_res.z_iterations,
+                "z_residual_inf": g_res.z_residual_inf,
+                "tddft_gpu_kernel_invocations": td_res.gpu_kernel_invocations,
+                "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
+                "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations,
+            });
+            excited_states_out = Some(
+                td_res
+                    .states
+                    .iter()
+                    .map(|state| ExcitedStateJson {
+                        state: state.state_index,
+                        label: state.label.clone(),
+                        residual_norm_hartree: state.residual_norm_hartree,
+                        multiplicity: state.multiplicity,
+                        dominant_transitions: state.dominant_transitions.clone(),
+                        energy_ev: state.excitation_energy_ev,
+                        wavelength_nm: state.wavelength_nm,
+                        oscillator_strength: state.oscillator_strength,
+                    })
+                    .collect(),
+            );
+        }
         Task::Energy | Task::Gradient if solv.is_some() => {
             let (Some(model), Some((name, solvent))) = (solv, resolved_solvent) else {
                 unreachable!("solv.is_some() guarantees resolved_solvent");
@@ -1240,6 +1549,14 @@ fn run() -> Result<(), String> {
                 solvent_model: cli.solv_model.clone(),
                 cav_radii: cli.cav_radii.clone(),
                 scf_options: opt_scf_opts.clone(),
+                excited_root: cli.root,
+                td_tda: cli.tda,
+                td_nstates: cli.nstates,
+                solv_response_mode: if cli.solv_neq {
+                    calchem_solv::SolvationResponseMode::NonEquilibrium
+                } else {
+                    calchem_solv::SolvationResponseMode::Equilibrium
+                },
                 ..cli.optimizer.clone()
             };
             let mut progress = checkpoint::Progress::new(&cli, &mol, &opt_opts)?;
@@ -1262,11 +1579,43 @@ fn run() -> Result<(), String> {
             total_gpu_kernels_override = Some(opt_res.gpu_kernel_invocations);
             total_gpu_fallbacks_override = Some(opt_res.gpu_fallback_invocations);
             e_disp = d3.as_ref().map(|d| d.energy(&opt_res.molecule.atoms)).transpose().map_err(|e|e.to_string())?;
+            let opt_final_td_wfn = opt_res
+                .final_tddft
+                .as_ref()
+                .map(|td| td.scf_wavefunction.clone());
+            if let Some(ref td_final) = opt_res.final_tddft {
+                excited_states_out = Some(
+                    td_final
+                        .states
+                        .iter()
+                        .map(|state| ExcitedStateJson {
+                            state: state.state_index,
+                            label: state.label.clone(),
+                            residual_norm_hartree: state.residual_norm_hartree,
+                            multiplicity: state.multiplicity,
+                            dominant_transitions: state.dominant_transitions.clone(),
+                            energy_ev: state.excitation_energy_ev,
+                            wavelength_nm: state.wavelength_nm,
+                            oscillator_strength: state.oscillator_strength,
+                        })
+                        .collect(),
+                );
+            }
+            let target_opt_ex_ev = cli.root.and_then(|r| {
+                opt_res.final_tddft.as_ref().and_then(|td| {
+                    td.states
+                        .iter()
+                        .find(|s| s.multiplicity == 1 && s.manifold_index == r)
+                        .map(|s| s.excitation_energy_ev)
+                })
+            });
             settings = serde_json::json!({
                 "options": opt_opts,
                 "steps": opt_res.steps,
                 "history": opt_res.history,
                 "checkpoint": progress.path().map(|p| p.display().to_string()),
+                "excited_root": cli.root,
+                "final_excitation_energy_ev": target_opt_ex_ev,
                 "opt_gpu_kernel_invocations": opt_res.gpu_kernel_invocations,
                 "opt_gpu_fallback_invocations": opt_res.gpu_fallback_invocations
             });
@@ -1290,16 +1639,20 @@ fn run() -> Result<(), String> {
                 let opt_mol = opt_res.molecule.clone();
                 let opt_basis =
                     BasisSet::from_name(&cli.basis, &opt_mol).map_err(|e| e.to_string())?;
-                let owned = if let (Some(model), Some((_, solvent))) = (solv, resolved_solvent) {
+                let owned = if let Some(w_td) = opt_final_td_wfn {
+                    OwnedFchkWfn::Restricted(w_td)
+                } else if let (Some(model), Some((_, solvent))) = (solv, resolved_solvent) {
                     let solv_opts =
                         build_solvation_options(model, solvent, cli.cav_radii.as_deref());
+                    let opt_grid = is_dft
+                        .then(|| calchem_dft::MolecularGrid::build_for_basis(&opt_mol, &opt_basis, grid_level));
                     let res = calchem_solv::run_scrf_solvated_only_with_grid(
                         &opt_mol,
                         &opt_basis,
                         &opt_scf_opts,
                         &solv_opts,
                         is_dft.then_some(xc),
-                        None,
+                        opt_grid.as_ref(),
                     )
                     .map_err(|e| e.to_string())?;
                     OwnedFchkWfn::Restricted(res.wavefunction)

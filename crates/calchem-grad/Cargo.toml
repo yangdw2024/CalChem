@@ -11,4 +11,6 @@ calchem-int = { path = "../calchem-int" }
 calchem-scf = { path = "../calchem-scf" }
 calchem-tensor = { path = "../calchem-tensor" }
 calchem-dft = { path = "../calchem-dft" }
+calchem-tddft = { path = "../calchem-tddft" }
+calchem-solv = { path = "../calchem-solv" }
 rayon = { workspace = true }

@@ -136,6 +136,12 @@ pub struct ExcitedState {
     pub oscillator_strength: f64,
     /// Dominant canonical MO pair transitions ordered by descending `|weight|`.
     pub dominant_transitions: Vec<OrbitalTransition>,
+    /// Full excitation amplitude vector $X_{ia}$ (`n_occ * n_virt`), normalized with $X^T X - Y^T Y = 1$.
+    #[serde(default, skip_serializing)]
+    pub amplitude_x: Vec<f64>,
+    /// Full de-excitation amplitude vector $Y_{ia}$ (`n_occ * n_virt`; all zeros in TDA/CIS).
+    #[serde(default, skip_serializing)]
+    pub amplitude_y: Vec<f64>,
 }
 
 /// Gaussian-broadened UV-Vis absorption spectrum.
@@ -173,6 +179,12 @@ pub struct TddftResult {
     pub gpu_kernel_invocations: usize,
     #[serde(default)]
     pub gpu_fallback_invocations: usize,
+    /// Effective COSX grid level actually used by TD-DFT response (`None` if COSX was not active).
+    #[serde(default, skip_serializing)]
+    pub td_cosx_grid: Option<calchem_model::CosxGridLevel>,
+    /// Effective DFT grid level actually used by `FxcKernel` (`None` if HF/CIS).
+    #[serde(default, skip_serializing)]
+    pub td_fxc_grid: Option<GridLevel>,
 }
 
 /// Computes the 3 Cartesian AO electric dipole integral matrices $\langle \mu | r_q | \nu \rangle$ ($q \in \{x,y,z\}$).
@@ -447,6 +459,8 @@ fn build_excited_state(
         transition_dipole_au: tdip,
         oscillator_strength: osc,
         dominant_transitions: dominant,
+        amplitude_x: mode.x,
+        amplitude_y: mode.y,
     }
 }
 
@@ -709,11 +723,13 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
     } else {
         None
     };
+    let mut td_cosx_grid_used: Option<calchem_model::CosxGridLevel> = None;
     let cosx_stages_opt = if use_cosx && has_exx {
         if let Some(existing) = reused_engines.and_then(|e| e.cosx.as_ref()) {
             let td_coarse_resp = if effective_scf_opts.cosx_grid != calchem_model::CosxGridLevel::Coarse
                 && std::env::var_os("CALCHEM_TD_STRICT_COSX_GRID").is_none()
             {
+                td_cosx_grid_used = Some(calchem_model::CosxGridLevel::Coarse);
                 if let Some(c_reused) = reused_engines.and_then(|e| e.cosx_coarse.as_ref()) {
                     Some(Arc::clone(c_reused))
                 } else {
@@ -735,6 +751,7 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
                     )))
                 }
             } else {
+                td_cosx_grid_used = Some(effective_scf_opts.cosx_grid);
                 None
             };
             let target = td_coarse_resp.unwrap_or_else(|| Arc::clone(existing));
@@ -749,6 +766,7 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
             {
                 td_scf_opts.cosx_grid = calchem_model::CosxGridLevel::Coarse;
             }
+            td_cosx_grid_used = Some(td_scf_opts.cosx_grid);
             calchem_scf::build_cosx_stages_if_needed(mol, basis, &td_scf_opts, true)?
         }
     } else {
@@ -814,6 +832,7 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
         None
     };
 
+    let mut td_fxc_grid_used: Option<GridLevel> = None;
     let fxc_opt: Option<FxcKernel> = xc_and_grid.map(|(func, grid)| {
         let mut p_tot = Matrix2D::zeros(n_ao, n_ao);
         p_tot.data.copy_from_slice(&wfn.density_alpha);
@@ -821,6 +840,7 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
             && grid.points.len() > 200_000
             && std::env::var_os("CALCHEM_TD_STRICT_FXC_GRID").is_none()
         {
+            td_fxc_grid_used = Some(calchem_dft::GridLevel::Medium);
             let mgrid = calchem_dft::MolecularGrid::build_for_basis(
                 mol,
                 basis,
@@ -835,6 +855,7 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
                 need_triplet,
             )
         } else {
+            td_fxc_grid_used = Some(grid.level);
             FxcKernel::new_with_gpu_channels(
                 basis,
                 grid,
@@ -1446,6 +1467,8 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
         scf_wavefunction: wfn.clone(),
         gpu_kernel_invocations,
         gpu_fallback_invocations,
+        td_cosx_grid: td_cosx_grid_used,
+        td_fxc_grid: td_fxc_grid_used,
     })
 }
 

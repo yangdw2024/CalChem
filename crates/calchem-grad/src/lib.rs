@@ -1,4 +1,7 @@
 pub mod derivatives;
+pub mod tddft_grad;
+
+pub use tddft_grad::{tddft_excited_gradient, TddftGradOptions, TddftGradResult};
 
 use calchem_basis::BasisSet;
 use calchem_cuda::{
@@ -45,7 +48,7 @@ pub fn distinct_shell_permutations(i: usize, j: usize, k: usize, l: usize) -> Ve
 }
 
 /// Validates that coordinates are finite and the basis shells sit on the molecule's nuclei.
-fn check_geometry(mol: &Molecule, basis: &BasisSet) -> Result<(), CalcError> {
+pub(crate) fn check_geometry(mol: &Molecule, basis: &BasisSet) -> Result<(), CalcError> {
     if mol.atoms.is_empty() {
         return Err(CalcError::InvalidMolecule("No atoms in molecule".into()));
     }
@@ -101,7 +104,7 @@ fn check_geometry(mol: &Molecule, basis: &BasisSet) -> Result<(), CalcError> {
     Ok(())
 }
 
-fn to_matrix(flat: &[f64], n: usize) -> Matrix2D {
+pub(crate) fn to_matrix(flat: &[f64], n: usize) -> Matrix2D {
     let mut m = Matrix2D::zeros(n, n);
     m.data.copy_from_slice(&flat[..n * n]);
     m
@@ -163,7 +166,7 @@ fn energy_weighted_density(c: &[f64], eps: &[f64], n: usize, n_occ: usize, occ: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_gpu_grad4c(
+pub(crate) fn try_gpu_grad4c(
     basis: &BasisSet,
     n_atoms: usize,
     pt: &Matrix2D,

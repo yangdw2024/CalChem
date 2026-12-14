@@ -14,6 +14,7 @@ pub mod grid;
 pub mod lebedev;
 pub mod vxc;
 pub mod xc;
+pub mod xc_ad;
 
 pub use d3::{
     covalent_radius_bohr, vdw_radius_bohr, wb97xd_chg_d2_energy_and_gradient, D3Model,
@@ -26,6 +27,10 @@ pub use vxc::{
     RksVxcEngine, UksVxcEngine,
 };
 pub use xc::{eval_xc_spin, XcFunctional, XcPointOut};
+pub use xc_ad::{
+    eval_gxc_matrix_rks, eval_xc_rks_derivs3, eval_xc_spin_hd3, tddft_xc_nuclear_gradient,
+    HyperDual3, Jet2D3, XcRksDerivs3,
+};
 
 #[cfg(test)]
 pub(crate) static GPU_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -518,38 +518,17 @@ fn compute_fxc_point_kernels(
     let gamma_s = dot3(g_s, g_s);
     let out0 = eval_xc_spin(func, rho_s, rho_s, gamma_s, gamma_s, gamma_s);
 
-    // Relative density step guarantees rho_s +/- 2*hr > 0 everywhere.
-    let hr = 1e-5 * rho_s;
-
-    // --- Singlet kernel (spin-symmetric perturbation) ---
-    let eval_s = |r: f64, g: f64| -> (f64, f64) {
-        let o = eval_xc_spin(func, r, r, g, g, g);
-        (o.v_rho_a, 2.0 * o.v_gamma_aa + o.v_gamma_ab)
-    };
-    let (vr_m2, ug_m2) = eval_s(rho_s - 2.0 * hr, gamma_s);
-    let (vr_m1, ug_m1) = eval_s(rho_s - hr, gamma_s);
-    let (vr_p1, ug_p1) = eval_s(rho_s + hr, gamma_s);
-    let (vr_p2, ug_p2) = eval_s(rho_s + 2.0 * hr, gamma_s);
-    let inv_12hr = 1.0 / (12.0 * hr);
-
-    let k_rr_s = (vr_m2 - 8.0 * vr_m1 + 8.0 * vr_p1 - vr_p2) * inv_12hr;
+    // --- Singlet kernel (spin-symmetric perturbation via exact 3-jet AD) ---
+    let d_ad = crate::xc_ad::eval_xc_rks_derivs3(func, rho_t, 4.0 * gamma_s);
+    let k_rr_s = 2.0 * d_ad.f_rr;
     let (k_rg_s, k_gg_s, u_iso_s) = if is_gga {
-        let k_rg = (ug_m2 - 8.0 * ug_m1 + 8.0 * ug_p1 - ug_p2) * inv_12hr;
-        let u_iso = 2.0 * out0.v_gamma_aa + out0.v_gamma_ab;
-        let k_gg = if gamma_s > GAMMA_ANISO_CUTOFF {
-            let hg = 1e-5 * gamma_s;
-            let (_, u_gm2) = eval_s(rho_s, gamma_s - 2.0 * hg);
-            let (_, u_gm1) = eval_s(rho_s, gamma_s - hg);
-            let (_, u_gp1) = eval_s(rho_s, gamma_s + hg);
-            let (_, u_gp2) = eval_s(rho_s, gamma_s + 2.0 * hg);
-            2.0 * (u_gm2 - 8.0 * u_gm1 + 8.0 * u_gp1 - u_gp2) / (12.0 * hg)
-        } else {
-            0.0
-        };
-        (k_rg, k_gg, u_iso)
+        (8.0 * d_ad.f_rg, 32.0 * d_ad.f_gg, 4.0 * d_ad.v_gamma)
     } else {
         (0.0, 0.0, 0.0)
     };
+
+    // Relative density step for optional triplet finite-difference channel.
+    let hr = 1e-5 * rho_s;
 
     // --- Triplet kernel (spin-antisymmetric perturbation; odd symmetry halves evaluations!) ---
     let (k_rr_t, k_rg_t, k_gg_t, u_iso_t) = if need_triplet {
