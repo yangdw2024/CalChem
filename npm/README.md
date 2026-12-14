@@ -52,11 +52,14 @@ child.on('exit', (code) => {
 });
 ```
 
-## Implemented Native Capabilities & Boundaries (`v0.5.0`)
+## Implemented Native Capabilities & Boundaries (`v0.6.0`)
 
-- **SCF & Basis Sets**: RHF, UHF, RKS, UKS (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`), Stored/Direct/RI-J (`auto-jfit` / `def2-jfit-f`), optional **RIJCOSX** (`--rij --cosx`) semi-numerical exchange with exact analytical gradients, atomic-block SAD guess, incremental ΔP Fock, disk-backed DIIS, Cartesian `6D/10F` + spherical `5D/7F` (`--spherical`), and canonical orthogonalization (`--lindep`) with diffuse bases (`6-31+G(d,p)`, `6-311+G(d,p)`, `def2-SVPD`, `def2-TZVP`).
-- **GPU**: Optional FP64 CUDA acceleration (`--gpu`, multi-arch `sm_80/86/89/90/120` + PTX fallback) covers Direct-4c Fock up to `L <= 3` F-shells (`def2-TZVP`), RI-J 3c integrals/contractions, hybrid exact exchange (`Direct-K`), COSX Fock & gradients, batched TD-DFT response contractions, analytical nuclear gradients, and DFT XC grid quadrature.
-- **Properties, Excited States & Solvation**: Gas-phase and solvated (`C-PCM`, `IEF-PCM`, `COSMO`, `SMD`) analytic nuclear gradients, Delocalized Internal Coordinates (`DLC`) geometry optimization (`--task opt`), numerical harmonic frequencies (`--task freq`), gas-phase and closed-shell solution-phase **LR-PCM / SMD TD-DFT** (`--task tddft --solv ... [--solv-eq]` supporting non-equilibrium $\varepsilon_\infty = n^2$ and equilibrium $\varepsilon_0$ response).
+- **SCF & Basis Sets**: RHF, UHF, RKS, UKS (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`), Stored/Direct/RI-J (`auto-jfit` diffuse-safe spherical AutoAux / `def2-jfit-f`), **RIJCOSX** (`--rijcosx` / `--rij --cosx`) semi-numerical exchange across SCF, gradients, SCRF/LR-PCM/SMD, and TD-DFT, atomic-block SAD guess, incremental ΔP Fock, disk-backed DIIS, Cartesian `6D/10F` + spherical `5D/7F` (`--spherical`), and canonical orthogonalization (`--lindep`) with diffuse bases (`6-31+G(d,p)`, `6-311+G(d,p)`, `def2-SVPD`, `def2-TZVP`).
+- **GPU**: Optional multi-architecture CUDA acceleration (`--gpu`, `sm_80/86/89/90/120` + PTX fallback) covers Direct-4c Fock up to `L <= 3` F-shells (`def2-TZVP`), auto-FP32/FP64 RI-J 3c streaming, hybrid exact exchange (`Direct-K`), GPU-resident `RIJCOSX` Fock & gradients, GPU-resident DFT $V_{\text{xc}}$ & $F_{\text{xc}}$ kernels, batched TD-DFT response contractions, and analytical nuclear gradients.
+- **Excited States, Solvation, Frequencies & Wavefunction Export**:
+  - Closed-shell (`RHF`/`RKS`) **and open-shell (`UHF`/`UKS`)** TDA and Full LR-TDDFT (`--task tddft`) in gas phase and solution (`--solv <cpcm|iefpcm|pcm|smd> [--solv-eq]`) with spin-resolved transitions and $\langle S^2 \rangle$ diagnostics.
+  - Closed-shell singlet **TD-DFT analytical nuclear gradients & `S1`/root geometry optimization** (`--task grad|opt --root <N> [--solv-neq]`, Furche–Ahlrichs Z-vector + exact 3-jet AD $g_{\text{xc}}$ + LR-PCM/SMD quadratic response).
+  - Ground-state gas & liquid-phase (`C-PCM`/`IEF-PCM`/`SMD`) analytical gradients, `DLC` geometry optimization, closed-shell liquid-phase harmonic frequencies (`--task freq --solv ...`), and Gaussian v3 `.fchk` export (`--write-fchk`, Multiwfn/VMD-verified).
 
 See the root [README.md](../README.md) and [docs/NATIVE_METHOD_BOUNDARIES.md](../docs/NATIVE_METHOD_BOUNDARIES.md) for verified benchmark accuracy, slow/failing test cases, and method boundaries.
 
