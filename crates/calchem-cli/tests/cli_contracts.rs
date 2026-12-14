@@ -136,7 +136,9 @@ fn p0_02_invalid_arguments_and_combinations_fail_cleanly() {
         ("write_fchk_on_freq", &["--task", "freq", "--write-fchk", "dummy.fchk"]),
         ("solv_eq_without_solv", &["--task", "tddft", "--solv-eq"]),
         ("solv_eq_on_energy", &["--task", "energy", "--solv", "pcm", "--solvent", "water", "--solv-eq"]),
-        ("solv_uhf_tddft", &["--task", "tddft", "--method", "uhf", "--solv", "pcm", "--solvent", "water"]),
+        ("root_uks_grad", &["--task", "grad", "--method", "uks", "--root", "1"]),
+        ("root_uhf_opt", &["--task", "opt", "--method", "uhf", "--root", "1"]),
+        ("uks_tddft_explicit_spin", &["--task", "tddft", "--method", "uks", "--spin", "triplet"]),
         ("zero_max_iter", &["--task", "energy", "--max-iter", "0"]),
         ("zero_nstates", &["--task", "tddft", "--nstates", "0"]),
         ("resume_on_energy", &["--task", "energy", "--resume", "dummy.json"]),
@@ -589,6 +591,66 @@ fn tier5_cli_flag_conflicts_and_uppercase_case_insensitivity() {
         .status()
         .unwrap();
     assert!(st_gjf.success(), "Blank-title .gjf failed to parse!");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m5_cli_open_shell_uks_tddft_gas_and_smd_contracts() {
+    let dir = temp_dir("m5_uks_tddft");
+    let ch3_xyz = dir.join("ch3.xyz");
+    fs::write(
+        &ch3_xyz,
+        "4\nCH3 radical\nC 0.0 0.0 0.0\nH 1.079 0.0 0.0\nH -0.5395 0.93444141 0.0\nH -0.5395 -0.93444141 0.0\n",
+    )
+    .unwrap();
+
+    // 1. Gas-phase UKS Full-LR TD-DFT
+    let out_gas = dir.join("ch3_gas.json");
+    let st_gas = Command::new(cli_bin())
+        .args([
+            ch3_xyz.to_str().unwrap(),
+            "--task", "tddft", "--method", "uks", "--xc", "b3lyp",
+            "--basis", "6-31g(d)", "--grid", "coarse", "--direct",
+            "--charge", "0", "--mult", "2",
+            "--td-mode", "lr", "--nstates", "3",
+            "--threads", "2", "--json", "--out", out_gas.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_gas.success(), "CLI gas-phase UKS TD-DFT failed");
+    let j_gas: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out_gas).unwrap()).unwrap();
+    assert_eq!(j_gas["status"], "converged");
+    assert_eq!(j_gas["task_settings"]["manifold"], "unrestricted");
+    assert!(j_gas["task_settings"]["ground_s_squared"].as_f64().unwrap() >= 0.75);
+    let states_gas = j_gas["excited_states"].as_array().unwrap();
+    assert_eq!(states_gas.len(), 3);
+    assert!(states_gas[0]["s_squared"].as_f64().unwrap() >= 0.74);
+    assert!(states_gas[0]["dominant_transitions"][0]["spin"].as_str().is_some());
+
+    // 2. Solvated SMD UKS Full-LR TD-DFT (non-equilibrium)
+    let out_smd = dir.join("ch3_smd.json");
+    let st_smd = Command::new(cli_bin())
+        .args([
+            ch3_xyz.to_str().unwrap(),
+            "--task", "tddft", "--method", "uks", "--xc", "b3lyp",
+            "--basis", "6-31g(d)", "--grid", "coarse", "--direct",
+            "--charge", "0", "--mult", "2",
+            "--solv", "smd", "--solvent", "chloroform",
+            "--td-mode", "lr", "--nstates", "3",
+            "--threads", "2", "--json", "--out", out_smd.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_smd.success(), "CLI SMD UKS TD-DFT failed");
+    let j_smd: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out_smd).unwrap()).unwrap();
+    assert_eq!(j_smd["status"], "converged");
+    assert_eq!(j_smd["task_settings"]["solvation"], "lr_pcm");
+    assert_eq!(j_smd["task_settings"]["manifold"], "unrestricted");
+    assert_eq!(j_smd["excited_states"].as_array().unwrap().len(), 3);
+    let e_gas = states_gas[0]["energy_ev"].as_f64().unwrap();
+    let e_smd = j_smd["excited_states"][0]["energy_ev"].as_f64().unwrap();
+    assert!((e_smd - e_gas).abs() > 1e-4, "SMD should shift CH3 excitation energy");
 
     let _ = fs::remove_dir_all(&dir);
 }

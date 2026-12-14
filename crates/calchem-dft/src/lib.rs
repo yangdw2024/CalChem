@@ -20,7 +20,7 @@ pub use d3::{
     covalent_radius_bohr, vdw_radius_bohr, wb97xd_chg_d2_energy_and_gradient, D3Model,
     DampingScheme,
 };
-pub use fxc::FxcKernel;
+pub use fxc::{FxcKernel, UksFxcKernel};
 pub use grid::{GridLevel, GridPoint, MolecularGrid};
 pub use vxc::{
     evaluate_vxc_rks, evaluate_vxc_uks, xc_nuclear_gradient, xc_nuclear_gradient_with_gpu,
@@ -28,8 +28,8 @@ pub use vxc::{
 };
 pub use xc::{eval_xc_spin, XcFunctional, XcPointOut};
 pub use xc_ad::{
-    eval_gxc_matrix_rks, eval_xc_rks_derivs3, eval_xc_spin_hd3, tddft_xc_nuclear_gradient,
-    HyperDual3, Jet2D3, XcRksDerivs3,
+    eval_gxc_matrix_rks, eval_xc_rks_derivs3, eval_xc_spin_hd3, eval_xc_uks_derivs2,
+    tddft_xc_nuclear_gradient, HyperDual3, Jet2D3, Jet5D2, XcRksDerivs3, XcUksDerivs2,
 };
 
 #[cfg(test)]

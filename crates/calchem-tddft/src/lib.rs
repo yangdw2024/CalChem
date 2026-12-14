@@ -10,6 +10,13 @@
 //!   dominant orbital transitions, and Gaussian-broadened UV-Vis molar absorption spectra $\varepsilon(\lambda)$
 
 pub mod davidson;
+pub mod uks;
+
+pub use uks::{
+    run_uks_cis, run_uks_tddft, run_uks_tddft_from_scf, run_uks_tddft_from_scf_with_grid,
+    run_uks_tddft_from_scf_with_grid_and_engines, run_uks_tddft_from_scf_with_grid_and_response,
+    UksTddftResult,
+};
 
 use calchem_basis::BasisSet;
 use calchem_dft::{FxcKernel, GridLevel, MolecularGrid, XcFunctional};
@@ -97,6 +104,9 @@ impl Default for TddftOptions {
 /// Single occupied -> virtual canonical MO contribution to an excited state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrbitalTransition {
+    /// Optional spin channel (`"alpha"` or `"beta"`) for unrestricted UHF/UKS TD-DFT; `None` for closed-shell RHF/RKS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin: Option<String>,
     /// 0-based canonical occupied MO index (`0..n_occ`, where `n_occ - 1` is HOMO).
     pub occ_index: usize,
     /// 0-based canonical virtual MO index (`n_occ..n_mo`, where `n_occ` is LUMO).
@@ -118,8 +128,11 @@ pub struct ExcitedState {
     pub manifold_index: usize,
     /// Spectroscopic state label (`"S1"`, `"T1"`, ...).
     pub label: String,
-    /// Spin multiplicity (`1` for Singlet, `3` for Triplet).
+    /// Spin multiplicity (`1` for Singlet, `3` for Triplet; reference multiplicity for unrestricted).
     pub multiplicity: usize,
+    /// Excited-state spin expectation value $\langle S^2 \rangle$ for unrestricted UHF/UKS TD-DFT (`None` for closed-shell).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s_squared: Option<f64>,
     /// Vertical excitation energy $\omega_k$ in Hartree.
     pub excitation_energy_hartree: f64,
     #[serde(default)]
@@ -249,7 +262,7 @@ pub fn compute_ao_dipole_matrices(basis: &BasisSet) -> [Matrix2D; 3] {
 
 /// Coulomb contraction $J_{\mu\nu}[M] = \sum_{\lambda\sigma} (\mu\nu|\lambda\sigma) M_{\lambda\sigma}$
 /// for symmetric $M$ using sparse 8-fold symmetric ERIs.
-fn contract_j_sym(eri: &SparseSymmetricEri, m_sym: &Matrix2D) -> Matrix2D {
+pub(crate) fn contract_j_sym(eri: &SparseSymmetricEri, m_sym: &Matrix2D) -> Matrix2D {
     let n = m_sym.rows;
     Matrix2D {
         rows: n,
@@ -260,7 +273,7 @@ fn contract_j_sym(eri: &SparseSymmetricEri, m_sym: &Matrix2D) -> Matrix2D {
 
 /// Exact-exchange contraction $K_{\mu\nu}[X] = \sum_{\lambda\sigma} (\mu\lambda|\nu\sigma) X_{\lambda\sigma}$
 /// for a general (non-symmetric, symmetric, or antisymmetric) AO transition density $X$.
-fn contract_k_gen(eri: &SparseSymmetricEri, x_ao: &Matrix2D) -> Matrix2D {
+pub(crate) fn contract_k_gen(eri: &SparseSymmetricEri, x_ao: &Matrix2D) -> Matrix2D {
     let n = x_ao.rows;
     Matrix2D {
         rows: n,
@@ -272,7 +285,7 @@ fn contract_k_gen(eri: &SparseSymmetricEri, x_ao: &Matrix2D) -> Matrix2D {
 /// Transforms an OV vector `u` (`n_occ * n_virt`) into symmetric AO transition density
 /// $D_{\text{sym}} = \frac{1}{2}(D + D^T)$ and optionally antisymmetric $D_{\text{anti}} = \frac{1}{2}(D - D^T)$,
 /// where $D = C_{\text{occ}} U C_{\text{virt}}^T$.
-fn ov_to_ao_sym_anti(
+pub(crate) fn ov_to_ao_sym_anti(
     u: &[f64],
     c_occ: &Matrix2D,
     c_virt_t: &Matrix2D,
@@ -340,13 +353,13 @@ fn ov_to_ao_densities(
 }
 
 /// Projects an AO Fock-like response matrix $G$ (`n_ao x n_ao`) onto the MO OV block: $(C_{\text{occ}}^T G C_{\text{virt}})_{ia}$.
-fn ao_to_ov(g_ao: &Matrix2D, c_occ_t: &Matrix2D, c_virt: &Matrix2D) -> Vec<f64> {
+pub(crate) fn ao_to_ov(g_ao: &Matrix2D, c_occ_t: &Matrix2D, c_virt: &Matrix2D) -> Vec<f64> {
     let tmp = matmul(c_occ_t, g_ao);
     matmul(&tmp, c_virt).data
 }
 
 /// Canonicalizes the overall $\pm 1$ phase of `(X, Y)` so the largest-magnitude element of `X` is positive.
-fn canonicalize_mode_phase(mode: &mut EigenMode) {
+pub(crate) fn canonicalize_mode_phase(mode: &mut EigenMode) {
     let mut best_idx = 0usize;
     let mut best_abs = -1.0f64;
     for (idx, &v) in mode.x.iter().enumerate() {
@@ -420,6 +433,7 @@ fn build_excited_state(
             let yi = mode.y[idx];
             let w = xi * xi - yi * yi;
             trans.push(OrbitalTransition {
+                spin: None,
                 occ_index: i,
                 virt_index: n_occ + a,
                 amplitude_x: xi,
@@ -451,6 +465,7 @@ fn build_excited_state(
         manifold_index,
         label,
         multiplicity,
+        s_squared: None,
         excitation_energy_hartree: omega_eh,
         residual_norm_hartree: Some(mode.residual_norm),
         excitation_energy_ev: omega_ev,

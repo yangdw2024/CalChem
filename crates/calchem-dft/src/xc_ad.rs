@@ -568,6 +568,314 @@ pub fn eval_xc_spin_hd3(
     eval_xc_spin_ad(func, ra, rb, gaa, gab, gbb)
 }
 
+/// Stack-allocated 5-variable 2nd-order jet (`f`, 5 first partials, 15 upper-triangular 2nd partials)
+/// for exact spin-polarized UKS $f_{\text{xc}}$ evaluation in a single forward pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Jet5D2 {
+    pub f: f64,
+    pub g: [f64; 5],
+    pub h: [f64; 15],
+}
+
+#[inline(always)]
+const fn sym5_idx(i: usize, j: usize) -> usize {
+    i * 5 - i * (i + 1) / 2 + j
+}
+
+impl Jet5D2 {
+    #[inline(always)]
+    pub const fn constant_val(f: f64) -> Self {
+        Self {
+            f,
+            g: [0.0; 5],
+            h: [0.0; 15],
+        }
+    }
+
+    #[inline(always)]
+    pub const fn var(f: f64, idx: usize) -> Self {
+        let mut g = [0.0; 5];
+        g[idx] = 1.0;
+        Self {
+            f,
+            g,
+            h: [0.0; 15],
+        }
+    }
+}
+
+impl Add for Jet5D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        let mut g = [0.0; 5];
+        let mut h = [0.0; 15];
+        let mut i = 0;
+        while i < 5 {
+            g[i] = self.g[i] + rhs.g[i];
+            i += 1;
+        }
+        let mut k = 0;
+        while k < 15 {
+            h[k] = self.h[k] + rhs.h[k];
+            k += 1;
+        }
+        Self {
+            f: self.f + rhs.f,
+            g,
+            h,
+        }
+    }
+}
+
+impl Sub for Jet5D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        let mut g = [0.0; 5];
+        let mut h = [0.0; 15];
+        let mut i = 0;
+        while i < 5 {
+            g[i] = self.g[i] - rhs.g[i];
+            i += 1;
+        }
+        let mut k = 0;
+        while k < 15 {
+            h[k] = self.h[k] - rhs.h[k];
+            k += 1;
+        }
+        Self {
+            f: self.f - rhs.f,
+            g,
+            h,
+        }
+    }
+}
+
+impl Neg for Jet5D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        let mut g = [0.0; 5];
+        let mut h = [0.0; 15];
+        let mut i = 0;
+        while i < 5 {
+            g[i] = -self.g[i];
+            i += 1;
+        }
+        let mut k = 0;
+        while k < 15 {
+            h[k] = -self.h[k];
+            k += 1;
+        }
+        Self {
+            f: -self.f,
+            g,
+            h,
+        }
+    }
+}
+
+impl Mul for Jet5D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, b: Self) -> Self {
+        let a = self;
+        let mut g = [0.0; 5];
+        let mut h = [0.0; 15];
+        let mut i = 0;
+        while i < 5 {
+            g[i] = a.f * b.g[i] + a.g[i] * b.f;
+            i += 1;
+        }
+        let mut k = 0;
+        let mut r = 0;
+        while r < 5 {
+            let mut c = r;
+            while c < 5 {
+                h[k] = a.f * b.h[k] + a.g[r] * b.g[c] + a.g[c] * b.g[r] + a.h[k] * b.f;
+                k += 1;
+                c += 1;
+            }
+            r += 1;
+        }
+        Self {
+            f: a.f * b.f,
+            g,
+            h,
+        }
+    }
+}
+
+impl Div for Jet5D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        self * rhs.recip()
+    }
+}
+
+impl AdScalar for Jet5D2 {
+    #[inline(always)]
+    fn constant(v: f64) -> Self {
+        Self::constant_val(v)
+    }
+
+    #[inline(always)]
+    fn val(self) -> f64 {
+        self.f
+    }
+
+    #[inline(always)]
+    fn scale(self, s: f64) -> Self {
+        let mut g = [0.0; 5];
+        let mut h = [0.0; 15];
+        let mut i = 0;
+        while i < 5 {
+            g[i] = self.g[i] * s;
+            i += 1;
+        }
+        let mut k = 0;
+        while k < 15 {
+            h[k] = self.h[k] * s;
+            k += 1;
+        }
+        Self {
+            f: self.f * s,
+            g,
+            h,
+        }
+    }
+
+    #[inline(always)]
+    fn add_const(mut self, c: f64) -> Self {
+        self.f += c;
+        self
+    }
+
+    #[inline(always)]
+    fn compose_unary(self, d0: f64, d1: f64, d2: f64, _d3: f64) -> Self {
+        let a = self;
+        let mut g = [0.0; 5];
+        let mut h = [0.0; 15];
+        let mut i = 0;
+        while i < 5 {
+            g[i] = d1 * a.g[i];
+            i += 1;
+        }
+        let mut k = 0;
+        let mut r = 0;
+        while r < 5 {
+            let mut c = r;
+            while c < 5 {
+                h[k] = d1 * a.h[k] + d2 * a.g[r] * a.g[c];
+                k += 1;
+                c += 1;
+            }
+            r += 1;
+        }
+        Self { f: d0, g, h }
+    }
+}
+
+/// Spin-polarized 1st and 2nd functional derivatives of $F(\rho_\alpha, \rho_\beta, \gamma_{\alpha\alpha}, \gamma_{\alpha\beta}, \gamma_{\beta\beta})$
+/// for open-shell UHF/UKS TD-DFT adiabatic $f_{\text{xc}}$ contraction.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XcUksDerivs2 {
+    pub v_gamma_aa: f64,
+    pub v_gamma_ab: f64,
+    pub v_gamma_bb: f64,
+    /// Upper-triangular packed 5x5 Hessian over `(ra, rb, gaa, gab, gbb)` (15 entries).
+    pub h: [f64; 15],
+}
+
+impl XcUksDerivs2 {
+    /// Returns the symmetric Hessian entry $H_{ij}$ for $i, j \in \{0..5\}$.
+    #[inline(always)]
+    pub fn hess(&self, i: usize, j: usize) -> f64 {
+        if i <= j {
+            self.h[sym5_idx(i, j)]
+        } else {
+            self.h[sym5_idx(j, i)]
+        }
+    }
+}
+
+/// Density threshold for spin-polarized $f_{\text{xc}}$ channels (prevents divergent vacuum tails).
+const UKS_FXC_RHO_CUTOFF: f64 = 1e-12;
+
+/// Evaluates exact spin-polarized 1st ($\partial F/\partial\gamma$) and 2nd ($\partial^2 F/\partial x_p\partial x_q$)
+/// derivatives for unrestricted TD-DFT $f_{\text{xc}}$ in a single stack-allocated `Jet5D2` pass.
+#[inline]
+pub fn eval_xc_uks_derivs2(
+    func: XcFunctional,
+    ra: f64,
+    rb: f64,
+    gaa: f64,
+    gab: f64,
+    gbb: f64,
+) -> XcUksDerivs2 {
+    let ra_pos = ra.max(0.0);
+    let rb_pos = rb.max(0.0);
+    let rho = ra_pos + rb_pos;
+    if rho < UKS_FXC_RHO_CUTOFF {
+        return XcUksDerivs2::default();
+    }
+    let is_gga = func.is_gga();
+    let gaa_c = if is_gga { gaa.max(0.0) } else { 0.0 };
+    let gbb_c = if is_gga { gbb.max(0.0) } else { 0.0 };
+    let gab_c = if is_gga { gab } else { 0.0 };
+
+    // Guard extreme spin-polarization limits (|zeta| -> 1 or minority spin below cutoff)
+    // where PBE (1 - |zeta|)^{-4/3} or single-spin rho^{-2/3} 2nd derivatives would otherwise diverge.
+    let one_m_abs_zeta = 2.0 * ra_pos.min(rb_pos) / rho;
+    let active_a = ra_pos >= UKS_FXC_RHO_CUTOFF && (ra_pos >= rb_pos || one_m_abs_zeta >= 1e-7);
+    let active_b = rb_pos >= UKS_FXC_RHO_CUTOFF && (rb_pos >= ra_pos || one_m_abs_zeta >= 1e-7);
+    if !active_a && !active_b {
+        return XcUksDerivs2::default();
+    }
+
+    let j_ra = if active_a {
+        Jet5D2::var(ra_pos, 0)
+    } else {
+        Jet5D2::constant_val(0.0)
+    };
+    let j_rb = if active_b {
+        Jet5D2::var(rb_pos, 1)
+    } else {
+        Jet5D2::constant_val(0.0)
+    };
+    let j_gaa = if is_gga && active_a {
+        Jet5D2::var(gaa_c, 2)
+    } else {
+        Jet5D2::constant_val(0.0)
+    };
+    let j_gab = if is_gga && active_a && active_b {
+        Jet5D2::var(gab_c, 3)
+    } else {
+        Jet5D2::constant_val(0.0)
+    };
+    let j_gbb = if is_gga && active_b {
+        Jet5D2::var(gbb_c, 4)
+    } else {
+        Jet5D2::constant_val(0.0)
+    };
+
+    let res = eval_xc_spin_ad(func, j_ra, j_rb, j_gaa, j_gab, j_gbb);
+    let mut h = res.h;
+    for v in &mut h {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    XcUksDerivs2 {
+        v_gamma_aa: if res.g[2].is_finite() { res.g[2] } else { 0.0 },
+        v_gamma_ab: if res.g[3].is_finite() { res.g[3] } else { 0.0 },
+        v_gamma_bb: if res.g[4].is_finite() { res.g[4] } else { 0.0 },
+        h,
+    }
+}
+
 // ============================================================================
 // Generic AD XC Functional Building Blocks
 // ============================================================================
@@ -2364,6 +2672,61 @@ mod tests {
             assert!(d.g_rrg.is_finite());
             assert!(d.g_rgg.is_finite());
             assert!(d.g_ggg.is_finite());
+        }
+    }
+
+    #[test]
+    fn test_xc_ad_uks_derivs2_all_functionals_vs_4pt_fd() {
+        let ra = 0.35;
+        let rb = 0.18;
+        let gaa = 0.14;
+        let gab = 0.05;
+        let gbb = 0.04;
+        let hs = [2e-4 * ra, 2e-4 * rb, 2e-4 * gaa, 2e-4 * 0.1, 2e-4 * gbb];
+
+        for func in ALL_FUNCS {
+            let ad = eval_xc_uks_derivs2(func, ra, rb, gaa, gab, gbb);
+            let ref0 = eval_xc_spin(func, ra, rb, gaa, gab, gbb);
+            assert!((ad.v_gamma_aa - ref0.v_gamma_aa).abs() < 1e-12 * (1.0 + ref0.v_gamma_aa.abs()));
+            assert!((ad.v_gamma_ab - ref0.v_gamma_ab).abs() < 1e-12 * (1.0 + ref0.v_gamma_ab.abs()));
+            assert!((ad.v_gamma_bb - ref0.v_gamma_bb).abs() < 1e-12 * (1.0 + ref0.v_gamma_bb.abs()));
+
+            let eval_v = |x: [f64; 5]| -> [f64; 5] {
+                let o = eval_xc_spin(func, x[0], x[1], x[2], x[3], x[4]);
+                [o.v_rho_a, o.v_rho_b, o.v_gamma_aa, o.v_gamma_ab, o.v_gamma_bb]
+            };
+            let x0 = [ra, rb, gaa, gab, gbb];
+            for i in 0..5 {
+                for j in i..5 {
+                    let fd = fd4(
+                        |d| {
+                            let mut xp = x0;
+                            xp[j] += d;
+                            eval_v(xp)[i]
+                        },
+                        hs[j],
+                    );
+                    let got = ad.hess(i, j);
+                    let tol = 1e-9 * (1.0 + fd.abs());
+                    assert!(
+                        (got - fd).abs() < tol,
+                        "{func:?} UKS H[{i},{j}]: ad={got:.12e} fd={fd:.12e} err={:.3e}",
+                        (got - fd).abs()
+                    );
+                }
+            }
+
+            // Pure-alpha, pure-beta, and zero-gradient limits must stay finite
+            for &(a, b, aa, ab, bb) in &[
+                (0.4, 0.0, 0.1, 0.0, 0.0),
+                (0.0, 0.4, 0.0, 0.0, 0.1),
+                (0.4, 1e-14, 0.1, 0.0, 0.0),
+                (0.3, 0.2, 0.0, 0.0, 0.0),
+            ] {
+                let edge = eval_xc_uks_derivs2(func, a, b, aa, ab, bb);
+                assert!(edge.v_gamma_aa.is_finite() && edge.v_gamma_ab.is_finite() && edge.v_gamma_bb.is_finite());
+                assert!(edge.h.iter().all(|v| v.is_finite()), "{func:?} non-finite edge Hessian");
+            }
         }
     }
 }

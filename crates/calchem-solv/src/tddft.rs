@@ -2,9 +2,10 @@
 
 use calchem_basis::BasisSet;
 use calchem_dft::{MolecularGrid, XcFunctional};
-use calchem_model::{CalcError, Molecule, ScfWavefunction};
+use calchem_model::{CalcError, Molecule, ScfWavefunction, UhfWavefunction};
 use calchem_tddft::{
-    run_tddft_from_scf_with_grid_and_engines, SingletResponseKernel, TddftOptions, TddftResult,
+    run_tddft_from_scf_with_grid_and_engines, run_uks_tddft_from_scf_with_grid_and_engines,
+    SingletResponseKernel, TddftOptions, TddftResult, UksTddftResult,
 };
 use calchem_tensor::Matrix2D;
 use serde::{Deserialize, Serialize};
@@ -12,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::matrix::BoundaryMatrix;
 use crate::potential::CavityPotentialEngine;
 use crate::scrf::{
-    run_scrf_rhf_inner_with_engines, run_scrf_rks_inner_with_engines, ReactionFieldSolver,
-    SolvationOptions,
+    run_scrf_rhf_inner_with_engines, run_scrf_rks_inner_with_engines,
+    run_scrf_unrestricted_inner_with_engines, ReactionFieldSolver, SolvationOptions,
 };
 
 /// Dielectric response regime used for dynamic solvation charges in LR-PCM TD-DFT.
@@ -244,4 +245,107 @@ pub fn run_scrf_tddft(
     response_mode: SolvationResponseMode,
 ) -> Result<SolvatedTddftResult, CalcError> {
     run_scrf_tddft_with_engines(mol, basis, xc, solv_opts, td_opts, response_mode).map(|(r, _, _)| r)
+}
+
+/// Complete outcome of an unrestricted open-shell SCRF + LR-PCM/SMD TD-DFT calculation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SolvatedUksTddftResult {
+    pub solvated_energy_hartree: f64,
+    pub electrostatic_interaction_kcal_mol: f64,
+    pub cds_kcal_mol: f64,
+    pub cavity_surface_area_angstrom2: f64,
+    pub total_surface_charge: f64,
+    pub scf_iterations: usize,
+    pub converged: bool,
+    pub wavefunction: UhfWavefunction,
+    pub response_mode: SolvationResponseMode,
+    pub response_epsilon: f64,
+    pub tddft: UksTddftResult,
+}
+
+/// Executes unrestricted UHF/UKS SCRF ground state followed by LR-PCM/SMD linear-response TD-DFT / TDA,
+/// reusing SCF engines and DFT grid.
+pub fn run_scrf_uks_tddft_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: Option<XcFunctional>,
+    solv_opts: &SolvationOptions,
+    td_opts: &TddftOptions,
+    response_mode: SolvationResponseMode,
+) -> Result<
+    (
+        SolvatedUksTddftResult,
+        calchem_scf::ScfReusableEngines,
+        Option<MolecularGrid>,
+    ),
+    CalcError,
+> {
+    solv_opts.model.validate_native()?;
+    if td_opts.n_states == 0 {
+        return Err(CalcError::InvalidMolecule(
+            "TddftOptions.n_states must be >= 1".into(),
+        ));
+    }
+    if td_opts.max_iter == 0 || !td_opts.conv_tol.is_finite() || td_opts.conv_tol <= 0.0 {
+        return Err(CalcError::InvalidMolecule(
+            "TddftOptions.max_iter must be >= 1 and conv_tol must be finite and > 0".into(),
+        ));
+    }
+    let _ = basis.validate_uhf_valence(mol)?;
+    if let Some(func) = xc {
+        func.validate_native()?;
+    }
+
+    let rf = ReactionFieldSolver::build(mol, basis, solv_opts)?;
+    let grid_opt = xc.map(|func| (func, MolecularGrid::build_for_basis(mol, basis, td_opts.grid_level)));
+    let (scrf_res, uhf_wf, scf_engines) = run_scrf_unrestricted_inner_with_engines(
+        mol,
+        basis,
+        &td_opts.scf_options,
+        solv_opts,
+        xc,
+        grid_opt.as_ref().map(|(_, g)| g),
+        &rf,
+        false,
+    )?;
+
+    let (kernel, response_epsilon) = rf.into_lr_pcm_kernel(solv_opts, response_mode)?;
+    let xc_and_grid_ref = grid_opt.as_ref().map(|(f, g)| (*f, g));
+    let tddft = run_uks_tddft_from_scf_with_grid_and_engines(
+        mol,
+        basis,
+        &uhf_wf,
+        xc_and_grid_ref,
+        td_opts,
+        Some(&kernel),
+        Some(&scf_engines),
+    )?;
+
+    let out = SolvatedUksTddftResult {
+        solvated_energy_hartree: scrf_res.solvated_energy,
+        electrostatic_interaction_kcal_mol: scrf_res.delta_g_elec_kcal_mol,
+        cds_kcal_mol: scrf_res.delta_g_cds_kcal_mol,
+        cavity_surface_area_angstrom2: scrf_res.cavity_surface_area_angstrom2,
+        total_surface_charge: scrf_res.total_surface_charge,
+        scf_iterations: scrf_res.scf_iterations,
+        converged: scrf_res.converged,
+        wavefunction: uhf_wf,
+        response_mode,
+        response_epsilon,
+        tddft,
+    };
+    Ok((out, scf_engines, grid_opt.map(|(_, g)| g)))
+}
+
+/// Executes unrestricted UHF/UKS SCRF ground state followed by LR-PCM/SMD linear-response TD-DFT / TDA.
+pub fn run_scrf_uks_tddft(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: Option<XcFunctional>,
+    solv_opts: &SolvationOptions,
+    td_opts: &TddftOptions,
+    response_mode: SolvationResponseMode,
+) -> Result<SolvatedUksTddftResult, CalcError> {
+    run_scrf_uks_tddft_with_engines(mol, basis, xc, solv_opts, td_opts, response_mode)
+        .map(|(r, _, _)| r)
 }

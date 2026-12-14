@@ -1495,6 +1495,1123 @@ impl FxcKernel {
     }
 }
 
+#[inline(always)]
+fn eval_uks_fxc_point_response(
+    pt: &ActiveUksFxcPoint,
+    is_gga: bool,
+    eta_a: f64,
+    xi_a: [f64; 3],
+    eta_b: f64,
+    xi_b: [f64; 3],
+) -> ([f64; 4], [f64; 4]) {
+    let w = pt.weight;
+    if w == 0.0 {
+        return ([0.0; 4], [0.0; 4]);
+    }
+    let h = &pt.derivs.h;
+    if is_gga {
+        let d_gaa = 2.0 * dot3(pt.g_a, xi_a);
+        let d_gab = dot3(pt.g_b, xi_a) + dot3(pt.g_a, xi_b);
+        let d_gbb = 2.0 * dot3(pt.g_b, xi_b);
+        let dv_ra = h[0] * eta_a + h[1] * eta_b + h[2] * d_gaa + h[3] * d_gab + h[4] * d_gbb;
+        let dv_rb = h[1] * eta_a + h[5] * eta_b + h[6] * d_gaa + h[7] * d_gab + h[8] * d_gbb;
+        let dv_gaa = h[2] * eta_a + h[6] * eta_b + h[9] * d_gaa + h[10] * d_gab + h[11] * d_gbb;
+        let dv_gab = h[3] * eta_a + h[7] * eta_b + h[10] * d_gaa + h[12] * d_gab + h[13] * d_gbb;
+        let dv_gbb = h[4] * eta_a + h[8] * eta_b + h[11] * d_gaa + h[13] * d_gab + h[14] * d_gbb;
+        let v_gaa = pt.derivs.v_gamma_aa;
+        let v_gab = pt.derivs.v_gamma_ab;
+        let v_gbb = pt.derivs.v_gamma_bb;
+        let wv_a = [
+            0.5 * w * dv_ra,
+            w * (2.0 * v_gaa * xi_a[0] + v_gab * xi_b[0] + 2.0 * dv_gaa * pt.g_a[0] + dv_gab * pt.g_b[0]),
+            w * (2.0 * v_gaa * xi_a[1] + v_gab * xi_b[1] + 2.0 * dv_gaa * pt.g_a[1] + dv_gab * pt.g_b[1]),
+            w * (2.0 * v_gaa * xi_a[2] + v_gab * xi_b[2] + 2.0 * dv_gaa * pt.g_a[2] + dv_gab * pt.g_b[2]),
+        ];
+        let wv_b = [
+            0.5 * w * dv_rb,
+            w * (2.0 * v_gbb * xi_b[0] + v_gab * xi_a[0] + 2.0 * dv_gbb * pt.g_b[0] + dv_gab * pt.g_a[0]),
+            w * (2.0 * v_gbb * xi_b[1] + v_gab * xi_a[1] + 2.0 * dv_gbb * pt.g_b[1] + dv_gab * pt.g_a[1]),
+            w * (2.0 * v_gbb * xi_b[2] + v_gab * xi_a[2] + 2.0 * dv_gbb * pt.g_b[2] + dv_gab * pt.g_a[2]),
+        ];
+        (wv_a, wv_b)
+    } else {
+        let dv_ra = h[0] * eta_a + h[1] * eta_b;
+        let dv_rb = h[1] * eta_a + h[5] * eta_b;
+        ([0.5 * w * dv_ra, 0.0, 0.0, 0.0], [0.5 * w * dv_rb, 0.0, 0.0, 0.0])
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ActiveUksFxcPoint {
+    coords: [f64; 3],
+    weight: f64,
+    g_a: [f64; 3],
+    g_b: [f64; 3],
+    derivs: crate::xc_ad::XcUksDerivs2,
+}
+
+struct CachedUksFxcBatch {
+    ao_indices: Vec<usize>,
+    phi: Vec<f64>,
+    dphi_x: Vec<f64>,
+    dphi_y: Vec<f64>,
+    dphi_z: Vec<f64>,
+    pts: Vec<ActiveUksFxcPoint>,
+}
+
+struct UksFxcGpuState {
+    grid: calchem_cuda::GpuVxcGrid,
+    pts_aligned: Vec<ActiveUksFxcPoint>,
+    drg_a: std::sync::Mutex<Vec<f64>>,
+    drg_b: std::sync::Mutex<Vec<f64>>,
+    wv_a: std::sync::Mutex<Vec<f64>>,
+    wv_b: std::sync::Mutex<Vec<f64>>,
+}
+
+/// Precomputed spin-polarized adiabatic $f_{\text{xc}}$ operator ($f_{\text{xc}}^{\alpha\alpha}$,
+/// $f_{\text{xc}}^{\alpha\beta}$, $f_{\text{xc}}^{\beta\beta}$) for unrestricted UHF/UKS TD-DFT / TDA,
+/// built from exact 2nd-order forward-mode AD (`xc_ad::eval_xc_uks_derivs2`) with CPU GEMM and
+/// optional CUDA `GpuVxcGrid` acceleration.
+pub struct UksFxcKernel {
+    func: XcFunctional,
+    n_ao: usize,
+    use_gpu: bool,
+    shells: Vec<PrecomputedAoShell>,
+    cached_batches: Vec<CachedUksFxcBatch>,
+    points: Vec<ActiveUksFxcPoint>,
+    gpu: Option<UksFxcGpuState>,
+    gpu_kernel_invocations: AtomicUsize,
+    gpu_fallback_invocations: AtomicUsize,
+}
+
+impl UksFxcKernel {
+    /// Precomputes the spin-polarized adiabatic XC kernel around ground-state densities `(pa, pb)`.
+    pub fn new(
+        basis: &BasisSet,
+        grid: &MolecularGrid,
+        func: XcFunctional,
+        pa: &Matrix2D,
+        pb: &Matrix2D,
+    ) -> Self {
+        Self::new_with_gpu(basis, grid, func, pa, pb, false)
+    }
+
+    /// Precomputes the spin-polarized adiabatic XC kernel with optional CUDA `GpuVxcGrid` acceleration.
+    pub fn new_with_gpu(
+        basis: &BasisSet,
+        grid: &MolecularGrid,
+        func: XcFunctional,
+        pa: &Matrix2D,
+        pb: &Matrix2D,
+        use_gpu: bool,
+    ) -> Self {
+        let n = basis.n_ao;
+        let shells = PrecomputedAoShell::from_basis(basis);
+        let pa_slice = &pa.data;
+        let pb_slice = &pb.data;
+        let is_gga = func.is_gga();
+
+        let mut g_min = [f64::INFINITY; 3];
+        let mut g_max = [-f64::INFINITY; 3];
+        let mut active_indices = Vec::with_capacity(grid.points.len());
+        if !grid.points.is_empty() && n > 0 {
+            for (orig_g, gp) in grid.points.iter().enumerate() {
+                if gp.weight.abs() < 1e-22 {
+                    continue;
+                }
+                active_indices.push(orig_g);
+                for q in 0..3 {
+                    if gp.coords[q] < g_min[q] {
+                        g_min[q] = gp.coords[q];
+                    }
+                    if gp.coords[q] > g_max[q] {
+                        g_max[q] = gp.coords[q];
+                    }
+                }
+            }
+        }
+        let batch_meta: Vec<(Vec<usize>, Vec<usize>)> = if !active_indices.is_empty() {
+            let inv_span = std::array::from_fn(|q| {
+                let span = g_max[q] - g_min[q];
+                if span > 1e-12 {
+                    1023.0 / span
+                } else {
+                    0.0
+                }
+            });
+            let mut keyed: Vec<(u32, usize)> = active_indices
+                .into_iter()
+                .map(|orig_g| (fxc_morton_key_3d(grid.points[orig_g].coords, g_min, inv_span), orig_g))
+                .collect();
+            keyed.sort_unstable_by_key(|&(k, idx)| (k, idx));
+            let sorted_indices: Vec<usize> = keyed.into_iter().map(|(_, idx)| idx).collect();
+            sorted_indices
+                .chunks(FXC_GEMM_BATCH)
+                .collect::<Vec<&[usize]>>()
+                .par_iter()
+                .map(|&pt_idxs| {
+                    let mut min_c = [f64::INFINITY; 3];
+                    let mut max_c = [-f64::INFINITY; 3];
+                    for &orig_g in pt_idxs {
+                        let gp = &grid.points[orig_g];
+                        for q in 0..3 {
+                            if gp.coords[q] < min_c[q] {
+                                min_c[q] = gp.coords[q];
+                            }
+                            if gp.coords[q] > max_c[q] {
+                                max_c[q] = gp.coords[q];
+                            }
+                        }
+                    }
+                    let mut cand_shell_idxs = Vec::new();
+                    for (si, sh) in shells.iter().enumerate() {
+                        let dx = if sh.center[0] < min_c[0] {
+                            min_c[0] - sh.center[0]
+                        } else if sh.center[0] > max_c[0] {
+                            sh.center[0] - max_c[0]
+                        } else {
+                            0.0
+                        };
+                        let dy = if sh.center[1] < min_c[1] {
+                            min_c[1] - sh.center[1]
+                        } else if sh.center[1] > max_c[1] {
+                            sh.center[1] - max_c[1]
+                        } else {
+                            0.0
+                        };
+                        let dz = if sh.center[2] < min_c[2] {
+                            min_c[2] - sh.center[2]
+                        } else if sh.center[2] > max_c[2] {
+                            sh.center[2] - max_c[2]
+                        } else {
+                            0.0
+                        };
+                        if dx * dx + dy * dy + dz * dz <= sh.r2_cutoff {
+                            let c_sh = sh.center;
+                            let cut2 = sh.r2_cutoff;
+                            if pt_idxs.iter().any(|&orig_g| {
+                                let pt = grid.points[orig_g].coords;
+                                let px = pt[0] - c_sh[0];
+                                let py = pt[1] - c_sh[1];
+                                let pz = pt[2] - c_sh[2];
+                                px * px + py * py + pz * pz <= cut2
+                            }) {
+                                cand_shell_idxs.push(si);
+                            }
+                        }
+                    }
+                    (cand_shell_idxs, pt_idxs.to_vec())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // GPU-resident GpuVxcGrid initialization path
+        if use_gpu && !batch_meta.is_empty() && calchem_cuda::is_cuda_available() {
+            let mut gpu_shells = Vec::with_capacity(shells.len());
+            let mut gpu_prims = Vec::new();
+            let mut gpu_comps = Vec::new();
+            for sh in &shells {
+                let prim_start = gpu_prims.len() as i32;
+                for pr in &sh.prims {
+                    gpu_prims.push(calchem_cuda::AoPrimGpu {
+                        exponent: pr.exponent,
+                        weighted_norm: pr.weighted_norm,
+                    });
+                }
+                let comp_start = gpu_comps.len() as i32;
+                for (ic, &c) in sh.comps.iter().enumerate() {
+                    gpu_comps.push(calchem_cuda::AoCompGpu {
+                        scale: sh.comp_scales[ic],
+                        lx: c[0] as i32,
+                        ly: c[1] as i32,
+                        lz: c[2] as i32,
+                        _pad: 0,
+                    });
+                }
+                gpu_shells.push(calchem_cuda::AoShellGpu {
+                    center: sh.center,
+                    r2_cutoff: sh.r2_cutoff,
+                    ao_offset: sh.ao_offset as i32,
+                    n_funcs: sh.comps.len() as i32,
+                    prim_start,
+                    n_prims: sh.prims.len() as i32,
+                    comp_start,
+                    atom_index: sh.atom_index as i32,
+                });
+            }
+
+            let total_sorted: usize = batch_meta.iter().map(|(_, p)| p.len()).sum();
+            let mut gpu_pts = Vec::with_capacity(total_sorted);
+            let mut ordered_orig = Vec::with_capacity(total_sorted);
+            let mut cand_offsets = Vec::with_capacity(batch_meta.len() + 1);
+            let mut cand_shells_flat = Vec::new();
+            cand_offsets.push(0i32);
+            let mut batch_id = 0i32;
+
+            for (cand_sh, pt_idxs) in &batch_meta {
+                if pt_idxs.is_empty() || cand_sh.is_empty() {
+                    continue;
+                }
+                for &si in cand_sh {
+                    cand_shells_flat.push(si as i32);
+                }
+                cand_offsets.push(cand_shells_flat.len() as i32);
+                for &orig_g in pt_idxs {
+                    let gp = &grid.points[orig_g];
+                    gpu_pts.push(calchem_cuda::GridPtGpu {
+                        x: gp.coords[0],
+                        y: gp.coords[1],
+                        z: gp.coords[2],
+                        batch_id,
+                        host_atom: gp.host_atom as i32,
+                    });
+                    ordered_orig.push(orig_g);
+                }
+                batch_id += 1;
+            }
+
+            if !gpu_pts.is_empty() && !cand_shells_flat.is_empty() {
+                if let Some(gpu_grid) = calchem_cuda::GpuVxcGrid::upload(
+                    &gpu_shells,
+                    &gpu_prims,
+                    &gpu_comps,
+                    &gpu_pts,
+                    &cand_offsets,
+                    &cand_shells_flat,
+                    n,
+                ) {
+                    let n_pts = ordered_orig.len();
+                    let mut rg_a = vec![0.0f64; n_pts * 4];
+                    let mut rg_b = vec![0.0f64; n_pts * 4];
+                    if gpu_grid.eval_rho_grad(pa_slice, &mut rg_a)
+                        && gpu_grid.eval_rho_grad(pb_slice, &mut rg_b)
+                    {
+                        let mut pts_aligned = vec![ActiveUksFxcPoint::default(); n_pts];
+                        let workers = rayon::current_num_threads().max(1);
+                        let pt_chunk = n_pts.div_ceil(workers).max(1024);
+                        pts_aligned
+                            .par_chunks_mut(pt_chunk)
+                            .zip(rg_a.par_chunks(pt_chunk * 4))
+                            .zip(rg_b.par_chunks(pt_chunk * 4))
+                            .zip(ordered_orig.par_chunks(pt_chunk))
+                            .for_each(|(((out_ch, ra_ch), rb_ch), idx_ch)| {
+                                for (g, &orig_g) in idx_ch.iter().enumerate() {
+                                    let o4 = g * 4;
+                                    let ra = ra_ch[o4].max(0.0);
+                                    let rb = rb_ch[o4].max(0.0);
+                                    if ra + rb < FXC_RHO_CUTOFF {
+                                        continue;
+                                    }
+                                    let gp = &grid.points[orig_g];
+                                    let g_a = if is_gga {
+                                        [ra_ch[o4 + 1], ra_ch[o4 + 2], ra_ch[o4 + 3]]
+                                    } else {
+                                        [0.0; 3]
+                                    };
+                                    let g_b = if is_gga {
+                                        [rb_ch[o4 + 1], rb_ch[o4 + 2], rb_ch[o4 + 3]]
+                                    } else {
+                                        [0.0; 3]
+                                    };
+                                    let gaa = dot3(g_a, g_a);
+                                    let gab = dot3(g_a, g_b);
+                                    let gbb = dot3(g_b, g_b);
+                                    let derivs = crate::xc_ad::eval_xc_uks_derivs2(
+                                        func, ra, rb, gaa, gab, gbb,
+                                    );
+                                    out_ch[g] = ActiveUksFxcPoint {
+                                        coords: gp.coords,
+                                        weight: gp.weight,
+                                        g_a,
+                                        g_b,
+                                        derivs,
+                                    };
+                                }
+                            });
+                        return Self {
+                            func,
+                            n_ao: n,
+                            use_gpu,
+                            shells,
+                            cached_batches: Vec::new(),
+                            points: Vec::new(),
+                            gpu: Some(UksFxcGpuState {
+                                grid: gpu_grid,
+                                pts_aligned,
+                                drg_a: std::sync::Mutex::new(vec![0.0f64; n_pts * 4]),
+                                drg_b: std::sync::Mutex::new(vec![0.0f64; n_pts * 4]),
+                                wv_a: std::sync::Mutex::new(vec![0.0f64; n_pts * 4]),
+                                wv_b: std::sync::Mutex::new(vec![0.0f64; n_pts * 4]),
+                            }),
+                            gpu_kernel_invocations: AtomicUsize::new(2),
+                            gpu_fallback_invocations: AtomicUsize::new(0),
+                        };
+                    }
+                }
+            }
+        }
+
+        let eval_chunk = |chunk: &[GridPoint],
+                          active: &mut Vec<AoGradVal>,
+                          out_pts: &mut Vec<ActiveUksFxcPoint>| {
+            for gp in chunk {
+                let w = gp.weight;
+                if w.abs() < 1e-22 {
+                    continue;
+                }
+                eval_aos_grad(&shells, gp.coords, active);
+                if active.is_empty() {
+                    continue;
+                }
+                let mut ra = 0.0;
+                let mut rb = 0.0;
+                let mut g_a = [0.0f64; 3];
+                let mut g_b = [0.0f64; 3];
+                for a_i in active.iter() {
+                    let row_a = &pa_slice[a_i.mu * n..(a_i.mu + 1) * n];
+                    let row_b = &pb_slice[a_i.mu * n..(a_i.mu + 1) * n];
+                    let mut sa = 0.0;
+                    let mut sb = 0.0;
+                    for a_j in active.iter() {
+                        sa += row_a[a_j.mu] * a_j.val;
+                        sb += row_b[a_j.mu] * a_j.val;
+                    }
+                    ra += a_i.val * sa;
+                    rb += a_i.val * sb;
+                    if is_gga {
+                        for q in 0..3 {
+                            g_a[q] += 2.0 * a_i.grad[q] * sa;
+                            g_b[q] += 2.0 * a_i.grad[q] * sb;
+                        }
+                    }
+                }
+                let ra_p = ra.max(0.0);
+                let rb_p = rb.max(0.0);
+                if ra_p + rb_p < FXC_RHO_CUTOFF {
+                    continue;
+                }
+                let gaa = dot3(g_a, g_a);
+                let gab = dot3(g_a, g_b);
+                let gbb = dot3(g_b, g_b);
+                let derivs = crate::xc_ad::eval_xc_uks_derivs2(func, ra_p, rb_p, gaa, gab, gbb);
+                out_pts.push(ActiveUksFxcPoint {
+                    coords: gp.coords,
+                    weight: w,
+                    g_a,
+                    g_b,
+                    derivs,
+                });
+            }
+        };
+
+        let mut cached_batches = Vec::new();
+        let points: Vec<ActiveUksFxcPoint> = if !batch_meta.is_empty() {
+            let cache_budget = fxc_cache_budget_bytes();
+            let raw_batches: Vec<Option<CachedUksFxcBatch>> = batch_meta
+                .par_iter()
+                .map(|(cand_shell_idxs, pt_idxs)| {
+                    if pt_idxs.is_empty() || cand_shell_idxs.is_empty() {
+                        return None;
+                    }
+                    let cand_shells: Vec<&PrecomputedAoShell> =
+                        cand_shell_idxs.iter().map(|&si| &shells[si]).collect();
+                    let mut ao_indices = Vec::new();
+                    for sh in &cand_shells {
+                        for c in 0..sh.n_functions() {
+                            ao_indices.push(sh.ao_offset + c);
+                        }
+                    }
+                    let m = ao_indices.len();
+                    let g_len = pt_idxs.len();
+                    let coords: Vec<[f64; 3]> =
+                        pt_idxs.iter().map(|&ig| grid.points[ig].coords).collect();
+                    let mut phi = vec![0.0f64; m * g_len];
+                    let mut dphi_x = if is_gga { vec![0.0f64; m * g_len] } else { Vec::new() };
+                    let mut dphi_y = if is_gga { vec![0.0f64; m * g_len] } else { Vec::new() };
+                    let mut dphi_z = if is_gga { vec![0.0f64; m * g_len] } else { Vec::new() };
+                    if is_gga {
+                        eval_shells_grad_batch_into(
+                            &cand_shells,
+                            &coords,
+                            &mut phi,
+                            Some(&mut dphi_x),
+                            Some(&mut dphi_y),
+                            Some(&mut dphi_z),
+                        );
+                    } else {
+                        eval_shells_grad_batch_into(&cand_shells, &coords, &mut phi, None, None, None);
+                    }
+                    let mut pa_sub = vec![0.0f64; m * m];
+                    let mut pb_sub = vec![0.0f64; m * m];
+                    for i in 0..m {
+                        let mu = ao_indices[i];
+                        let src_a = &pa_slice[mu * n..(mu + 1) * n];
+                        let src_b = &pb_slice[mu * n..(mu + 1) * n];
+                        let dst_a = &mut pa_sub[i * m..(i + 1) * m];
+                        let dst_b = &mut pb_sub[i * m..(i + 1) * m];
+                        for j in 0..m {
+                            let nu = ao_indices[j];
+                            dst_a[j] = src_a[nu];
+                            dst_b[j] = src_b[nu];
+                        }
+                    }
+                    let mut ta = vec![0.0f64; m * g_len];
+                    let mut tb = vec![0.0f64; m * g_len];
+                    gemm_nn_into(m, g_len, m, &pa_sub, &phi, &mut ta);
+                    gemm_nn_into(m, g_len, m, &pb_sub, &phi, &mut tb);
+
+                    let mut ra_vec = vec![0.0f64; g_len];
+                    let mut rb_vec = vec![0.0f64; g_len];
+                    let mut gax = if is_gga { vec![0.0f64; g_len] } else { Vec::new() };
+                    let mut gay = if is_gga { vec![0.0f64; g_len] } else { Vec::new() };
+                    let mut gaz = if is_gga { vec![0.0f64; g_len] } else { Vec::new() };
+                    let mut gbx = if is_gga { vec![0.0f64; g_len] } else { Vec::new() };
+                    let mut gby = if is_gga { vec![0.0f64; g_len] } else { Vec::new() };
+                    let mut gbz = if is_gga { vec![0.0f64; g_len] } else { Vec::new() };
+                    for i in 0..m {
+                        let off = i * g_len;
+                        let p_row = &phi[off..off + g_len];
+                        let ta_row = &ta[off..off + g_len];
+                        let tb_row = &tb[off..off + g_len];
+                        if is_gga {
+                            let dx_row = &dphi_x[off..off + g_len];
+                            let dy_row = &dphi_y[off..off + g_len];
+                            let dz_row = &dphi_z[off..off + g_len];
+                            for g in 0..g_len {
+                                let sa = ta_row[g];
+                                let sb = tb_row[g];
+                                ra_vec[g] += p_row[g] * sa;
+                                rb_vec[g] += p_row[g] * sb;
+                                gax[g] += 2.0 * dx_row[g] * sa;
+                                gay[g] += 2.0 * dy_row[g] * sa;
+                                gaz[g] += 2.0 * dz_row[g] * sa;
+                                gbx[g] += 2.0 * dx_row[g] * sb;
+                                gby[g] += 2.0 * dy_row[g] * sb;
+                                gbz[g] += 2.0 * dz_row[g] * sb;
+                            }
+                        } else {
+                            for g in 0..g_len {
+                                ra_vec[g] += p_row[g] * ta_row[g];
+                                rb_vec[g] += p_row[g] * tb_row[g];
+                            }
+                        }
+                    }
+
+                    let mut active_g = Vec::with_capacity(g_len);
+                    let mut out_pts = Vec::with_capacity(g_len);
+                    for (g, &orig_g) in pt_idxs.iter().enumerate() {
+                        let ra = ra_vec[g].max(0.0);
+                        let rb = rb_vec[g].max(0.0);
+                        if ra + rb < FXC_RHO_CUTOFF {
+                            continue;
+                        }
+                        let gp = &grid.points[orig_g];
+                        let g_a = if is_gga {
+                            [gax[g], gay[g], gaz[g]]
+                        } else {
+                            [0.0; 3]
+                        };
+                        let g_b = if is_gga {
+                            [gbx[g], gby[g], gbz[g]]
+                        } else {
+                            [0.0; 3]
+                        };
+                        let derivs = crate::xc_ad::eval_xc_uks_derivs2(
+                            func,
+                            ra,
+                            rb,
+                            dot3(g_a, g_a),
+                            dot3(g_a, g_b),
+                            dot3(g_b, g_b),
+                        );
+                        active_g.push(g);
+                        out_pts.push(ActiveUksFxcPoint {
+                            coords: gp.coords,
+                            weight: gp.weight,
+                            g_a,
+                            g_b,
+                            derivs,
+                        });
+                    }
+                    let g_act = active_g.len();
+                    if g_act == 0 {
+                        return None;
+                    }
+                    if g_act == g_len {
+                        Some(CachedUksFxcBatch {
+                            ao_indices,
+                            phi,
+                            dphi_x,
+                            dphi_y,
+                            dphi_z,
+                            pts: out_pts,
+                        })
+                    } else {
+                        let mut c_phi = Vec::with_capacity(m * g_act);
+                        let mut c_dx = if is_gga { Vec::with_capacity(m * g_act) } else { Vec::new() };
+                        let mut c_dy = if is_gga { Vec::with_capacity(m * g_act) } else { Vec::new() };
+                        let mut c_dz = if is_gga { Vec::with_capacity(m * g_act) } else { Vec::new() };
+                        for i in 0..m {
+                            let off = i * g_len;
+                            for &g in &active_g {
+                                c_phi.push(phi[off + g]);
+                            }
+                            if is_gga {
+                                for &g in &active_g {
+                                    c_dx.push(dphi_x[off + g]);
+                                    c_dy.push(dphi_y[off + g]);
+                                    c_dz.push(dphi_z[off + g]);
+                                }
+                            }
+                        }
+                        Some(CachedUksFxcBatch {
+                            ao_indices,
+                            phi: c_phi,
+                            dphi_x: c_dx,
+                            dphi_y: c_dy,
+                            dphi_z: c_dz,
+                            pts: out_pts,
+                        })
+                    }
+                })
+                .collect();
+
+            let mut used_bytes = 0usize;
+            let mut stream_pts = Vec::new();
+            for b in raw_batches.into_iter().flatten() {
+                let batch_bytes = (b.phi.len() + b.dphi_x.len() + b.dphi_y.len() + b.dphi_z.len())
+                    * std::mem::size_of::<f64>();
+                if used_bytes + batch_bytes <= cache_budget {
+                    used_bytes += batch_bytes;
+                    cached_batches.push(b);
+                } else {
+                    stream_pts.extend(b.pts);
+                }
+            }
+            stream_pts
+        } else if let Some((ref mol, radial_min)) = grid.streaming {
+            let tasks = grid.streaming_tasks();
+            tasks
+                .par_iter()
+                .flat_map_iter(|&(atom_idx, rad_start, rad_end)| {
+                    let mut active: Vec<AoGradVal> = Vec::with_capacity(n);
+                    let mut batch_pts: Vec<GridPoint> = Vec::with_capacity(2048);
+                    MolecularGrid::generate_task_points(
+                        mol,
+                        grid.level,
+                        radial_min,
+                        atom_idx,
+                        rad_start,
+                        rad_end,
+                        &mut batch_pts,
+                    );
+                    let mut out_pts: Vec<ActiveUksFxcPoint> = Vec::with_capacity(batch_pts.len());
+                    eval_chunk(&batch_pts, &mut active, &mut out_pts);
+                    out_pts
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Self {
+            func,
+            n_ao: n,
+            use_gpu,
+            shells,
+            cached_batches,
+            points,
+            gpu: None,
+            gpu_kernel_invocations: AtomicUsize::new(0),
+            gpu_fallback_invocations: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn gpu_kernel_invocations(&self) -> usize {
+        self.gpu_kernel_invocations.load(Ordering::Relaxed)
+    }
+
+    pub fn gpu_fallback_invocations(&self) -> usize {
+        self.gpu_fallback_invocations.load(Ordering::Relaxed)
+    }
+
+    /// Contracts the spin-polarized adiabatic XC kernel against a batch of symmetric transition density pairs
+    /// `(D_sym^alpha, D_sym^beta)`, returning `(V_fxc^alpha, V_fxc^beta)` for each pair.
+    pub fn contract_batch(&self, d_pairs: &[(Matrix2D, Matrix2D)]) -> Vec<(Matrix2D, Matrix2D)> {
+        if d_pairs.is_empty() {
+            return Vec::new();
+        }
+        let n = self.n_ao;
+        let nn = n * n;
+        for (da, db) in d_pairs {
+            assert_eq!(da.rows, n, "UksFxcKernel::contract_batch alpha rows mismatch");
+            assert_eq!(da.cols, n, "UksFxcKernel::contract_batch alpha cols mismatch");
+            assert_eq!(db.rows, n, "UksFxcKernel::contract_batch beta rows mismatch");
+            assert_eq!(db.cols, n, "UksFxcKernel::contract_batch beta cols mismatch");
+        }
+        if n == 0 || (self.gpu.is_none() && self.cached_batches.is_empty() && self.points.is_empty()) {
+            return vec![(Matrix2D::zeros(n, n), Matrix2D::zeros(n, n)); d_pairs.len()];
+        }
+
+        let is_gga = self.func.is_gga();
+        if let Some(ref gpu_state) = self.gpu {
+            let mut drg_a = gpu_state.drg_a.lock().unwrap();
+            let mut drg_b = gpu_state.drg_b.lock().unwrap();
+            let mut wv_a = gpu_state.wv_a.lock().unwrap();
+            let mut wv_b = gpu_state.wv_b.lock().unwrap();
+            let n_pts = gpu_state.pts_aligned.len();
+            let workers = rayon::current_num_threads().max(1);
+            let pt_chunk = n_pts.div_ceil(workers).max(1024);
+
+            let mut results = Vec::with_capacity(d_pairs.len());
+            for (idx_pair, (da, db)) in d_pairs.iter().enumerate() {
+                if gpu_state.grid.eval_rho_grad(&da.data, &mut drg_a)
+                    && gpu_state.grid.eval_rho_grad(&db.data, &mut drg_b)
+                {
+                    self.gpu_kernel_invocations.fetch_add(2, Ordering::Relaxed);
+                    wv_a.par_chunks_mut(pt_chunk * 4)
+                        .zip(wv_b.par_chunks_mut(pt_chunk * 4))
+                        .zip(drg_a.par_chunks(pt_chunk * 4))
+                        .zip(drg_b.par_chunks(pt_chunk * 4))
+                        .zip(gpu_state.pts_aligned.par_chunks(pt_chunk))
+                        .for_each(|((((wa_ch, wb_ch), ra_ch), rb_ch), pt_ch)| {
+                            for (g, pt) in pt_ch.iter().enumerate() {
+                                let o = g * 4;
+                                if pt.weight == 0.0 {
+                                    wa_ch[o..o + 4].fill(0.0);
+                                    wb_ch[o..o + 4].fill(0.0);
+                                    continue;
+                                }
+                                let (fa, fb) = eval_uks_fxc_point_response(
+                                    pt,
+                                    is_gga,
+                                    ra_ch[o],
+                                    [ra_ch[o + 1], ra_ch[o + 2], ra_ch[o + 3]],
+                                    rb_ch[o],
+                                    [rb_ch[o + 1], rb_ch[o + 2], rb_ch[o + 3]],
+                                );
+                                wa_ch[o..o + 4].copy_from_slice(&fa);
+                                wb_ch[o..o + 4].copy_from_slice(&fb);
+                            }
+                        });
+
+                    let mut va_lower = vec![0.0f64; nn];
+                    let mut vb_lower = vec![0.0f64; nn];
+                    if gpu_state.grid.accumulate_vxc(&wv_a, &mut va_lower)
+                        && gpu_state.grid.accumulate_vxc(&wv_b, &mut vb_lower)
+                    {
+                        self.gpu_kernel_invocations.fetch_add(2, Ordering::Relaxed);
+                        let mut va = Matrix2D { rows: n, cols: n, data: va_lower };
+                        let mut vb = Matrix2D { rows: n, cols: n, data: vb_lower };
+                        for i in 0..n {
+                            for j in 0..i {
+                                va.data[j * n + i] = va.data[i * n + j];
+                                vb.data[j * n + i] = vb.data[i * n + j];
+                            }
+                        }
+                        results.push((va, vb));
+                        continue;
+                    }
+                }
+                // GPU call failed mid-batch: fall back cleanly for remaining pairs using aligned active points
+                self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+                let active_pts: Vec<ActiveUksFxcPoint> = gpu_state
+                    .pts_aligned
+                    .iter()
+                    .copied()
+                    .filter(|p| p.weight != 0.0)
+                    .collect();
+                let mut rest = self.contract_points_cpu(&d_pairs[idx_pair..], &active_pts);
+                results.append(&mut rest);
+                return results;
+            }
+            return results;
+        } else if self.use_gpu {
+            self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.contract_batch_cpu(d_pairs)
+    }
+
+    fn contract_batch_cpu(&self, d_pairs: &[(Matrix2D, Matrix2D)]) -> Vec<(Matrix2D, Matrix2D)> {
+        let n = self.n_ao;
+        let nn = n * n;
+        let b_total = d_pairs.len();
+        let is_gga = self.func.is_gga();
+        let budget = fxc_budget_bytes();
+        let (workers, b_chunk) = fxc_workers_and_b_chunk(n, b_total * 2, budget);
+        let b_chunk = b_chunk.max(1).min(b_total);
+        let mut results = Vec::with_capacity(b_total);
+
+        for b_slice in d_pairs.chunks(b_chunk) {
+            let b_c = b_slice.len();
+            let mut va_all = vec![0.0f64; b_c * nn];
+            let mut vb_all = vec![0.0f64; b_c * nn];
+
+            if !self.cached_batches.is_empty() {
+                let c_chunk = self.cached_batches.len().div_ceil(workers.max(1)).max(1);
+                let (vc_a, vc_b) = self
+                    .cached_batches
+                    .par_chunks(c_chunk)
+                    .map(|batches| {
+                        let mut loc_a = vec![0.0f64; b_c * nn];
+                        let mut loc_b = vec![0.0f64; b_c * nn];
+                        let mut ma_sub = Vec::new();
+                        let mut mb_sub = Vec::new();
+                        let mut ta = Vec::new();
+                        let mut tb = Vec::new();
+                        let mut za = Vec::new();
+                        let mut zb = Vec::new();
+                        let mut va_sub = Vec::new();
+                        let mut vb_sub = Vec::new();
+                        let mut eta_a = [0.0f64; FXC_GEMM_BATCH];
+                        let mut eta_b = [0.0f64; FXC_GEMM_BATCH];
+                        let mut gxa = [0.0f64; FXC_GEMM_BATCH];
+                        let mut gya = [0.0f64; FXC_GEMM_BATCH];
+                        let mut gza = [0.0f64; FXC_GEMM_BATCH];
+                        let mut gxb = [0.0f64; FXC_GEMM_BATCH];
+                        let mut gyb = [0.0f64; FXC_GEMM_BATCH];
+                        let mut gzb = [0.0f64; FXC_GEMM_BATCH];
+                        let mut wva = [[0.0f64; 4]; FXC_GEMM_BATCH];
+                        let mut wvb = [[0.0f64; 4]; FXC_GEMM_BATCH];
+
+                        for cb in batches {
+                            let m = cb.ao_indices.len();
+                            let g_len = cb.pts.len();
+                            if m == 0 || g_len == 0 {
+                                continue;
+                            }
+                            let mm = m * m;
+                            let mg = m * g_len;
+                            let b_mm = b_c * mm;
+                            let b_mg = b_c * mg;
+                            if ma_sub.len() < b_mm {
+                                ma_sub.resize(b_mm, 0.0);
+                                mb_sub.resize(b_mm, 0.0);
+                                va_sub.resize(b_mm, 0.0);
+                                vb_sub.resize(b_mm, 0.0);
+                            }
+                            if ta.len() < b_mg {
+                                ta.resize(b_mg, 0.0);
+                                tb.resize(b_mg, 0.0);
+                                za.resize(b_mg, 0.0);
+                                zb.resize(b_mg, 0.0);
+                            }
+                            for (b, (da, db)) in b_slice.iter().enumerate() {
+                                let base = b * mm;
+                                for i in 0..m {
+                                    let mu = cb.ao_indices[i];
+                                    let sa = &da.data[mu * n..(mu + 1) * n];
+                                    let sb = &db.data[mu * n..(mu + 1) * n];
+                                    let dsta = &mut ma_sub[base + i * m..base + (i + 1) * m];
+                                    let dstb = &mut mb_sub[base + i * m..base + (i + 1) * m];
+                                    for j in 0..m {
+                                        let nu = cb.ao_indices[j];
+                                        dsta[j] = sa[nu];
+                                        dstb[j] = sb[nu];
+                                    }
+                                }
+                            }
+                            gemm_nn_into(b_c * m, g_len, m, &ma_sub[..b_mm], &cb.phi, &mut ta[..b_mg]);
+                            gemm_nn_into(b_c * m, g_len, m, &mb_sub[..b_mm], &cb.phi, &mut tb[..b_mg]);
+
+                            for b in 0..b_c {
+                                let ta_b = &ta[b * mg..(b + 1) * mg];
+                                let tb_b = &tb[b * mg..(b + 1) * mg];
+                                let za_b = &mut za[b * mg..(b + 1) * mg];
+                                let zb_b = &mut zb[b * mg..(b + 1) * mg];
+                                eta_a[..g_len].fill(0.0);
+                                eta_b[..g_len].fill(0.0);
+                                if is_gga {
+                                    gxa[..g_len].fill(0.0);
+                                    gya[..g_len].fill(0.0);
+                                    gza[..g_len].fill(0.0);
+                                    gxb[..g_len].fill(0.0);
+                                    gyb[..g_len].fill(0.0);
+                                    gzb[..g_len].fill(0.0);
+                                    for i in 0..m {
+                                        let off = i * g_len;
+                                        let p_r = &cb.phi[off..off + g_len];
+                                        let dx_r = &cb.dphi_x[off..off + g_len];
+                                        let dy_r = &cb.dphi_y[off..off + g_len];
+                                        let dz_r = &cb.dphi_z[off..off + g_len];
+                                        let ta_r = &ta_b[off..off + g_len];
+                                        let tb_r = &tb_b[off..off + g_len];
+                                        for g in 0..g_len {
+                                            let sa = ta_r[g];
+                                            let sb = tb_r[g];
+                                            eta_a[g] += p_r[g] * sa;
+                                            eta_b[g] += p_r[g] * sb;
+                                            gxa[g] += 2.0 * dx_r[g] * sa;
+                                            gya[g] += 2.0 * dy_r[g] * sa;
+                                            gza[g] += 2.0 * dz_r[g] * sa;
+                                            gxb[g] += 2.0 * dx_r[g] * sb;
+                                            gyb[g] += 2.0 * dy_r[g] * sb;
+                                            gzb[g] += 2.0 * dz_r[g] * sb;
+                                        }
+                                    }
+                                    for (g, pt) in cb.pts.iter().enumerate() {
+                                        let (fa, fb) = eval_uks_fxc_point_response(
+                                            pt,
+                                            true,
+                                            eta_a[g],
+                                            [gxa[g], gya[g], gza[g]],
+                                            eta_b[g],
+                                            [gxb[g], gyb[g], gzb[g]],
+                                        );
+                                        wva[g] = fa;
+                                        wvb[g] = fb;
+                                    }
+                                    for i in 0..m {
+                                        let off = i * g_len;
+                                        let p_r = &cb.phi[off..off + g_len];
+                                        let dx_r = &cb.dphi_x[off..off + g_len];
+                                        let dy_r = &cb.dphi_y[off..off + g_len];
+                                        let dz_r = &cb.dphi_z[off..off + g_len];
+                                        let za_r = &mut za_b[off..off + g_len];
+                                        let zb_r = &mut zb_b[off..off + g_len];
+                                        for g in 0..g_len {
+                                            za_r[g] = wva[g][0] * p_r[g]
+                                                + wva[g][1] * dx_r[g]
+                                                + wva[g][2] * dy_r[g]
+                                                + wva[g][3] * dz_r[g];
+                                            zb_r[g] = wvb[g][0] * p_r[g]
+                                                + wvb[g][1] * dx_r[g]
+                                                + wvb[g][2] * dy_r[g]
+                                                + wvb[g][3] * dz_r[g];
+                                        }
+                                    }
+                                } else {
+                                    for i in 0..m {
+                                        let off = i * g_len;
+                                        let p_r = &cb.phi[off..off + g_len];
+                                        let ta_r = &ta_b[off..off + g_len];
+                                        let tb_r = &tb_b[off..off + g_len];
+                                        for g in 0..g_len {
+                                            eta_a[g] += p_r[g] * ta_r[g];
+                                            eta_b[g] += p_r[g] * tb_r[g];
+                                        }
+                                    }
+                                    for (g, pt) in cb.pts.iter().enumerate() {
+                                        let (fa, fb) = eval_uks_fxc_point_response(
+                                            pt,
+                                            false,
+                                            eta_a[g],
+                                            [0.0; 3],
+                                            eta_b[g],
+                                            [0.0; 3],
+                                        );
+                                        wva[g] = fa;
+                                        wvb[g] = fb;
+                                    }
+                                    for i in 0..m {
+                                        let off = i * g_len;
+                                        let p_r = &cb.phi[off..off + g_len];
+                                        let za_r = &mut za_b[off..off + g_len];
+                                        let zb_r = &mut zb_b[off..off + g_len];
+                                        for g in 0..g_len {
+                                            za_r[g] = wva[g][0] * p_r[g];
+                                            zb_r[g] = wvb[g][0] * p_r[g];
+                                        }
+                                    }
+                                }
+                            }
+
+                            gemm_nt_into(b_c * m, m, g_len, &za[..b_mg], &cb.phi, &mut va_sub[..b_mm]);
+                            gemm_nt_into(b_c * m, m, g_len, &zb[..b_mg], &cb.phi, &mut vb_sub[..b_mm]);
+                            for b in 0..b_c {
+                                let vsa = &va_sub[b * mm..(b + 1) * mm];
+                                let vsb = &vb_sub[b * mm..(b + 1) * mm];
+                                let out_a = &mut loc_a[b * nn..(b + 1) * nn];
+                                let out_b = &mut loc_b[b * nn..(b + 1) * nn];
+                                for i in 0..m {
+                                    let mu = cb.ao_indices[i];
+                                    let ra_out = &mut out_a[mu * n..(mu + 1) * n];
+                                    let rb_out = &mut out_b[mu * n..(mu + 1) * n];
+                                    let vi = i * m;
+                                    for j in 0..=i {
+                                        let nu = cb.ao_indices[j];
+                                        ra_out[nu] += vsa[vi + j] + vsa[j * m + i];
+                                        rb_out[nu] += vsb[vi + j] + vsb[j * m + i];
+                                    }
+                                }
+                            }
+                        }
+                        (loc_a, loc_b)
+                    })
+                    .reduce(
+                        || (vec![0.0f64; b_c * nn], vec![0.0f64; b_c * nn]),
+                        |(mut a1, mut b1), (a2, b2)| {
+                            for (x, &y) in a1.iter_mut().zip(&a2) {
+                                *x += y;
+                            }
+                            for (x, &y) in b1.iter_mut().zip(&b2) {
+                                *x += y;
+                            }
+                            (a1, b1)
+                        },
+                    );
+                for idx in 0..(b_c * nn) {
+                    va_all[idx] += vc_a[idx];
+                    vb_all[idx] += vc_b[idx];
+                }
+            }
+
+            if !self.points.is_empty() {
+                let extra = self.contract_points_cpu(b_slice, &self.points);
+                for (b, (ea, eb)) in extra.into_iter().enumerate() {
+                    for i in 0..n {
+                        for j in 0..=i {
+                            va_all[b * nn + i * n + j] += ea.data[i * n + j];
+                            vb_all[b * nn + i * n + j] += eb.data[i * n + j];
+                        }
+                    }
+                }
+            }
+
+            for b in 0..b_c {
+                let mut va = Matrix2D::zeros(n, n);
+                let mut vb = Matrix2D::zeros(n, n);
+                let sa = &va_all[b * nn..(b + 1) * nn];
+                let sb = &vb_all[b * nn..(b + 1) * nn];
+                for i in 0..n {
+                    for j in 0..=i {
+                        let a_val = sa[i * n + j];
+                        let b_val = sb[i * n + j];
+                        va.data[i * n + j] = a_val;
+                        va.data[j * n + i] = a_val;
+                        vb.data[i * n + j] = b_val;
+                        vb.data[j * n + i] = b_val;
+                    }
+                }
+                results.push((va, vb));
+            }
+        }
+        results
+    }
+
+    fn contract_points_cpu(
+        &self,
+        d_pairs: &[(Matrix2D, Matrix2D)],
+        pts: &[ActiveUksFxcPoint],
+    ) -> Vec<(Matrix2D, Matrix2D)> {
+        let n = self.n_ao;
+        let nn = n * n;
+        let b_c = d_pairs.len();
+        let is_gga = self.func.is_gga();
+        let chunk_len = pts.len().div_ceil(rayon::current_num_threads().max(1)).max(FXC_CHUNK_SIZE);
+
+        let (va_all, vb_all) = pts
+            .par_chunks(chunk_len)
+            .map(|chunk| {
+                let mut loc_a = vec![0.0f64; b_c * nn];
+                let mut loc_b = vec![0.0f64; b_c * nn];
+                let mut active: Vec<AoGradVal> = Vec::with_capacity(n);
+                let mut sa_buf = vec![0.0f64; n];
+                let mut sb_buf = vec![0.0f64; n];
+                for pt in chunk {
+                    if pt.weight == 0.0 {
+                        continue;
+                    }
+                    eval_aos_grad(&self.shells, pt.coords, &mut active);
+                    let m = active.len();
+                    if m == 0 {
+                        continue;
+                    }
+                    for (b, (da, db)) in d_pairs.iter().enumerate() {
+                        let mut eta_a = 0.0;
+                        let mut eta_b = 0.0;
+                        let mut xi_a = [0.0f64; 3];
+                        let mut xi_b = [0.0f64; 3];
+                        for (ii, ai) in active.iter().enumerate() {
+                            let ra_row = &da.data[ai.mu * n..(ai.mu + 1) * n];
+                            let rb_row = &db.data[ai.mu * n..(ai.mu + 1) * n];
+                            let mut sa = 0.0;
+                            let mut sb = 0.0;
+                            for aj in active.iter() {
+                                sa += ra_row[aj.mu] * aj.val;
+                                sb += rb_row[aj.mu] * aj.val;
+                            }
+                            sa_buf[ii] = sa;
+                            sb_buf[ii] = sb;
+                            eta_a += ai.val * sa;
+                            eta_b += ai.val * sb;
+                            if is_gga {
+                                for q in 0..3 {
+                                    xi_a[q] += 2.0 * ai.grad[q] * sa;
+                                    xi_b[q] += 2.0 * ai.grad[q] * sb;
+                                }
+                            }
+                        }
+                        let (wva, wvb) =
+                            eval_uks_fxc_point_response(pt, is_gga, eta_a, xi_a, eta_b, xi_b);
+                        let out_a = &mut loc_a[b * nn..(b + 1) * nn];
+                        let out_b = &mut loc_b[b * nn..(b + 1) * nn];
+                        for (ii, ai) in active.iter().enumerate() {
+                            let za = wva[0] * ai.val
+                                + wva[1] * ai.grad[0]
+                                + wva[2] * ai.grad[1]
+                                + wva[3] * ai.grad[2];
+                            let zb = wvb[0] * ai.val
+                                + wvb[1] * ai.grad[0]
+                                + wvb[2] * ai.grad[1]
+                                + wvb[3] * ai.grad[2];
+                            let row_a = &mut out_a[ai.mu * n..(ai.mu + 1) * n];
+                            let row_b = &mut out_b[ai.mu * n..(ai.mu + 1) * n];
+                            for aj in active.iter().take(ii + 1) {
+                                let zja = wva[0] * aj.val
+                                    + wva[1] * aj.grad[0]
+                                    + wva[2] * aj.grad[1]
+                                    + wva[3] * aj.grad[2];
+                                let zjb = wvb[0] * aj.val
+                                    + wvb[1] * aj.grad[0]
+                                    + wvb[2] * aj.grad[1]
+                                    + wvb[3] * aj.grad[2];
+                                row_a[aj.mu] += za * aj.val + ai.val * zja;
+                                row_b[aj.mu] += zb * aj.val + ai.val * zjb;
+                            }
+                        }
+                    }
+                }
+                (loc_a, loc_b)
+            })
+            .reduce(
+                || (vec![0.0f64; b_c * nn], vec![0.0f64; b_c * nn]),
+                |(mut a1, mut b1), (a2, b2)| {
+                    for (x, &y) in a1.iter_mut().zip(&a2) {
+                        *x += y;
+                    }
+                    for (x, &y) in b1.iter_mut().zip(&b2) {
+                        *x += y;
+                    }
+                    (a1, b1)
+                },
+            );
+
+        let mut results = Vec::with_capacity(b_c);
+        for b in 0..b_c {
+            let mut va = Matrix2D::zeros(n, n);
+            let mut vb = Matrix2D::zeros(n, n);
+            let sa = &va_all[b * nn..(b + 1) * nn];
+            let sb = &vb_all[b * nn..(b + 1) * nn];
+            for i in 0..n {
+                for j in 0..=i {
+                    let av = sa[i * n + j];
+                    let bv = sb[i * n + j];
+                    va.data[i * n + j] = av;
+                    va.data[j * n + i] = av;
+                    vb.data[i * n + j] = bv;
+                    vb.data[j * n + i] = bv;
+                }
+            }
+            results.push((va, vb));
+        }
+        results
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1929,6 +3046,124 @@ mod tests {
                     "Tight-VRAM FxcKernel fallback mismatch vec={b}: max_err={max_err:.3e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_uks_fxc_closed_shell_equivalence_and_open_shell_4pt_fd() {
+        let (_mol, bs, grid, p0_tot, d_list) = build_water_fxc_inputs();
+        let n = bs.n_ao;
+        let mut p_half = p0_tot.clone();
+        for v in &mut p_half.data {
+            *v *= 0.5;
+        }
+        // Asymmetric open-shell ground-state densities (pa != pb)
+        let mut pa_asym = p_half.clone();
+        let mut pb_asym = p_half.clone();
+        for k in 0..(n * n) {
+            pa_asym.data[k] += 0.12 * d_list[0].data[k];
+            pb_asym.data[k] -= 0.08 * d_list[0].data[k];
+        }
+        let mut neg_d0 = d_list[0].clone();
+        for v in &mut neg_d0.data {
+            *v = -*v;
+        }
+
+        for func in [
+            XcFunctional::Svwn5,
+            XcFunctional::Pbe,
+            XcFunctional::B3lyp,
+            XcFunctional::Wb97xd,
+        ] {
+            // 1. Closed-shell Singlet & Triplet exact equivalence
+            let rks_k = FxcKernel::new(&bs, &grid, func, &p0_tot);
+            let uks_cs = UksFxcKernel::new(&bs, &grid, func, &p_half, &p_half);
+            let rks_s = rks_k.contract(&d_list[0], false);
+            let rks_t = rks_k.contract(&d_list[0], true);
+            let uks_out = uks_cs.contract_batch(&[
+                (d_list[0].clone(), d_list[0].clone()),
+                (d_list[0].clone(), neg_d0.clone()),
+            ]);
+            let err_s_a = rks_s
+                .data
+                .iter()
+                .zip(&uks_out[0].0.data)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            let err_s_b = rks_s
+                .data
+                .iter()
+                .zip(&uks_out[0].1.data)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            let err_t_a = rks_t
+                .data
+                .iter()
+                .zip(&uks_out[1].0.data)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            let err_t_b = rks_t
+                .data
+                .iter()
+                .zip(&uks_out[1].1.data)
+                .map(|(a, b)| (a + b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                err_s_a < 1e-11 && err_s_b < 1e-11,
+                "{func:?} UKS vs RKS singlet f_xc mismatch: a={err_s_a:.3e} b={err_s_b:.3e}"
+            );
+            assert!(
+                err_t_a < 1e-7 && err_t_b < 1e-7,
+                "{func:?} UKS vs RKS triplet f_xc mismatch: a={err_t_a:.3e} b={err_t_b:.3e}"
+            );
+
+            // 2. Asymmetric open-shell 4-pt central FD vs evaluate_vxc_uks
+            let uks_asym = UksFxcKernel::new(&bs, &grid, func, &pa_asym, &pb_asym);
+            let da = &d_list[0];
+            let db = &d_list[1];
+            let (va_got, vb_got) = &uks_asym.contract_batch(&[(da.clone(), db.clone())])[0];
+            let eps = 1e-5;
+            let eval_pert = |h: f64| -> (Matrix2D, Matrix2D) {
+                let mut pa_p = pa_asym.clone();
+                let mut pb_p = pb_asym.clone();
+                for k in 0..(n * n) {
+                    pa_p.data[k] += h * da.data[k];
+                    pb_p.data[k] += h * db.data[k];
+                }
+                let (_, va, vb) = evaluate_vxc_uks(&bs, &grid, func, &pa_p, &pb_p);
+                (va, vb)
+            };
+            let (vam2, vbm2) = eval_pert(-2.0 * eps);
+            let (vam1, vbm1) = eval_pert(-eps);
+            let (vap1, vbp1) = eval_pert(eps);
+            let (vap2, vbp2) = eval_pert(2.0 * eps);
+            let mut max_a = 0.0f64;
+            let mut max_b = 0.0f64;
+            for k in 0..(n * n) {
+                let fda = (vam2.data[k] - 8.0 * vam1.data[k] + 8.0 * vap1.data[k] - vap2.data[k])
+                    / (12.0 * eps);
+                let fdb = (vbm2.data[k] - 8.0 * vbm1.data[k] + 8.0 * vbp1.data[k] - vbp2.data[k])
+                    / (12.0 * eps);
+                max_a = max_a.max((va_got.data[k] - fda).abs());
+                max_b = max_b.max((vb_got.data[k] - fdb).abs());
+            }
+            assert!(
+                max_a < 1e-7 && max_b < 1e-7,
+                "{func:?} open-shell UksFxcKernel FD mismatch: a={max_a:.3e} b={max_b:.3e}"
+            );
+        }
+
+        // 3. GPU parity check when CUDA is available
+        if calchem_cuda::is_cuda_available() {
+            let _guard = crate::GPU_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let k_cpu = UksFxcKernel::new_with_gpu(&bs, &grid, XcFunctional::B3lyp, &pa_asym, &pb_asym, false);
+            let k_gpu = UksFxcKernel::new_with_gpu(&bs, &grid, XcFunctional::B3lyp, &pa_asym, &pb_asym, true);
+            let cpu_o = k_cpu.contract_batch(&[(d_list[0].clone(), d_list[1].clone())]);
+            let gpu_o = k_gpu.contract_batch(&[(d_list[0].clone(), d_list[1].clone())]);
+            let err_a = cpu_o[0].0.data.iter().zip(&gpu_o[0].0.data).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
+            let err_b = cpu_o[0].1.data.iter().zip(&gpu_o[0].1.data).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
+            assert!(err_a < 1e-11 && err_b < 1e-11, "UksFxcKernel GPU mismatch: a={err_a:.3e} b={err_b:.3e}");
+            assert!(k_gpu.gpu_kernel_invocations() >= 6 && k_gpu.gpu_fallback_invocations() == 0);
         }
     }
 }

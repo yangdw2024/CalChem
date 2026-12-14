@@ -5,7 +5,10 @@ use calchem_dft::{GridLevel, MolecularGrid, RksVxcEngine, UksVxcEngine, XcFuncti
 use calchem_int::{
     compute_ecp, compute_kinetic, compute_nuclear, compute_overlap, overlap_primitive, GaussianPair,
 };
-use calchem_model::{CalcError, Molecule, ScfDiagnostics, ScfOptions, ScfWavefunction, BOHR_TO_ANGSTROM};
+use calchem_model::{
+    CalcError, Molecule, ScfDiagnostics, ScfOptions, ScfWavefunction, UhfWavefunction,
+    BOHR_TO_ANGSTROM,
+};
 use calchem_scf::{
     diis::DiisState, sad_guess, sad_guess_uhf, should_use_direct,
     validate_direct_resources_and_options, validate_direct_resources_for_method,
@@ -1312,6 +1315,32 @@ pub fn run_scrf_unrestricted_with_grid(
     xc: Option<XcFunctional>,
     grid_level: GridLevel,
 ) -> Result<SolvationResult, CalcError> {
+    let rf = ReactionFieldSolver::build(mol, basis, opts)?;
+    let grid_opt = xc.map(|_| MolecularGrid::build_for_basis(mol, basis, grid_level));
+    run_scrf_unrestricted_inner_with_engines(
+        mol,
+        basis,
+        scf_opts,
+        opts,
+        xc,
+        grid_opt.as_ref(),
+        &rf,
+        true,
+    )
+    .map(|(res, _, _)| res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_scrf_unrestricted_inner_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    scf_opts: &ScfOptions,
+    opts: &SolvationOptions,
+    xc: Option<XcFunctional>,
+    grid_opt: Option<&MolecularGrid>,
+    rf: &ReactionFieldSolver,
+    compute_gas: bool,
+) -> Result<(SolvationResult, UhfWavefunction, calchem_scf::ScfReusableEngines), CalcError> {
     opts.model.validate_native()?;
     if let Some(func) = xc {
         func.validate_native()?;
@@ -1330,17 +1359,6 @@ pub fn run_scrf_unrestricted_with_grid(
             "Insufficient AO basis functions ({n}) for ({n_alpha}, {n_beta}) electrons"
         )));
     }
-
-    // Validate and construct reaction field solver BEFORE running gas-phase SCF.
-    let rf = ReactionFieldSolver::build(mol, basis, opts)?;
-
-    let grid_opt = xc.map(|_| MolecularGrid::build_for_basis(mol, basis, grid_level));
-    let gas_wf = match (xc, &grid_opt) {
-        (None, _) => calchem_scf::uhf(mol, basis, scf_opts)?,
-        (Some(func), Some(grid)) => calchem_scf::uks_with_grid(mol, basis, func, grid, scf_opts)?,
-        _ => unreachable!(),
-    };
-    let gas_energy = gas_wf.total_energy_hartree;
 
     let s = compute_overlap(basis);
     let t = compute_kinetic(basis);
@@ -1557,7 +1575,7 @@ pub fn run_scrf_unrestricted_with_grid(
     // 1 clean full tight_base rebuild at converged (pa, pb), with commutator/density verification.
     let fp_density_tol = scf_opts.conv_density;
     let fp_comm_tol = (scf_opts.conv_density * 100.0).max(1e-6);
-    let build_uks_scrf_fock = |pa_cur: &Matrix2D, pb_cur: &Matrix2D| -> Result<(Vec<f64>, Matrix2D, Matrix2D, f64), CalcError> {
+    let build_uks_scrf_fock = |pa_cur: &Matrix2D, pb_cur: &Matrix2D| -> Result<(Vec<f64>, Matrix2D, Matrix2D, f64, f64), CalcError> {
         let (ga_full, gb_full) = fock_builder.build_2e_with_thresh(
             basis,
             pa_cur,
@@ -1585,17 +1603,18 @@ pub fn run_scrf_unrestricted_with_grid(
                 + pb_cur.data[i] * (h_core.data[i] + 0.5 * gb_full.data[i]);
         }
         let e_tot = e_1e_2e + e_xc + e_nuc + e_disp + e_solv_elec;
-        Ok((q, fa, fb, e_tot))
+        Ok((q, fa, fb, e_tot, e_solv_elec))
     };
     let comm_spin = |f_cur: &Matrix2D, p_cur: &Matrix2D| -> Matrix2D {
         calchem_scf::scf_commutator(f_cur, p_cur, &s, &x, &xt)
     };
 
-    let (mut q_converged, mut final_fa, mut final_fb, mut e_final) = build_uks_scrf_fock(&pa, &pb)?;
+    let (mut q_converged, mut final_fa, mut final_fb, mut e_final, mut e_solv_elec_final) =
+        build_uks_scrf_fock(&pa, &pb)?;
     let err_0 = stack_mat(&comm_spin(&final_fa, &pa), &comm_spin(&final_fb, &pb));
     let comm_norm_0 = frobenius_norm(&err_0);
     let (mut final_evals, mut final_coeffs, pa_cand) = diagonalize_fock_uhf(&final_fa, &x, &xt, n_alpha)?;
-    let (_, _, pb_cand) = diagonalize_fock_uhf(&final_fb, &x, &xt, n_beta)?;
+    let (mut final_evals_b, mut final_coeffs_b, pb_cand) = diagonalize_fock_uhf(&final_fb, &x, &xt, n_beta)?;
     let diff_cand = rms_diff(&pa_cand, &pa).max(rms_diff(&pb_cand, &pb));
 
     if !(comm_norm_0 <= fp_comm_tol && diff_cand < fp_density_tol) {
@@ -1606,21 +1625,24 @@ pub fn run_scrf_unrestricted_with_grid(
         }
         pa = pa_cand;
         pb = pb_cand;
-        let (q1, fa1, fb1, e1) = build_uks_scrf_fock(&pa, &pb)?;
+        let (q1, fa1, fb1, e1, es1) = build_uks_scrf_fock(&pa, &pb)?;
         q_converged = q1;
         final_fa = fa1;
         final_fb = fb1;
         e_final = e1;
+        e_solv_elec_final = es1;
 
         for fp_step in 1..25 {
             let err_cur = stack_mat(&comm_spin(&final_fa, &pa), &comm_spin(&final_fb, &pb));
             let comm_norm = frobenius_norm(&err_cur);
             if comm_norm <= fp_comm_tol && fp_step == 1 {
                 let (ea_c, ca_c, pa_c) = diagonalize_fock_uhf(&final_fa, &x, &xt, n_alpha)?;
-                let (_, _, pb_c) = diagonalize_fock_uhf(&final_fb, &x, &xt, n_beta)?;
+                let (eb_c, cb_c, pb_c) = diagonalize_fock_uhf(&final_fb, &x, &xt, n_beta)?;
                 if rms_diff(&pa_c, &pa).max(rms_diff(&pb_c, &pb)) < fp_density_tol {
                     final_evals = ea_c;
                     final_coeffs = ca_c;
+                    final_evals_b = eb_c;
+                    final_coeffs_b = cb_c;
                     break;
                 }
             }
@@ -1632,7 +1654,7 @@ pub fn run_scrf_unrestricted_with_grid(
                 (final_fa.clone(), final_fb.clone())
             };
             let (ea_n, ca_n, mut pa_n) = diagonalize_fock_uhf(&fa_step, &x, &xt, n_alpha)?;
-            let (_, _, mut pb_n) = diagonalize_fock_uhf(&fb_step, &x, &xt, n_beta)?;
+            let (eb_n, cb_n, mut pb_n) = diagonalize_fock_uhf(&fb_step, &x, &xt, n_beta)?;
             if !scf_opts.use_diis {
                 let damp = if scf_opts.damping > 0.0 && scf_opts.damping < 1.0 { scf_opts.damping } else { 0.2 };
                 for idx in 0..pa_n.data.len() {
@@ -1645,25 +1667,31 @@ pub fn run_scrf_unrestricted_with_grid(
             pb = pb_n;
             final_evals = ea_n;
             final_coeffs = ca_n;
-            let (qn, fan, fbn, en) = build_uks_scrf_fock(&pa, &pb)?;
+            final_evals_b = eb_n;
+            final_coeffs_b = cb_n;
+            let (qn, fan, fbn, en, esn) = build_uks_scrf_fock(&pa, &pb)?;
             q_converged = qn;
             final_fa = fan;
             final_fb = fbn;
             e_final = en;
+            e_solv_elec_final = esn;
             let norm_cur = frobenius_norm(&stack_mat(&comm_spin(&final_fa, &pa), &comm_spin(&final_fb, &pb)));
             if diff < fp_density_tol && norm_cur <= fp_comm_tol {
                 let (ea_e, ca_e, pa_e) = diagonalize_fock_uhf(&final_fa, &x, &xt, n_alpha)?;
-                let (_, _, pb_e) = diagonalize_fock_uhf(&final_fb, &x, &xt, n_beta)?;
+                let (eb_e, cb_e, pb_e) = diagonalize_fock_uhf(&final_fb, &x, &xt, n_beta)?;
                 if rms_diff(&pa_e, &pa).max(rms_diff(&pb_e, &pb)) < fp_density_tol {
                     final_evals = ea_e;
                     final_coeffs = ca_e;
+                    final_evals_b = eb_e;
+                    final_coeffs_b = cb_e;
                     pa = pa_e;
                     pb = pb_e;
-                    let (qe, fae, fbe, ee) = build_uks_scrf_fock(&pa, &pb)?;
+                    let (qe, fae, fbe, ee, ese) = build_uks_scrf_fock(&pa, &pb)?;
                     q_converged = qe;
                     final_fa = fae;
                     final_fb = fbe;
                     e_final = ee;
+                    e_solv_elec_final = ese;
                     let norm_ex = frobenius_norm(&stack_mat(&comm_spin(&final_fa, &pa), &comm_spin(&final_fb, &pb)));
                     if norm_ex <= fp_comm_tol {
                         break;
@@ -1686,8 +1714,20 @@ pub fn run_scrf_unrestricted_with_grid(
     let (cds_hartree, cds_kcal_mol, reported_area_a2) =
         compute_cds_energy(mol, opts, cav_area_a2);
     let solvated_energy = e_prev + cds_hartree;
-    let delta_g_solv_hartree = solvated_energy - gas_energy;
+    let (gas_energy, delta_g_solv_hartree, delta_g_elec_kcal_mol) = if compute_gas {
+        let gas_wf = match (xc, grid_opt) {
+            (None, _) => calchem_scf::uhf(mol, basis, scf_opts)?,
+            (Some(func), Some(grid)) => calchem_scf::uks_with_grid(mol, basis, func, grid, scf_opts)?,
+            _ => unreachable!(),
+        };
+        let gas_e = gas_wf.total_energy_hartree;
+        let dg = solvated_energy - gas_e;
+        (gas_e, dg, (dg - cds_hartree) * HARTREE_TO_KCAL_MOL)
+    } else {
+        (0.0, 0.0, e_solv_elec_final * HARTREE_TO_KCAL_MOL)
+    };
 
+    let engines = fock_builder.reusable_engines();
     let (f_gpu_k, f_gpu_fb, rij_trunc) = fock_builder.telemetry();
     let (vxc_gpu_k, vxc_gpu_fb) = vxc_engine.as_ref().map_or((0, 0), |e| e.telemetry());
     let gpu_k = f_gpu_k + vxc_gpu_k;
@@ -1703,6 +1743,33 @@ pub fn run_scrf_unrestricted_with_grid(
         rij_metric_truncated_modes: rij_trunc,
         jfit_basis: scf_opts.jfit_basis,
         lindep_dropped_modes,
+    };
+
+    let s_squared = calchem_scf::uhf_s_squared(&pa, &pb, &s, n_alpha, n_beta);
+    let ca_padded = calchem_scf::pad_mo_to_cart(&final_coeffs, n);
+    let cb_padded = calchem_scf::pad_mo_to_cart(&final_coeffs_b, n);
+
+    let uhf_wf = UhfWavefunction {
+        density_fitting: scf_opts.density_fitting,
+        use_cosx: scf_opts.use_cosx,
+        cosx_grid: scf_opts.cosx_grid,
+        converged,
+        iterations: used_iter,
+        total_energy_hartree: solvated_energy,
+        electronic_energy_hartree: e_prev - e_nuc,
+        nuclear_repulsion_hartree: e_nuc,
+        n_ao: n,
+        n_alpha,
+        n_beta,
+        mo_energies_alpha: final_evals.clone(),
+        mo_energies_beta: final_evals_b,
+        mo_coefficients_alpha: ca_padded.clone(),
+        mo_coefficients_beta: cb_padded,
+        density_alpha: pa.data.clone(),
+        density_beta: pb.data.clone(),
+        s_squared,
+        overlap_matrix: s.data.clone(),
+        diagnostics: diag.clone(),
     };
 
     let mut mo_occupations = vec![0.0f64; n_mo];
@@ -1723,7 +1790,7 @@ pub fn run_scrf_unrestricted_with_grid(
         n_mo,
         mo_energies: final_evals,
         mo_occupations,
-        mo_coefficients: calchem_scf::pad_mo_to_cart(&final_coeffs, n),
+        mo_coefficients: ca_padded,
         density_alpha: pa.data,
         density_beta: Some(pb.data),
         fock_alpha: final_fa.data,
@@ -1734,21 +1801,25 @@ pub fn run_scrf_unrestricted_with_grid(
 
     let total_q: f64 = q_converged.iter().sum();
 
-    Ok(SolvationResult {
-        solvated_energy,
-        gas_energy,
-        delta_g_solv: delta_g_solv_hartree,
-        delta_g_solv_kcal_mol: delta_g_solv_hartree * HARTREE_TO_KCAL_MOL,
-        delta_g_elec_kcal_mol: (delta_g_solv_hartree - cds_hartree) * HARTREE_TO_KCAL_MOL,
-        delta_g_cds_kcal_mol: cds_kcal_mol,
-        cavity_surface_area_angstrom2: reported_area_a2,
-        total_surface_charge: total_q,
-        surface_charges: q_converged,
-        tessera_coords_bohr: tessera_coords,
-        scf_iterations: used_iter,
-        converged,
-        wavefunction: wf,
-    })
+    Ok((
+        SolvationResult {
+            solvated_energy,
+            gas_energy,
+            delta_g_solv: delta_g_solv_hartree,
+            delta_g_solv_kcal_mol: delta_g_solv_hartree * HARTREE_TO_KCAL_MOL,
+            delta_g_elec_kcal_mol,
+            delta_g_cds_kcal_mol: cds_kcal_mol,
+            cavity_surface_area_angstrom2: reported_area_a2,
+            total_surface_charge: total_q,
+            surface_charges: q_converged,
+            tessera_coords_bohr: tessera_coords,
+            scf_iterations: used_iter,
+            converged,
+            wavefunction: wf,
+        },
+        uhf_wf,
+        engines,
+    ))
 }
 
 /// Unified entrypoint for SCRF solvation calculations across HF and DFT (default grid).

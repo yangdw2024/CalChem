@@ -34,6 +34,7 @@ pub use scrf::{
 pub use smd::compute_smd_cds_energy;
 pub use solvent::{SmdDescriptors, Solvent, SolventModel};
 pub use tddft::{
-    build_lr_pcm_kernel, run_scrf_tddft, run_scrf_tddft_with_engines, LrPcmKernel,
-    SolvatedTddftResult, SolvationResponseMode,
+    build_lr_pcm_kernel, run_scrf_tddft, run_scrf_tddft_with_engines, run_scrf_uks_tddft,
+    run_scrf_uks_tddft_with_engines, LrPcmKernel, SolvatedTddftResult, SolvatedUksTddftResult,
+    SolvationResponseMode,
 };

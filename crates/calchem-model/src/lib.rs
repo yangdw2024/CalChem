@@ -463,6 +463,34 @@ pub struct UhfWavefunction {
 }
 
 impl UhfWavefunction {
+    /// Number of molecular orbitals per spin channel (`n_mo <= n_ao`).
+    pub fn n_mo(&self) -> usize {
+        self.mo_energies_alpha.len()
+    }
+
+    /// Returns the row stride of `mo_coefficients_alpha` and `mo_coefficients_beta`
+    /// (`n_ao` for padded `n_ao x n_ao` storage, `n_mo` for compact `n_ao x n_mo` storage),
+    /// or `None` if dimensions are inconsistent.
+    pub fn mo_row_stride(&self) -> Option<usize> {
+        let n_mo = self.mo_energies_alpha.len();
+        if self.n_ao == 0
+            || n_mo == 0
+            || n_mo > self.n_ao
+            || self.mo_energies_beta.len() != n_mo
+        {
+            return None;
+        }
+        let na = self.mo_coefficients_alpha.len();
+        let nb = self.mo_coefficients_beta.len();
+        if na == self.n_ao * self.n_ao && nb == self.n_ao * self.n_ao {
+            Some(self.n_ao)
+        } else if na == self.n_ao * n_mo && nb == self.n_ao * n_mo {
+            Some(n_mo)
+        } else {
+            None
+        }
+    }
+
     /// Spin-summed density `P = P^a + P^b`.
     pub fn total_density(&self) -> Vec<f64> {
         self.density_alpha

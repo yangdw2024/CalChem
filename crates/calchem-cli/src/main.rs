@@ -485,6 +485,9 @@ fn parse_args() -> Result<CliArgs, String> {
     if task != Task::TdDft && td_set && root.is_none() {
         return Err("--td-mode/--spin/--nstates require --task tddft (or --root with --task grad/opt)".into());
     }
+    if task == Task::TdDft && spin_set && matches!(method, Method::Uhf | Method::Uks) {
+        return Err("--spin (singlet/triplet/both) is only valid for closed-shell rhf/rks TD-DFT; unrestricted uhf/uks TD-DFT solves the full spin-orbital manifold automatically".into());
+    }
     if task != Task::Freq && freq_set {
         return Err("--freq-step/--freq-jobs require --task freq".into());
     }
@@ -747,11 +750,29 @@ struct ExcitedStateJson {
     label: String,
     residual_norm_hartree: Option<f64>,
     multiplicity: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    s_squared: Option<f64>,
     dominant_transitions: Vec<calchem_tddft::OrbitalTransition>,
     state: usize,
     energy_ev: f64,
     wavelength_nm: f64,
     oscillator_strength: f64,
+}
+
+impl From<&calchem_tddft::ExcitedState> for ExcitedStateJson {
+    fn from(state: &calchem_tddft::ExcitedState) -> Self {
+        Self {
+            state: state.state_index,
+            label: state.label.clone(),
+            residual_norm_hartree: state.residual_norm_hartree,
+            multiplicity: state.multiplicity,
+            s_squared: state.s_squared,
+            dominant_transitions: state.dominant_transitions.clone(),
+            energy_ev: state.excitation_energy_ev,
+            wavelength_nm: state.wavelength_nm,
+            oscillator_strength: state.oscillator_strength,
+        }
+    }
 }
 
 fn emit_output(report: &JsonReport, as_json: bool, out_file: Option<&str>) -> Result<(), String> {
@@ -782,9 +803,21 @@ fn emit_output(report: &JsonReport, as_json: bool, out_file: Option<&str>) -> Re
             s.push_str("\n----------------------------------------------------------------------\n");
             s.push_str("                     TD-DFT EXCITED STATE SPECTRUM                   \n");
             s.push_str("----------------------------------------------------------------------\n");
-            s.push_str(" State     Energy (eV)     Wavelength (nm)     Oscillator Strength (f)\n");
-            for st in states {
-                s.push_str(&format!("  {:>3}       {:.4}           {:.2}                 {:.6}\n", st.label, st.energy_ev, st.wavelength_nm, st.oscillator_strength));
+            let has_s2 = states.iter().any(|st| st.s_squared.is_some());
+            if has_s2 {
+                s.push_str(" State     Energy (eV)     Wavelength (nm)     Oscillator Strength (f)    <S^2>\n");
+                for st in states {
+                    let s2_str = st.s_squared.map_or_else(|| "   -  ".to_string(), |v| format!("{v:.4}"));
+                    s.push_str(&format!(
+                        "  {:>3}       {:.4}           {:.2}                 {:.6}              {}\n",
+                        st.label, st.energy_ev, st.wavelength_nm, st.oscillator_strength, s2_str
+                    ));
+                }
+            } else {
+                s.push_str(" State     Energy (eV)     Wavelength (nm)     Oscillator Strength (f)\n");
+                for st in states {
+                    s.push_str(&format!("  {:>3}       {:.4}           {:.2}                 {:.6}\n", st.label, st.energy_ev, st.wavelength_nm, st.oscillator_strength));
+                }
             }
         }
 
@@ -990,11 +1023,12 @@ fn run() -> Result<(), String> {
     if cli.task == Task::Freq && solv.is_some() && matches!(cli.method, Method::Uhf | Method::Uks) {
         return Err("Liquid-phase --task freq currently requires a closed-shell restricted reference (rhf/rks)".into());
     }
-    if cli.write_fchk.is_some() && solv.is_some() && matches!(cli.method, Method::Uhf | Method::Uks) {
-        return Err("--write-fchk with --solv currently requires a closed-shell restricted reference (rhf/rks)".into());
-    }
-    if cli.task == Task::TdDft && matches!(cli.method, Method::Uhf | Method::Uks) {
-        return Err("TD response requires a closed-shell restricted reference".into());
+    if cli.write_fchk.is_some()
+        && solv.is_some()
+        && cli.task != Task::TdDft
+        && matches!(cli.method, Method::Uhf | Method::Uks)
+    {
+        return Err("--write-fchk with --solv currently requires a closed-shell restricted reference (rhf/rks) for non-TD tasks".into());
     }
     if cli.root.is_some() && mol.multiplicity != 1 {
         return Err(format!(
@@ -1146,16 +1180,7 @@ fn run() -> Result<(), String> {
                 res.tddft
                     .states
                     .iter()
-                    .map(|state| ExcitedStateJson {
-                        state: state.state_index,
-                        label: state.label.clone(),
-                        residual_norm_hartree: state.residual_norm_hartree,
-                        multiplicity: state.multiplicity,
-                        dominant_transitions: state.dominant_transitions.clone(),
-                        energy_ev: state.excitation_energy_ev,
-                        wavelength_nm: state.wavelength_nm,
-                        oscillator_strength: state.oscillator_strength,
-                    })
+                    .map(ExcitedStateJson::from)
                     .collect(),
             );
         }
@@ -1263,16 +1288,7 @@ fn run() -> Result<(), String> {
                 td_res
                     .states
                     .iter()
-                    .map(|state| ExcitedStateJson {
-                        state: state.state_index,
-                        label: state.label.clone(),
-                        residual_norm_hartree: state.residual_norm_hartree,
-                        multiplicity: state.multiplicity,
-                        dominant_transitions: state.dominant_transitions.clone(),
-                        energy_ev: state.excitation_energy_ev,
-                        wavelength_nm: state.wavelength_nm,
-                        oscillator_strength: state.oscillator_strength,
-                    })
+                    .map(ExcitedStateJson::from)
                     .collect(),
             );
         }
@@ -1373,73 +1389,118 @@ fn run() -> Result<(), String> {
                 scf_options: opts.clone(),
                 ..Default::default()
             };
-            let res = calchem_solv::run_scrf_tddft(
-                &mol,
-                &basis,
-                is_dft.then_some(xc),
-                &solv_opts,
-                &td_opts,
-                response_mode,
-            )
-            .map_err(|e| e.to_string())?;
-            let required = if cli.spin == SpinManifold::Both { 2 } else { 1 };
-            if res.tddft.states.len() / required != cli.nstates {
-                return Err(format!(
-                    "Requested {} roots per manifold, obtained {} total roots",
-                    cli.nstates,
-                    res.tddft.states.len()
-                ));
-            }
-            scf = (&res.wavefunction).into();
-            task_converged = res.converged;
-            if cli.write_fchk.is_some() {
-                fchk_payload = Some((
-                    mol.clone(),
-                    basis.clone(),
-                    OwnedFchkWfn::Restricted(res.wavefunction.clone()),
-                ));
-            }
-            e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
-            let disp_val = e_disp.unwrap_or(0.0);
-            final_energy = res.solvated_energy_hartree + disp_val;
-            extra_gpu_kernels += res.tddft.gpu_kernel_invocations;
-            extra_gpu_fallbacks += res.tddft.gpu_fallback_invocations;
-            settings = serde_json::json!({
-                "solvation": "lr_pcm",
-                "model": model,
-                "solvent": name,
-                "cav_radii": resolved_cav_radii,
-                "response_mode": res.response_mode,
-                "response_epsilon": res.response_epsilon,
-                "solvated_energy_hartree": final_energy,
-                "electrostatic_interaction_kcal_mol": res.electrostatic_interaction_kcal_mol,
-                "cds_kcal_mol": res.cds_kcal_mol,
-                "cavity_surface_area_angstrom2": res.cavity_surface_area_angstrom2,
-                "total_surface_charge": res.total_surface_charge,
-                "td_mode": if cli.tda { "tda" } else { "lr" },
-                "manifold": cli.spin,
-                "roots_per_manifold": cli.nstates,
-                "occupied": res.tddft.n_occ,
-                "virtual": res.tddft.n_virt,
-                "singlet_iterations": res.tddft.davidson_iterations_singlet,
-                "triplet_iterations": res.tddft.davidson_iterations_triplet,
-                "tddft_gpu_kernel_invocations": res.tddft.gpu_kernel_invocations,
-                "tddft_gpu_fallback_invocations": res.tddft.gpu_fallback_invocations
-            });
-            let mut states = Vec::new();
-            for state in &res.tddft.states {
-                states.push(ExcitedStateJson {
-                    state: state.state_index,
-                    label: state.label.clone(),
-                    residual_norm_hartree: state.residual_norm_hartree,
-                    multiplicity: state.multiplicity,
-                    dominant_transitions: state.dominant_transitions.clone(),
-                    energy_ev: state.excitation_energy_ev,
-                    wavelength_nm: state.wavelength_nm,
-                    oscillator_strength: state.oscillator_strength,
+            if matches!(cli.method, Method::Uhf | Method::Uks) {
+                let res = calchem_solv::run_scrf_uks_tddft(
+                    &mol,
+                    &basis,
+                    is_dft.then_some(xc),
+                    &solv_opts,
+                    &td_opts,
+                    response_mode,
+                )
+                .map_err(|e| e.to_string())?;
+                if res.tddft.states.len() != cli.nstates {
+                    return Err(format!(
+                        "Requested {} unrestricted roots, obtained {}",
+                        cli.nstates,
+                        res.tddft.states.len()
+                    ));
+                }
+                scf = (&res.wavefunction).into();
+                task_converged = res.converged;
+                if cli.write_fchk.is_some() {
+                    fchk_payload = Some((
+                        mol.clone(),
+                        basis.clone(),
+                        OwnedFchkWfn::Unrestricted(res.wavefunction.clone()),
+                    ));
+                }
+                e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
+                let disp_val = e_disp.unwrap_or(0.0);
+                final_energy = res.solvated_energy_hartree + disp_val;
+                extra_gpu_kernels += res.tddft.gpu_kernel_invocations;
+                extra_gpu_fallbacks += res.tddft.gpu_fallback_invocations;
+                settings = serde_json::json!({
+                    "solvation": "lr_pcm",
+                    "model": model,
+                    "solvent": name,
+                    "cav_radii": resolved_cav_radii,
+                    "response_mode": res.response_mode,
+                    "response_epsilon": res.response_epsilon,
+                    "solvated_energy_hartree": final_energy,
+                    "electrostatic_interaction_kcal_mol": res.electrostatic_interaction_kcal_mol,
+                    "cds_kcal_mol": res.cds_kcal_mol,
+                    "cavity_surface_area_angstrom2": res.cavity_surface_area_angstrom2,
+                    "total_surface_charge": res.total_surface_charge,
+                    "td_mode": if cli.tda { "tda" } else { "lr" },
+                    "manifold": "unrestricted",
+                    "roots": cli.nstates,
+                    "ground_s_squared": res.tddft.ground_s_squared,
+                    "occupied_alpha": res.tddft.n_occ_alpha,
+                    "virtual_alpha": res.tddft.n_virt_alpha,
+                    "occupied_beta": res.tddft.n_occ_beta,
+                    "virtual_beta": res.tddft.n_virt_beta,
+                    "davidson_iterations": res.tddft.davidson_iterations,
+                    "tddft_gpu_kernel_invocations": res.tddft.gpu_kernel_invocations,
+                    "tddft_gpu_fallback_invocations": res.tddft.gpu_fallback_invocations
                 });
+                excited_states_out = Some(res.tddft.states.iter().map(ExcitedStateJson::from).collect());
+            } else {
+                let res = calchem_solv::run_scrf_tddft(
+                    &mol,
+                    &basis,
+                    is_dft.then_some(xc),
+                    &solv_opts,
+                    &td_opts,
+                    response_mode,
+                )
+                .map_err(|e| e.to_string())?;
+                let required = if cli.spin == SpinManifold::Both { 2 } else { 1 };
+                if res.tddft.states.len() / required != cli.nstates {
+                    return Err(format!(
+                        "Requested {} roots per manifold, obtained {} total roots",
+                        cli.nstates,
+                        res.tddft.states.len()
+                    ));
+                }
+                scf = (&res.wavefunction).into();
+                task_converged = res.converged;
+                if cli.write_fchk.is_some() {
+                    fchk_payload = Some((
+                        mol.clone(),
+                        basis.clone(),
+                        OwnedFchkWfn::Restricted(res.wavefunction.clone()),
+                    ));
+                }
+                e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
+                let disp_val = e_disp.unwrap_or(0.0);
+                final_energy = res.solvated_energy_hartree + disp_val;
+                extra_gpu_kernels += res.tddft.gpu_kernel_invocations;
+                extra_gpu_fallbacks += res.tddft.gpu_fallback_invocations;
+                settings = serde_json::json!({
+                    "solvation": "lr_pcm",
+                    "model": model,
+                    "solvent": name,
+                    "cav_radii": resolved_cav_radii,
+                    "response_mode": res.response_mode,
+                    "response_epsilon": res.response_epsilon,
+                    "solvated_energy_hartree": final_energy,
+                    "electrostatic_interaction_kcal_mol": res.electrostatic_interaction_kcal_mol,
+                    "cds_kcal_mol": res.cds_kcal_mol,
+                    "cavity_surface_area_angstrom2": res.cavity_surface_area_angstrom2,
+                    "total_surface_charge": res.total_surface_charge,
+                    "td_mode": if cli.tda { "tda" } else { "lr" },
+                    "manifold": cli.spin,
+                    "roots_per_manifold": cli.nstates,
+                    "occupied": res.tddft.n_occ,
+                    "virtual": res.tddft.n_virt,
+                    "singlet_iterations": res.tddft.davidson_iterations_singlet,
+                    "triplet_iterations": res.tddft.davidson_iterations_triplet,
+                    "tddft_gpu_kernel_invocations": res.tddft.gpu_kernel_invocations,
+                    "tddft_gpu_fallback_invocations": res.tddft.gpu_fallback_invocations
+                });
+                excited_states_out = Some(res.tddft.states.iter().map(ExcitedStateJson::from).collect());
             }
-            excited_states_out = Some(states);
         }
         Task::Energy | Task::Gradient | Task::TdDft => {
             let start = Instant::now();
@@ -1482,50 +1543,85 @@ fn run() -> Result<(), String> {
             grad_out = Some(g);
             }
             if cli.task == Task::TdDft {
-            let td_opts = calchem_tddft::TddftOptions {
-                n_states: cli.nstates,
-                tda: cli.tda,
-                manifold: cli.spin,
-                grid_level,
-                scf_options: opts.clone(),
-                ..Default::default()
-            };
-            let GasPoint::Restricted(wfn, xc_grid, engines) = &point else { return Err("TD requires restricted orbitals".into()); };
-            let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
-                &mol,
-                &basis,
-                wfn,
-                xc_grid.as_ref().map(|(f, g)| (*f, g)),
-                &td_opts,
-                None,
-                Some(engines),
-            )
-            .map_err(|e| e.to_string())?;
-            let required = if cli.spin == SpinManifold::Both { 2 } else { 1 };
-            if td_res.states.len() / required != cli.nstates { return Err(format!("Requested {} roots per manifold, obtained {} total roots",cli.nstates,td_res.states.len())); }
-            extra_gpu_kernels += td_res.gpu_kernel_invocations;
-            extra_gpu_fallbacks += td_res.gpu_fallback_invocations;
-            settings = serde_json::json!({
-                "td_mode": if cli.tda {"tda"} else {"lr"},
-                "manifold": cli.spin,
-                "roots_per_manifold": cli.nstates,
-                "occupied": td_res.n_occ,
-                "virtual": td_res.n_virt,
-                "singlet_iterations": td_res.davidson_iterations_singlet,
-                "triplet_iterations": td_res.davidson_iterations_triplet,
-                "tddft_gpu_kernel_invocations": td_res.gpu_kernel_invocations,
-                "tddft_gpu_fallback_invocations": td_res.gpu_fallback_invocations
-            });
-            let mut states = Vec::new();
-            for state in &td_res.states {
-                states.push(ExcitedStateJson {
-                    state: state.state_index, label: state.label.clone(), residual_norm_hartree: state.residual_norm_hartree, multiplicity: state.multiplicity, dominant_transitions: state.dominant_transitions.clone(),
-                    energy_ev: state.excitation_energy_ev,
-                    wavelength_nm: state.wavelength_nm,
-                    oscillator_strength: state.oscillator_strength,
-                });
-            }
-            excited_states_out = Some(states);
+                let td_opts = calchem_tddft::TddftOptions {
+                    n_states: cli.nstates,
+                    tda: cli.tda,
+                    manifold: cli.spin,
+                    grid_level,
+                    scf_options: opts.clone(),
+                    ..Default::default()
+                };
+                match &point {
+                    GasPoint::Restricted(wfn, xc_grid, engines) => {
+                        let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
+                            &mol,
+                            &basis,
+                            wfn,
+                            xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                            &td_opts,
+                            None,
+                            Some(engines),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let required = if cli.spin == SpinManifold::Both { 2 } else { 1 };
+                        if td_res.states.len() / required != cli.nstates {
+                            return Err(format!(
+                                "Requested {} roots per manifold, obtained {} total roots",
+                                cli.nstates,
+                                td_res.states.len()
+                            ));
+                        }
+                        extra_gpu_kernels += td_res.gpu_kernel_invocations;
+                        extra_gpu_fallbacks += td_res.gpu_fallback_invocations;
+                        settings = serde_json::json!({
+                            "td_mode": if cli.tda { "tda" } else { "lr" },
+                            "manifold": cli.spin,
+                            "roots_per_manifold": cli.nstates,
+                            "occupied": td_res.n_occ,
+                            "virtual": td_res.n_virt,
+                            "singlet_iterations": td_res.davidson_iterations_singlet,
+                            "triplet_iterations": td_res.davidson_iterations_triplet,
+                            "tddft_gpu_kernel_invocations": td_res.gpu_kernel_invocations,
+                            "tddft_gpu_fallback_invocations": td_res.gpu_fallback_invocations
+                        });
+                        excited_states_out = Some(td_res.states.iter().map(ExcitedStateJson::from).collect());
+                    }
+                    GasPoint::Unrestricted(wfn, xc_grid, engines) => {
+                        let td_res = calchem_tddft::run_uks_tddft_from_scf_with_grid_and_engines(
+                            &mol,
+                            &basis,
+                            wfn,
+                            xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                            &td_opts,
+                            None,
+                            Some(engines),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if td_res.states.len() != cli.nstates {
+                            return Err(format!(
+                                "Requested {} unrestricted roots, obtained {}",
+                                cli.nstates,
+                                td_res.states.len()
+                            ));
+                        }
+                        extra_gpu_kernels += td_res.gpu_kernel_invocations;
+                        extra_gpu_fallbacks += td_res.gpu_fallback_invocations;
+                        settings = serde_json::json!({
+                            "td_mode": if cli.tda { "tda" } else { "lr" },
+                            "manifold": "unrestricted",
+                            "roots": cli.nstates,
+                            "ground_s_squared": td_res.ground_s_squared,
+                            "occupied_alpha": td_res.n_occ_alpha,
+                            "virtual_alpha": td_res.n_virt_alpha,
+                            "occupied_beta": td_res.n_occ_beta,
+                            "virtual_beta": td_res.n_virt_beta,
+                            "davidson_iterations": td_res.davidson_iterations,
+                            "tddft_gpu_kernel_invocations": td_res.gpu_kernel_invocations,
+                            "tddft_gpu_fallback_invocations": td_res.gpu_fallback_invocations
+                        });
+                        excited_states_out = Some(td_res.states.iter().map(ExcitedStateJson::from).collect());
+                    }
+                }
             }
         }
         Task::Opt => {
@@ -1588,16 +1684,7 @@ fn run() -> Result<(), String> {
                     td_final
                         .states
                         .iter()
-                        .map(|state| ExcitedStateJson {
-                            state: state.state_index,
-                            label: state.label.clone(),
-                            residual_norm_hartree: state.residual_norm_hartree,
-                            multiplicity: state.multiplicity,
-                            dominant_transitions: state.dominant_transitions.clone(),
-                            energy_ev: state.excitation_energy_ev,
-                            wavelength_nm: state.wavelength_nm,
-                            oscillator_strength: state.oscillator_strength,
-                        })
+                        .map(ExcitedStateJson::from)
                         .collect(),
                 );
             }
