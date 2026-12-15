@@ -68,13 +68,37 @@ pub fn compute_frequencies_with_checkpoint(
     checkpoint_dir: Option<&std::path::Path>,
     model_fingerprint: Option<&str>,
 ) -> Result<(FrequencyResult, calchem_model::ScfSummary, f64), CalcError> {
+    let corr = dispersion.map(calchem_dft::EmpiricalCorrection::from);
+    compute_frequencies_with_correction(
+        mol,
+        basis_name,
+        method,
+        opts,
+        corr.as_ref(),
+        displacement_jobs,
+        checkpoint_dir,
+        model_fingerprint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_frequencies_with_correction(
+    mol: &Molecule,
+    basis_name: &str,
+    method: VibMethod,
+    opts: &FreqOptions,
+    correction_model: Option<&calchem_dft::EmpiricalCorrection>,
+    displacement_jobs: usize,
+    checkpoint_dir: Option<&std::path::Path>,
+    model_fingerprint: Option<&str>,
+) -> Result<(FrequencyResult, calchem_model::ScfSummary, f64), CalcError> {
     let (cart_hess, apt, center, correction, gpu_kernel_invocations, gpu_fallback_invocations) =
-        hessian::compute_hessian_with_checkpoint_and_telemetry(
+        hessian::compute_hessian_with_correction(
             mol,
             basis_name,
             method,
             opts,
-            dispersion,
+            correction_model,
             displacement_jobs,
             checkpoint_dir,
             model_fingerprint,

@@ -260,6 +260,7 @@ pub enum JFitBasis {
     #[default]
     Auto,
     Def2UpToF,
+    Def2MtzvppJ,
 }
 
 /// Quadrature grid density for semi-numerical Chain-of-Spheres Exchange (COSX).

@@ -1863,4 +1863,108 @@ mod tests {
             }
         }
     }
+
+    fn ch2o_distorted() -> Molecule {
+        // Slightly distorted non-planar formaldehyde so all 12 gradient components are active.
+        Molecule::new(
+            vec![
+                Atom::from_angstrom("C", [0.0, 0.0, -0.53]).unwrap(),
+                Atom::from_angstrom("O", [0.02, 0.01, 0.69]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.94, -1.11]).unwrap(),
+                Atom::from_angstrom("H", [-0.04, -0.92, -1.09]).unwrap(),
+            ],
+            0,
+            1,
+        )
+    }
+
+    #[test]
+    fn test_tddft_grad_4pt_fd_ch2o_m062x_gas_and_smd() {
+        let mol = ch2o_distorted();
+        let smd_water = SolvationOptions {
+            solvent: Solvent::from_name("water").unwrap(),
+            model: SolventModel::Smd,
+            ..Default::default()
+        };
+        let cases: &[(&str, XcFunctional, bool, Option<(SolvationOptions, SolvationResponseMode)>)] = &[
+            ("CH2O M06-2X/6-31G(d) LR gas", XcFunctional::M062x, false, None),
+            (
+                "CH2O M06-2X/6-31G(d) LR SMD(water, eq)",
+                XcFunctional::M062x,
+                false,
+                Some((smd_water.clone(), SolvationResponseMode::Equilibrium)),
+            ),
+            (
+                "CH2O M06-2X/6-31G(d) LR SMD(water, neq)",
+                XcFunctional::M062x,
+                false,
+                Some((smd_water, SolvationResponseMode::NonEquilibrium)),
+            ),
+            ("CH2O r2SCAN/6-31G(d) LR gas", XcFunctional::R2scan, false, None),
+        ];
+
+        for &(label, func, rijcosx, ref solv) in cases {
+            let (err, res) = max_fd4_error(
+                &mol,
+                "6-31g(d)",
+                Some(func),
+                GridLevel::Fine,
+                false,
+                1,
+                rijcosx,
+                solv.clone(),
+                false,
+            );
+            eprintln!(
+                "[FD4-MGGA] {:<40} max|g_ana - g_fd4| = {:.3e} Eh/Bohr (z_iters={}, z_res={:.2e})",
+                label, err, res.z_iterations, res.z_residual_inf
+            );
+            assert!(
+                err < 1e-6,
+                "{label}: max|g_ana - g_fd4| = {err:.3e} >= 1e-6 Eh/Bohr"
+            );
+        }
+
+        if calchem_cuda::is_cuda_available() {
+            let (e_cpu, g_cpu) = eval_excited_energy_and_grad(
+                &mol,
+                "6-31g(d)",
+                Some(XcFunctional::M062x),
+                GridLevel::Fine,
+                false,
+                1,
+                false,
+                None,
+                false,
+                true,
+            );
+            let (e_gpu, g_gpu) = eval_excited_energy_and_grad(
+                &mol,
+                "6-31g(d)",
+                Some(XcFunctional::M062x),
+                GridLevel::Fine,
+                false,
+                1,
+                false,
+                None,
+                true,
+                true,
+            );
+            let g_cpu = g_cpu.unwrap();
+            let g_gpu = g_gpu.unwrap();
+            let mut max_diff = 0.0f64;
+            for a in 0..mol.atoms.len() {
+                for q in 0..3 {
+                    max_diff = max_diff.max((g_cpu.gradient[a][q] - g_gpu.gradient[a][q]).abs());
+                }
+            }
+            assert!(
+                (e_gpu - e_cpu).abs() < 1e-5 && max_diff < 1e-5,
+                "CH2O M06-2X S1 GPU parity mismatch: dE={:.3e} max_g={max_diff:.3e}",
+                (e_gpu - e_cpu).abs()
+            );
+            assert!(g_gpu.gpu_kernel_invocations > 0);
+            assert_eq!(g_gpu.gpu_fallback_invocations, 0);
+        }
+    }
 }

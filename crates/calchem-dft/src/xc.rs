@@ -32,6 +32,14 @@ pub enum XcFunctional {
     Wb97x,
     /// Reoptimized dispersion-corrected range-separated hybrid.
     Wb97xd,
+    /// Furness et al. (2020) regularized-restored SCAN meta-GGA (`r2SCAN`).
+    R2scan,
+    /// Zhao & Truhlar (2008) hybrid meta-GGA with 54% exact exchange (`M06-2X`).
+    M062x,
+    /// Tao-Perdew-Staroverov-Scuseria (2003) meta-GGA (`TPSS`).
+    Tpss,
+    /// Staroverov-Scuseria-Tao-Perdew (2003) hybrid meta-GGA with 10% exact exchange (`TPSSh`).
+    Tpssh,
 }
 
 impl XcFunctional {
@@ -45,7 +53,14 @@ impl XcFunctional {
         "b3lyp5",
         "pbe0",
         "camb3lyp",
-        "cam-b3lyp", "wb97x", "wb97x-d",
+        "cam-b3lyp",
+        "wb97x",
+        "wb97x-d",
+        "r2scan",
+        "m06-2x",
+        "m062x",
+        "tpss",
+        "tpssh",
     ];
 
     pub fn from_name(name: &str) -> Result<Self, CalcError> {
@@ -65,8 +80,12 @@ impl XcFunctional {
             "camb3lyp" => Ok(Self::CamB3lyp),
             "wb97x" => Ok(Self::Wb97x),
             "wb97xd" => Ok(Self::Wb97xd),
+            "r2scan" => Ok(Self::R2scan),
+            "m062x" => Ok(Self::M062x),
+            "tpss" | "tpsstpss" => Ok(Self::Tpss),
+            "tpssh" => Ok(Self::Tpssh),
             _ => Err(CalcError::UnsupportedMethod(format!(
-                "Unsupported DFT XC functional '{name}' (supported: SVWN5, BLYP, PBE, B3LYP, B3LYP5, PBE0, CAM-B3LYP, wB97X-D)"
+                "Unsupported DFT XC functional '{name}' (supported: SVWN5, BLYP, PBE, B3LYP, B3LYP5, PBE0, CAM-B3LYP, wB97X-D, r2SCAN, M06-2X, TPSS, TPSSh)"
             ))),
         }
     }
@@ -82,6 +101,10 @@ impl XcFunctional {
             Self::CamB3lyp => "cam-b3lyp",
             Self::Wb97x => "wb97x",
             Self::Wb97xd => "wb97x-d",
+            Self::R2scan => "r2scan",
+            Self::M062x => "m06-2x",
+            Self::Tpss => "tpss",
+            Self::Tpssh => "tpssh",
         }
     }
 
@@ -115,9 +138,11 @@ impl XcFunctional {
     #[inline]
     pub fn exact_exchange_fraction(self) -> f64 {
         match self {
-            Self::Svwn5 | Self::Blyp | Self::Pbe => 0.0,
+            Self::Svwn5 | Self::Blyp | Self::Pbe | Self::R2scan | Self::Tpss => 0.0,
+            Self::Tpssh => 0.10,
             Self::B3lyp | Self::B3lyp5 => 0.20,
             Self::Pbe0 => 0.25,
+            Self::M062x => 0.54,
             Self::CamB3lyp => 0.19,
             Self::Wb97x => 0.157706,
             Self::Wb97xd => 0.222036,
@@ -127,6 +152,12 @@ impl XcFunctional {
     #[inline]
     pub fn is_gga(self) -> bool {
         !matches!(self, Self::Svwn5)
+    }
+
+    /// Whether this functional depends explicitly on the Kohn-Sham kinetic energy density $\tau_\sigma(\mathbf{r})$.
+    #[inline]
+    pub fn is_meta_gga(self) -> bool {
+        matches!(self, Self::R2scan | Self::M062x | Self::Tpss | Self::Tpssh)
     }
 
     /// Numeric functional ID matching `eval_xc_rks_dev` in `calchem-cuda`.
@@ -142,12 +173,16 @@ impl XcFunctional {
             Self::CamB3lyp => 6,
             Self::Wb97x => 7,
             Self::Wb97xd => 8,
+            Self::R2scan => 9,
+            Self::M062x => 10,
+            Self::Tpss => 11,
+            Self::Tpssh => 12,
         }
     }
 }
 
 /// Volumetric XC energy density $f_{\text{xc}}$ (so $E_{\text{xc}} = \int f_{\text{xc}}\,d^3\mathbf{r}$)
-/// and first partial derivatives with respect to $(\rho_\alpha, \rho_\beta, \gamma_{\alpha\alpha}, \gamma_{\alpha\beta}, \gamma_{\beta\beta})$.
+/// and first partial derivatives with respect to $(\rho_\alpha, \rho_\beta, \gamma_{\alpha\alpha}, \gamma_{\alpha\beta}, \gamma_{\beta\beta}, \tau_\alpha, \tau_\beta)$.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct XcPointOut {
     pub f_xc: f64,
@@ -156,6 +191,8 @@ pub struct XcPointOut {
     pub v_gamma_aa: f64,
     pub v_gamma_ab: f64,
     pub v_gamma_bb: f64,
+    pub v_tau_a: f64,
+    pub v_tau_b: f64,
 }
 
 impl XcPointOut {
@@ -167,10 +204,13 @@ impl XcPointOut {
         self.v_gamma_aa += scale * other.v_gamma_aa;
         self.v_gamma_ab += scale * other.v_gamma_ab;
         self.v_gamma_bb += scale * other.v_gamma_bb;
+        self.v_tau_a += scale * other.v_tau_a;
+        self.v_tau_b += scale * other.v_tau_b;
     }
 }
 
-/// Evaluates `func` at spin-polarized invariants $(\rho_\alpha, \rho_\beta, \gamma_{\alpha\alpha}, \gamma_{\alpha\beta}, \gamma_{\beta\beta})$.
+/// Evaluates `func` at spin-polarized invariants $(\rho_\alpha, \rho_\beta, \gamma_{\alpha\alpha}, \gamma_{\alpha\beta}, \gamma_{\beta\beta})$
+/// (with $\tau_\alpha = \tau_\beta = 0$ for LDA/GGA).
 #[inline]
 pub fn eval_xc_spin(
     func: XcFunctional,
@@ -180,6 +220,22 @@ pub fn eval_xc_spin(
     gamma_ab: f64,
     gamma_bb: f64,
 ) -> XcPointOut {
+    eval_xc_spin_mgga(func, rho_a, rho_b, gamma_aa, gamma_ab, gamma_bb, 0.0, 0.0)
+}
+
+/// Evaluates `func` at spin-polarized meta-GGA invariants
+/// $(\rho_\alpha, \rho_\beta, \gamma_{\alpha\alpha}, \gamma_{\alpha\beta}, \gamma_{\beta\beta}, \tau_\alpha, \tau_\beta)$.
+#[inline]
+pub fn eval_xc_spin_mgga(
+    func: XcFunctional,
+    rho_a: f64,
+    rho_b: f64,
+    gamma_aa: f64,
+    gamma_ab: f64,
+    gamma_bb: f64,
+    tau_a: f64,
+    tau_b: f64,
+) -> XcPointOut {
     let ra = rho_a.max(0.0);
     let rb = rho_b.max(0.0);
     if ra + rb < RHO_CUTOFF {
@@ -187,6 +243,8 @@ pub fn eval_xc_spin(
     }
     let gaa = gamma_aa.max(0.0);
     let gbb = gamma_bb.max(0.0);
+    let ta = tau_a.max(0.0);
+    let tb = tau_b.max(0.0);
 
     match func {
         XcFunctional::Svwn5 => {
@@ -235,6 +293,10 @@ pub fn eval_xc_spin(
         }
         XcFunctional::Wb97x => wb97_xc(ra, rb, gaa, gbb, &WB97X),
         XcFunctional::Wb97xd => wb97_xc(ra, rb, gaa, gbb, &WB97XD),
+        XcFunctional::R2scan
+        | XcFunctional::M062x
+        | XcFunctional::Tpss
+        | XcFunctional::Tpssh => crate::mgga::eval_mgga_spin_derivs1(func, ra, rb, gaa, gamma_ab, gbb, ta, tb),
     }
 }
 
@@ -446,6 +508,7 @@ fn becke88_delta_x(ra: f64, rb: f64, gaa: f64, gbb: f64) -> XcPointOut {
             v_gamma_aa: vg,
             v_gamma_ab: 0.0,
             v_gamma_bb: vg,
+            ..Default::default()
         };
     }
     let (fa, vra, vgaa) = b88_delta_one_spin(ra, gaa);
@@ -457,6 +520,7 @@ fn becke88_delta_x(ra: f64, rb: f64, gaa: f64, gbb: f64) -> XcPointOut {
         v_gamma_aa: vgaa,
         v_gamma_ab: 0.0,
         v_gamma_bb: vgbb,
+        ..Default::default()
     }
 }
 
@@ -602,6 +666,7 @@ fn lyp_c(ra: f64, rb: f64, gaa: f64, gab: f64, gbb: f64) -> XcPointOut {
         v_gamma_aa: -ab * omega * a_aa,
         v_gamma_ab: -ab * omega * a_ab,
         v_gamma_bb: -ab * omega * a_bb,
+        ..Default::default()
     }
 }
 
@@ -674,6 +739,7 @@ fn pbe_x_params(ra: f64, rb: f64, gaa: f64, gbb: f64, kappa: f64, mu: f64) -> Xc
             v_gamma_aa: vg,
             v_gamma_ab: 0.0,
             v_gamma_bb: vg,
+            ..Default::default()
         };
     }
     let (fa, vra, vgaa) = pbe_x_one_spin_params(ra, gaa, kappa, mu);
@@ -685,6 +751,7 @@ fn pbe_x_params(ra: f64, rb: f64, gaa: f64, gbb: f64, kappa: f64, mu: f64) -> Xc
         v_gamma_aa: vgaa,
         v_gamma_ab: 0.0,
         v_gamma_bb: vgbb,
+        ..Default::default()
     }
 }
 
@@ -894,6 +961,7 @@ fn pbe_c_params(
         v_gamma_aa: v_gamma_tot,
         v_gamma_ab: 2.0 * v_gamma_tot,
         v_gamma_bb: v_gamma_tot,
+        ..Default::default()
     }
 }
 
@@ -1023,6 +1091,7 @@ fn camb3lyp_x(ra: f64, rb: f64, gaa: f64, gbb: f64) -> XcPointOut {
         v_gamma_aa: vgaa,
         v_gamma_ab: 0.0,
         v_gamma_bb: vgbb,
+        ..Default::default()
     }
 }
 
@@ -1169,6 +1238,7 @@ fn wb97_xc(ra: f64, rb: f64, gaa: f64, gbb: f64, params: &Wb97Parameters) -> XcP
         v_gamma_aa: vgaa_x + vgaa_c,
         v_gamma_ab: 0.0,
         v_gamma_bb: vgbb_x + vgbb_c,
+        ..Default::default()
     }
 }
 

@@ -200,7 +200,7 @@ fn gpu_rij_polarized_aux_f_shell_executes_on_gpu_and_matches_cpu() {
         let de_exact = (gpu.total_energy_hartree - exact.total_energy_hartree).abs();
         let exact_tol = match choice {
             calchem_model::JFitBasis::Auto => 1.5e-4,
-            calchem_model::JFitBasis::Def2UpToF => 2.0e-4,
+            calchem_model::JFitBasis::Def2UpToF | calchem_model::JFitBasis::Def2MtzvppJ => 2.0e-4,
         };
         assert!(
             de_exact < exact_tol,

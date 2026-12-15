@@ -164,10 +164,12 @@ fn radial_shell_count(z: u8, level: GridLevel) -> usize {
             }
         }
         GridLevel::UltraFine => {
-            if z <= 18 {
-                99
+            if z <= 2 {
+                110
+            } else if z <= 10 {
+                125
             } else {
-                115
+                175
             }
         }
     }
@@ -214,17 +216,14 @@ fn pruned_angular_degree(r_bohr: f64, r_bs: f64, level: GridLevel) -> LebedevDeg
                 LebedevDegree::N194
             }
         }
-        // Pruned (99, 590) SG-3/UltraFine-class angular rule matching Gaussian 16 UltraFine density.
+        // Quasi-unpruned (125..175, 590) quadrature avoiding valence-bond angular aliasing
+        // on Minnesota (M06-2X) and restored-regularized (r2SCAN) meta-GGAs.
         GridLevel::UltraFine => {
-            if ratio < 0.15 {
-                LebedevDegree::N50
-            } else if ratio < 0.45 {
+            if ratio < 0.05 {
                 LebedevDegree::N110
-            } else if ratio < 0.85 {
-                LebedevDegree::N194
-            } else if ratio < 1.35 {
+            } else if ratio < 0.12 {
                 LebedevDegree::N302
-            } else if ratio < 5.50 {
+            } else if ratio < 6.00 {
                 LebedevDegree::N590
             } else {
                 LebedevDegree::N302

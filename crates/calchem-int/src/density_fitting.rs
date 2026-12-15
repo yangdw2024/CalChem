@@ -15,7 +15,10 @@ use crate::cosx::{hermite_1d_table, hermite_tuv_idx, n_hermite_terms};
 use crate::primitive::GaussianPair;
 use crate::screening::shell_pair_bounds;
 use calchem_basis::spherical::shell_cart_to_sph;
-use calchem_basis::{load_def2_jfit_for_element, primitive_norm, BasisSet, Shell, ShellType};
+use calchem_basis::{
+    load_def2_jfit_for_element, load_def2_mtzvpp_jfit_for_element, primitive_norm, BasisSet, Shell,
+    ShellType,
+};
 use calchem_model::{CalcError, Molecule};
 use calchem_tensor::{gemm_nn_into, gemm_nt_into, Matrix2D, SpdFactor};
 use rayon::prelude::*;
@@ -269,15 +272,18 @@ impl AuxiliaryBasisSet {
         }
     }
 
-    /// Constructs the contracted MolSSI BSE `def2-universal-jfit` (Weigend 2006) auxiliary
-    /// basis set up to F-shells (`l <= 3`), falling back to `auto-jfit` for unsupported elements.
-    pub fn build_def2_jfit(mol: &Molecule, primary: &BasisSet) -> Self {
+    fn build_from_loader(
+        mol: &Molecule,
+        primary: &BasisSet,
+        tag: &str,
+        loader: fn(u8) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>>,
+    ) -> Self {
         let mut shells = Vec::new();
         let mut ao_offset = 0;
         let mut used_fallback = false;
 
         for (atom_idx, atom) in mol.atoms.iter().enumerate() {
-            if let Some(atom_jfit) = load_def2_jfit_for_element(atom.z as u8) {
+            if let Some(atom_jfit) = loader(atom.z as u8) {
                 for (st, exps, coeffs) in atom_jfit {
                     shells.push(AuxiliaryShell {
                         atom_index: atom_idx,
@@ -322,15 +328,27 @@ impl AuxiliaryBasisSet {
         }
 
         let name = if used_fallback {
-            format!("{}-def2-jfit-hybrid", primary.name)
+            format!("{}-{tag}-hybrid", primary.name)
         } else {
-            format!("{}-def2-jfit", primary.name)
+            format!("{}-{tag}", primary.name)
         };
         Self {
             name,
             shells,
             n_aux: ao_offset,
         }
+    }
+
+    /// Constructs the contracted MolSSI BSE `def2-universal-jfit` (Weigend 2006) auxiliary
+    /// basis set up to F-shells (`l <= 3`), falling back to `auto-jfit` for unsupported elements.
+    pub fn build_def2_jfit(mol: &Molecule, primary: &BasisSet) -> Self {
+        Self::build_from_loader(mol, primary, "def2-jfit", load_def2_jfit_for_element)
+    }
+
+    /// Constructs Grimme's `def2-mTZVPP/J` auxiliary basis set (using `def2-universal-jfit`
+    /// for elements beyond Ar/Fe, falling back to `auto-jfit` if still missing).
+    pub fn build_def2_mtzvpp_jfit(mol: &Molecule, primary: &BasisSet) -> Self {
+        Self::build_from_loader(mol, primary, "def2-mtzvpp-j", load_def2_mtzvpp_jfit_for_element)
     }
 }
 
@@ -3199,6 +3217,9 @@ impl RiJEngine {
                 }
                 aux
             }
+            calchem_model::JFitBasis::Def2MtzvppJ => {
+                AuxiliaryBasisSet::build_def2_mtzvpp_jfit(mol, primary)
+            }
         };
         let budget = std::env::var("CALCHEM_MAX_MEMORY_BYTES")
             .ok()
@@ -3215,11 +3236,13 @@ impl RiJEngine {
         let t_m0 = std::time::Instant::now();
         let v = compute_2center_coulomb_metric(&aux_basis);
         let d_m2c = t_m0.elapsed();
-        let spherical_aux = matches!(choice, calchem_model::JFitBasis::Auto)
-            && aux_basis
-                .shells
-                .iter()
-                .any(|s| s.shell_type.angular_momentum() >= 2);
+        let spherical_aux = matches!(
+            choice,
+            calchem_model::JFitBasis::Auto | calchem_model::JFitBasis::Def2MtzvppJ
+        ) && aux_basis
+            .shells
+            .iter()
+            .any(|s| s.shell_type.angular_momentum() >= 2);
         let t_f0 = std::time::Instant::now();
         let metric_factor = if spherical_aux {
             let v_sph = project_aux_metric_to_spherical(&aux_basis, &v);

@@ -389,6 +389,14 @@ extern "C" {
         n_pts: i32,
         n_ao: i32,
     ) -> i32;
+    fn calchem_cuda_vxc_eval_rho_tau(
+        grid_id: u64,
+        h_p_mat: *const f64,
+        h_rho_grad_out: *mut f64,
+        h_tau_out: *mut f64,
+        n_pts: i32,
+        n_ao: i32,
+    ) -> i32;
     fn calchem_cuda_vxc_accum(
         grid_id: u64,
         h_wv_in: *const f64,
@@ -396,7 +404,21 @@ extern "C" {
         n_pts: i32,
         n_ao: i32,
     ) -> i32;
+    fn calchem_cuda_vxc_accum_tau(
+        grid_id: u64,
+        h_wv_in: *const f64,
+        h_wv_tau_in: *const f64,
+        h_vxc_out: *mut f64,
+        n_pts: i32,
+        n_ao: i32,
+    ) -> i32;
     fn calchem_cuda_vxc_upload_fxc(
+        grid_id: u64,
+        h_fxc_singlet: *const f64,
+        h_fxc_triplet: *const f64,
+        n_pts: i32,
+    ) -> i32;
+    fn calchem_cuda_vxc_upload_fxc_mgga(
         grid_id: u64,
         h_fxc_singlet: *const f64,
         h_fxc_triplet: *const f64,
@@ -495,6 +517,18 @@ extern "C" {
     ) -> i32;
     fn calchem_cuda_direct_release(direct_id: u64) -> i32;
     fn calchem_cuda_vxc_grad_force(
+        grid_id: u64,
+        h_pa: *const f64,
+        h_pb: *const f64,
+        is_rks: i32,
+        h_wxc_in: *const f64,
+        h_grad_out: *mut f64,
+        n_pts: i32,
+        n_ao: i32,
+        n_atoms: i32,
+        memory_limit_bytes: usize,
+    ) -> i32;
+    fn calchem_cuda_vxc_grad_force_mgga(
         grid_id: u64,
         h_pa: *const f64,
         h_pb: *const f64,
@@ -1503,6 +1537,35 @@ impl GpuVxcGrid {
         }
     }
 
+    pub fn eval_rho_grad_tau(
+        &self,
+        p_mat: &[f64],
+        rho_grad_out: &mut [f64],
+        tau_out: &mut [f64],
+    ) -> bool {
+        let (Some(nn), Some(pts4)) = (self.n_ao.checked_mul(self.n_ao), self.n_pts.checked_mul(4)) else {
+            return false;
+        };
+        if p_mat.len() != nn || rho_grad_out.len() != pts4 || tau_out.len() != self.n_pts {
+            return false;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_vxc_eval_rho_tau(
+                self.grid_id,
+                p_mat.as_ptr(),
+                rho_grad_out.as_mut_ptr(),
+                tau_out.as_mut_ptr(),
+                self.n_pts as i32,
+                self.n_ao as i32,
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            false
+        }
+    }
+
     pub fn accumulate_vxc(&self, wv_in: &[f64], vxc_out: &mut [f64]) -> bool {
         let (Some(nn), Some(pts4)) = (self.n_ao.checked_mul(self.n_ao), self.n_pts.checked_mul(4)) else {
             return false;
@@ -1515,6 +1578,35 @@ impl GpuVxcGrid {
             calchem_cuda_vxc_accum(
                 self.grid_id,
                 wv_in.as_ptr(),
+                vxc_out.as_mut_ptr(),
+                self.n_pts as i32,
+                self.n_ao as i32,
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            false
+        }
+    }
+
+    pub fn accumulate_vxc_tau(
+        &self,
+        wv_in: &[f64],
+        wv_tau_in: &[f64],
+        vxc_out: &mut [f64],
+    ) -> bool {
+        let (Some(nn), Some(pts4)) = (self.n_ao.checked_mul(self.n_ao), self.n_pts.checked_mul(4)) else {
+            return false;
+        };
+        if wv_in.len() != pts4 || wv_tau_in.len() != self.n_pts || vxc_out.len() != nn {
+            return false;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_vxc_accum_tau(
+                self.grid_id,
+                wv_in.as_ptr(),
+                wv_tau_in.as_ptr(),
                 vxc_out.as_mut_ptr(),
                 self.n_pts as i32,
                 self.n_ao as i32,
@@ -1611,6 +1703,33 @@ impl GpuVxcGrid {
         }
     }
 
+    /// Uploads precomputed meta-GGA TD-DFT adiabatic $f_{\text{xc}}$ singlet and triplet invariants
+    /// (`10` doubles per grid point: `[w*k_rr, w*k_rg, w*k_gg, w*u_iso, gs_x, gs_y, gs_z, w*k_rt, w*k_gt, w*k_tt]`) to VRAM.
+    pub fn upload_fxc_mgga(&self, fxc_singlet: &[f64], fxc_triplet: &[f64]) -> bool {
+        let Some(pts10) = self.n_pts.checked_mul(10) else {
+            return false;
+        };
+        if !is_cuda_available()
+            || fxc_singlet.len() != pts10
+            || fxc_triplet.len() != pts10
+        {
+            return false;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_vxc_upload_fxc_mgga(
+                self.grid_id,
+                fxc_singlet.as_ptr(),
+                fxc_triplet.as_ptr(),
+                self.n_pts as i32,
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            false
+        }
+    }
+
     /// Contracts a batch of `n_vecs` symmetric AO transition densities (`d_sym_packed`: `n_vecs * n_ao * n_ao`)
     /// against the resident GPU $f_{\text{xc}}$ kernel, evaluating AO values & gradients ONCE per chunk.
     /// Outputs lower-triangle symmetrized matrices into `v_out_packed`.
@@ -1682,6 +1801,52 @@ impl GpuVxcGrid {
         #[cfg(not(no_cuda))]
         unsafe {
             calchem_cuda_vxc_grad_force(
+                self.grid_id,
+                pa.as_ptr(),
+                if is_rks { std::ptr::null() } else { pb.as_ptr() },
+                if is_rks { 1 } else { 0 },
+                wxc_in.as_ptr(),
+                grad_out.as_mut_ptr(),
+                self.n_pts as i32,
+                self.n_ao as i32,
+                n_atoms as i32,
+                resolve_gpu_memory_limit(),
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = n_atoms;
+            false
+        }
+    }
+
+    pub fn eval_grad_force_mgga(
+        &self,
+        pa: &[f64],
+        pb: &[f64],
+        is_rks: bool,
+        wxc_in: &[f64],
+        grad_out: &mut [f64],
+    ) -> bool {
+        let (Some(nn), Some(pts10)) = (self.n_ao.checked_mul(self.n_ao), self.n_pts.checked_mul(10)) else {
+            return false;
+        };
+        if !is_cuda_available()
+            || pa.len() != nn
+            || (!is_rks && pb.len() != nn)
+            || wxc_in.len() != pts10
+            || grad_out.is_empty()
+            || !grad_out.len().is_multiple_of(3)
+        {
+            return false;
+        }
+        let n_atoms = grad_out.len() / 3;
+        if n_atoms > i32::MAX as usize {
+            return false;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_vxc_grad_force_mgga(
                 self.grid_id,
                 pa.as_ptr(),
                 if is_rks { std::ptr::null() } else { pb.as_ptr() },

@@ -654,3 +654,144 @@ fn m5_cli_open_shell_uks_tddft_gas_and_smd_contracts() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v070_m1_d4_energy_gradient_and_fd_closed_loop() {
+    let dir = temp_dir("m1_d4_loop");
+    let xyz = write_water_xyz(&dir, "h2o.xyz", 1.05);
+
+    let out_nod4 = dir.join("nod4.json");
+    let st = Command::new(cli_bin())
+        .args([
+            xyz.to_str().unwrap(),
+            "--task", "grad", "--method", "rks", "--xc", "r2scan",
+            "--basis", "def2-svp", "--spherical", "--grid", "fine",
+            "--conv-e", "1e-11", "--conv-d", "1e-9", "--threads", "2",
+            "--json", "--out", out_nod4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let j_nod4: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out_nod4).unwrap()).unwrap();
+
+    let out_d4 = dir.join("d4.json");
+    let st = Command::new(cli_bin())
+        .args([
+            xyz.to_str().unwrap(),
+            "--task", "grad", "--method", "rks", "--xc", "r2scan",
+            "--basis", "def2-svp", "--spherical", "--grid", "fine", "--disp", "d4",
+            "--conv-e", "1e-11", "--conv-d", "1e-9", "--threads", "2",
+            "--json", "--out", out_d4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let j_d4: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out_d4).unwrap()).unwrap();
+
+    assert_eq!(j_d4["status"], "converged");
+    assert!(j_d4.get("gcp_energy_hartree").is_none());
+    let e_nod4 = j_nod4["energy_hartree"].as_f64().unwrap();
+    let e_d4 = j_d4["energy_hartree"].as_f64().unwrap();
+    let disp_e = j_d4["dispersion_energy_hartree"].as_f64().unwrap();
+    assert!(disp_e < 0.0, "D4 energy should be negative, got {disp_e}");
+    assert!((e_d4 - e_nod4 - disp_e).abs() < 1e-10);
+
+    let h_bohr = 1e-4_f64;
+    let h_ang = h_bohr * calchem_model::BOHR_TO_ANGSTROM;
+    let mut energies = [0.0f64; 2];
+    for (idx, sign) in [(0, 1.0), (1, -1.0)] {
+        let p = dir.join(format!("h2o_{idx}.xyz"));
+        let oh = 1.05;
+        let content = format!(
+            "3\nwater\nO 0.0 0.0 0.0\nH 0.0 {:.15} 0.0\nH {:.15} {:.15} 0.0\n",
+            oh + sign * h_ang,
+            oh * (104.5_f64.to_radians()).sin(),
+            oh * (104.5_f64.to_radians()).cos()
+        );
+        fs::write(&p, content).unwrap();
+        let out = dir.join(format!("e_{idx}.json"));
+        let st = Command::new(cli_bin())
+            .args([
+                p.to_str().unwrap(),
+                "--task", "energy", "--method", "rks", "--xc", "r2scan",
+                "--basis", "def2-svp", "--spherical", "--grid", "fine", "--disp", "d4",
+                "--conv-e", "1e-12", "--conv-d", "1e-10", "--threads", "2",
+                "--json", "--out", out.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let j: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+        energies[idx] = j["energy_hartree"].as_f64().unwrap();
+    }
+    let fd_grad_h1_y = (energies[0] - energies[1]) / (2.0 * h_bohr);
+    let ana_grad_h1_y = j_d4["gradient_atomic_units"][1][1].as_f64().unwrap();
+    assert!(
+        (ana_grad_h1_y - fd_grad_h1_y).abs() < 2e-5,
+        "D4 analytical grad {ana_grad_h1_y:.8} vs FD {fd_grad_h1_y:.8}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v070_m1_r2scan3c_h2o_orca_parity_and_conflicts() {
+    let dir = temp_dir("m1_r2scan3c");
+    let xyz = dir.join("h2o_orca.xyz");
+    fs::write(
+        &xyz,
+        "3\nORCA H2O\nO 0.000000 0.000000 0.117790\nH 0.000000 0.755453 -0.471161\nH 0.000000 -0.755453 -0.471161\n",
+    )
+    .unwrap();
+
+    let out = dir.join("r2scan3c.json");
+    let st = Command::new(cli_bin())
+        .args([
+            xyz.to_str().unwrap(),
+            "--task", "grad", "--xc", "r2scan-3c", "--grid", "ultrafine",
+            "--conv-e", "1e-11", "--conv-d", "1e-9", "--threads", "2",
+            "--json", "--out", out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "r2scan-3c grad failed");
+    let j: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(j["status"], "converged");
+    assert_eq!(j["xc"], "r2scan-3c");
+    assert_eq!(j["basis"], "def2-mtzvpp");
+    assert_eq!(j["density_fitting"], true);
+    assert_eq!(j["n_mo"], 34);
+    let e_tot = j["energy_hartree"].as_f64().unwrap();
+    let e_disp = j["dispersion_energy_hartree"].as_f64().unwrap();
+    let e_gcp = j["gcp_energy_hartree"].as_f64().unwrap();
+    assert!((e_disp - (-0.000085762)).abs() < 1e-8, "D4 energy {e_disp}");
+    assert!((e_gcp - 0.001802230).abs() < 1e-8, "gCP energy {e_gcp}");
+    assert!(
+        (e_tot - (-76.418910428424)).abs() < 5e-5,
+        "H2O r2SCAN-3c total energy {e_tot:.9} vs ORCA ref -76.418910428"
+    );
+
+    let conflicts: &[(&str, &[&str])] = &[
+        ("rhf_with_r2scan3c", &["--method", "rhf", "--xc", "r2scan-3c"]),
+        ("wrong_basis", &["--xc", "r2scan-3c", "--basis", "def2-svp"]),
+        ("wrong_aux_basis", &["--xc", "r2scan-3c", "--aux-basis", "auto-jfit"]),
+        ("explicit_disp_d3bj", &["--xc", "r2scan-3c", "--disp", "d3bj"]),
+        ("explicit_disp_d4", &["--xc", "r2scan-3c", "--disp", "d4"]),
+        ("cartesian", &["--xc", "r2scan-3c", "--cartesian"]),
+        ("stored", &["--xc", "r2scan-3c", "--stored"]),
+        ("no_rij", &["--xc", "r2scan-3c", "--no-rij"]),
+        ("cosx", &["--xc", "r2scan-3c", "--cosx"]),
+        ("rijcosx", &["--xc", "r2scan-3c", "--rijcosx"]),
+    ];
+    for (name, extra) in conflicts {
+        let mut args = vec![xyz.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let out_res = Command::new(cli_bin()).args(&args).output().unwrap();
+        assert!(
+            !out_res.status.success(),
+            "Conflicting r2scan-3c case '{name}' unexpectedly succeeded"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

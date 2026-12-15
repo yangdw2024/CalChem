@@ -2,7 +2,7 @@
 //! and Atomic Polar Tensor (APT, $P_{qi} = \frac{\partial \mu_q}{\partial x_i}$) from analytical nuclear gradients.
 
 use calchem_basis::BasisSet;
-use calchem_dft::{D3Model, GridLevel, MolecularGrid, XcFunctional};
+use calchem_dft::{D3Model, EmpiricalCorrection, GridLevel, MolecularGrid, XcFunctional};
 use calchem_grad::{
     rhf_gradient_with_gpu, rks_gradient_with_grid_and_gpu, uhf_gradient_with_gpu,
     uks_gradient_with_grid_and_gpu,
@@ -87,7 +87,7 @@ fn eval_grad_and_dipole(
     mol: &Molecule,
     basis_name: &str,
     method: VibMethod,
-    d3: Option<&D3Model>,
+    correction_model: Option<&EmpiricalCorrection>,
     grid_level: GridLevel,
     scf_opts: &ScfOptions,
     guess: Option<&InitialGuess>,
@@ -273,7 +273,7 @@ fn eval_grad_and_dipole(
         }
         }
     };
-    if let Some(model) = d3 { model.add_gradient(&mol.atoms, &mut grad_atoms)?; }
+    if let Some(model) = correction_model { model.add_gradient(&mol.atoms, mol.charge as f64, &mut grad_atoms)?; }
     let mut grad_3n = Vec::with_capacity(3 * grad_atoms.len());
     for row in grad_atoms {
         grad_3n.push(row[0]);
@@ -388,6 +388,30 @@ pub fn compute_hessian_with_checkpoint_and_telemetry(
     method: VibMethod,
     opts: &FreqOptions,
     d3: Option<&D3Model>,
+    displacement_jobs: usize,
+    checkpoint_dir: Option<&Path>,
+    model_fingerprint: Option<&str>,
+) -> Result<(Matrix2D, Matrix2D, ScfSummary, f64, usize, usize), CalcError> {
+    let corr = d3.map(EmpiricalCorrection::from);
+    compute_hessian_with_correction(
+        mol,
+        basis_name,
+        method,
+        opts,
+        corr.as_ref(),
+        displacement_jobs,
+        checkpoint_dir,
+        model_fingerprint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_hessian_with_correction(
+    mol: &Molecule,
+    basis_name: &str,
+    method: VibMethod,
+    opts: &FreqOptions,
+    correction_model: Option<&EmpiricalCorrection>,
     displacement_jobs: usize,
     checkpoint_dir: Option<&Path>,
     model_fingerprint: Option<&str>,
@@ -507,7 +531,10 @@ pub fn compute_hessian_with_checkpoint_and_telemetry(
             }
         }
     };
-    let correction = d3.map(|m| m.energy(&mol.atoms)).transpose()?.unwrap_or(0.0);
+    let correction = correction_model
+        .map(|m| m.energy(&mol.atoms, mol.charge as f64))
+        .transpose()?
+        .unwrap_or(0.0);
     let two_delta = 2.0 * delta;
     let column = |k: usize| -> Result<(Vec<f64>, [f64; 3], usize, usize), CalcError> {
             if let (Some(dir), Some(fp)) = (checkpoint_dir, model_fingerprint) {
@@ -526,7 +553,7 @@ pub fn compute_hessian_with_checkpoint_and_telemetry(
                 &mol_plus,
                 basis_name,
                 method,
-                d3,
+                correction_model,
                 opts.grid_level,
                 &opts.scf_options,
                 Some(&center_guess),
@@ -540,7 +567,7 @@ pub fn compute_hessian_with_checkpoint_and_telemetry(
                 &mol_minus,
                 basis_name,
                 method,
-                d3,
+                correction_model,
                 opts.grid_level,
                 &opts.scf_options,
                 Some(&center_guess),

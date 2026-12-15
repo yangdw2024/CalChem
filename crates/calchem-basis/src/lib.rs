@@ -18,9 +18,11 @@ const BASIS_6311PGDP_JSON: &str = include_str!("../data/6-311+gdp.json");
 const DEF2_SVP_JSON: &str = include_str!("../data/def2-svp.json");
 const DEF2_SVPD_JSON: &str = include_str!("../data/def2-svpd.json");
 const DEF2_TZVP_JSON: &str = include_str!("../data/def2-tzvp.json");
+const DEF2_MTZVPP_JSON: &str = include_str!("../data/def2-mtzvpp.json");
 const LANL2DZ_JSON: &str = include_str!("../data/lanl2dz.json");
 const LANL2DZDP_JSON: &str = include_str!("../data/lanl2dzdp.json");
 const DEF2_UNIVERSAL_JFIT_JSON: &str = include_str!("../data/def2-universal-jfit.json");
+const DEF2_MTZVPP_J_JSON: &str = include_str!("../data/def2-mtzvpp-j.json");
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawAuxShellData {
@@ -34,6 +36,21 @@ struct RawAuxBasisFile {
     elements: HashMap<String, Vec<RawAuxShellData>>,
 }
 
+fn lookup_aux_shells(
+    map: &HashMap<String, Vec<RawAuxShellData>>,
+    atomic_number: u8,
+) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
+    let key = atomic_number.to_string();
+    let raw_shells = map.get(&key)?;
+    let mut out = Vec::new();
+    for sh in raw_shells {
+        if let Ok(st) = ShellType::from_str(&sh.shell_type) {
+            out.push((st, sh.exponents.clone(), sh.coefficients.clone()));
+        }
+    }
+    Some(out)
+}
+
 /// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
 /// MolSSI BSE `def2-universal-jfit` (Weigend 2006) up to F-shells (`l <= 3`), if available.
 pub fn load_def2_jfit_for_element(atomic_number: u8) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
@@ -44,15 +61,23 @@ pub fn load_def2_jfit_for_element(atomic_number: u8) -> Option<Vec<(ShellType, V
             serde_json::from_str(DEF2_UNIVERSAL_JFIT_JSON).expect("valid def2-universal-jfit.json");
         parsed.elements
     });
-    let key = atomic_number.to_string();
-    let raw_shells = map.get(&key)?;
-    let mut out = Vec::new();
-    for sh in raw_shells {
-        if let Ok(st) = ShellType::from_str(&sh.shell_type) {
-            out.push((st, sh.exponents.clone(), sh.coefficients.clone()));
-        }
-    }
-    Some(out)
+    lookup_aux_shells(map, atomic_number)
+}
+
+/// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
+/// Grimme's `def2-mTZVPP/J` (J. Chem. Phys. 2021) for H–Ar and Fe, falling back to
+/// `def2-universal-jfit` for heavier elements (`l <= 3`), matching ORCA 6.1 `r2SCAN-3c`.
+pub fn load_def2_mtzvpp_jfit_for_element(
+    atomic_number: u8,
+) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<String, Vec<RawAuxShellData>>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let parsed: RawAuxBasisFile =
+            serde_json::from_str(DEF2_MTZVPP_J_JSON).expect("valid def2-mtzvpp-j.json");
+        parsed.elements
+    });
+    lookup_aux_shells(map, atomic_number).or_else(|| load_def2_jfit_for_element(atomic_number))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -284,6 +309,7 @@ impl BasisSet {
         "def2-svp",
         "def2-svpd",
         "def2-tzvp",
+        "def2-mtzvpp",
         "lanl2dz",
         "lanl2dzdp",
     ];
@@ -306,6 +332,7 @@ impl BasisSet {
             "def2-svp" | "def2svp" => Some("def2-svp"),
             "def2-svpd" | "def2svpd" => Some("def2-svpd"),
             "def2-tzvp" | "def2tzvp" => Some("def2-tzvp"),
+            "def2-mtzvpp" | "def2mtzvpp" => Some("def2-mtzvpp"),
             "lanl2dz" | "lanl-2dz" => Some("lanl2dz"),
             "lanl2dzdp" | "lanl2dz(d,p)" | "lanl2dz*" => Some("lanl2dzdp"),
             _ => None,
@@ -324,6 +351,7 @@ impl BasisSet {
             Some("def2-svp") => Self::def2_svp(mol),
             Some("def2-svpd") => Self::def2_svpd(mol),
             Some("def2-tzvp") => Self::def2_tzvp(mol),
+            Some("def2-mtzvpp") => Self::def2_mtzvpp(mol),
             Some("lanl2dz") => Self::lanl2dz(mol),
             Some("lanl2dzdp") => Self::lanl2dzdp(mol),
             _ => Err(CalcError::UnsupportedBasis(format!(
@@ -380,6 +408,10 @@ impl BasisSet {
 
     pub fn def2_tzvp(mol: &Molecule) -> Result<Self, CalcError> {
         Self::from_json_str(DEF2_TZVP_JSON, mol)
+    }
+
+    pub fn def2_mtzvpp(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(DEF2_MTZVPP_JSON, mol)
     }
 
     pub fn lanl2dz(mol: &Molecule) -> Result<Self, CalcError> {

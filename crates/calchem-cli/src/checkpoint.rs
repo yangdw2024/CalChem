@@ -53,6 +53,9 @@ pub(super) fn freq_fingerprint(
             &cli.method,
             &cli.xc,
             &cli.dispersion,
+            &cli.jfit_basis,
+            cli.spherical,
+            cli.is_r2scan3c,
             freq_opts,
         ))
         .map_err(|e| e.to_string())?,

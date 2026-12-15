@@ -1,5 +1,5 @@
 use calchem_basis::BasisSet;
-use calchem_dft::{D3Model, GridLevel, XcFunctional};
+use calchem_dft::{EmpiricalCorrection, GridLevel, XcFunctional};
 use calchem_model::{symbol_from_atomic_number, Atom, Molecule, ScfOptions, ScfSummary};
 use calchem_opt::{GasPoint, OptOptions, Reference};
 use calchem_tddft::SpinManifold;
@@ -40,6 +40,7 @@ struct CliArgs {
     cosx_grid: calchem_model::CosxGridLevel,
     jfit_basis: calchem_model::JFitBasis,
     spherical: bool,
+    is_r2scan3c: bool,
     lindep_thresh: f64,
     direct: Option<bool>,
     gpu: bool,
@@ -81,14 +82,15 @@ fn print_usage() {
          \t--task <energy|grad|opt|freq|tddft>   (default: energy)\n\n\
          Electronic Structure Options:\n\
          \t--method <rks|uks|rhf|uhf>           (default: rks)\n\
-         \t--xc <functional>                    (default: b3lyp)\n\
-         \t--basis <basis>                      (default: sto-3g; supports 6-31G(d,p), 6-31+G(d,p), 6-311G(d,p), 6-311+G(d,p), def2-SVP, def2-SVPD, def2-TZVP, LANL2DZ)\n\
+         \t--xc <functional>                    (default: b3lyp; supports r2scan, m06-2x, tpss, tpssh, r2scan-3c)\n\
+         \t--basis <basis>                      (default: sto-3g; supports 6-31G(d,p), 6-31+G(d,p), 6-311G(d,p), 6-311+G(d,p), def2-SVP, def2-SVPD, def2-TZVP, def2-mTZVPP, LANL2DZ)\n\
          \t--spherical                          Use pure spherical harmonic 5D/7F AO basis\n\
          \t--cartesian                          Use Cartesian 6D/10F AO basis (default)\n\
          \t--lindep <float>                     Canonical orthogonalization overlap cutoff (default: 1e-6)\n\
          \t--grid <coarse|medium|fine|ultrafine> (default: fine)\n\
          \t--rij                                Enable RI-J density fitting\n\
-         \t--cosx                               Enable COSX semi-numerical exchange (RIJCOSX with --rij)\n\
+         \t--no-rij                             Disable RI-J density fitting\n\
+         \t--cosx                               Enable COSX semi-numerical exchange (RIJCOSX with --rij)\n\\
          \t--rijcosx                            Shorthand for --rij --cosx (RIJCOSX)\n\
          \t--cosx-grid <coarse|medium|tight>    COSX quadrature grid level (default: medium)\n\
          \t--gpu                                Enable native CUDA GPU acceleration\n\
@@ -106,11 +108,11 @@ fn print_usage() {
          \t--cav-radii <uff|bondi|smd>          Cavity radii set (default: uff alpha=1.10 for IEF-PCM/C-PCM, smd for SMD)\n\
          \t--solv-eq                            Use equilibrium (eps_0) instead of optical (n^2) dielectric for solvated TD-DFT\n\
          \t--solv-neq                           Use optical (n^2) non-equilibrium dielectric for solvated excited-state grad/opt\n\
-         \t--disp <d3bj>                        Grimme D3(BJ) dispersion correction\n\
+         \t--disp <d3bj|d4>                     Grimme empirical dispersion correction (D3(BJ)/D3(0) or DFT-D4)\n\
          \t--nstates <uint>                     Excited states count for TD-DFT (default: 3)\n\
          \t--root <uint>                        1-based singlet excited-state root for --task grad / --task opt (e.g. 1 for S1)\n\
          \t--opt-max-cycles <uint>              Max geometry optimization steps (default: 50)\n\n\
-         --aux-basis <auto-jfit|def2-jfit-f> (Cartesian auxiliary shells through f)\n\
+         --aux-basis <auto-jfit|def2-jfit-f|def2-mtzvpp-j> (RI-J auxiliary basis)\n\
          --threads N  --td-mode <tda|lr>  --spin <singlet|triplet|both>\n\
          --freq-step BOHR  --freq-jobs N (concurrent displacement SCFs, default 1)\n\
          --max-force F  --rms-force F  --max-displacement BOHR  --max-step-bohr BOHR\n\
@@ -149,8 +151,14 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut basis = "sto-3g".to_string();
     let mut grid = "fine".to_string();
     let mut jfit_basis = calchem_model::JFitBasis::Auto;
+    let mut basis_set = false;
+    let mut aux_basis_set = false;
+    let mut disp_set = false;
     let mut rij = false;
+    let mut rij_set = false;
+    let mut no_rij_flag = false;
     let mut cosx = false;
+    let mut cosx_set = false;
     let default_scf = ScfOptions::default();
     let mut cosx_grid = calchem_model::CosxGridLevel::Medium;
     let mut cosx_grid_set = false;
@@ -234,16 +242,40 @@ fn parse_args() -> Result<CliArgs, String> {
                 xc = next_val(&mut i, "--xc")?;
                 xc_set = true;
             }
-            "--basis" => basis = next_val(&mut i, "--basis")?,
+            "--basis" => {
+                basis = next_val(&mut i, "--basis")?;
+                basis_set = true;
+            }
             "--grid" => {
                 grid = next_val(&mut i, "--grid")?;
                 grid_set = true;
             }
-            "--rij" => rij = true,
-            "--cosx" => cosx = true,
-            "--rijcosx" => {
+            "--rij" => {
+                if no_rij_flag {
+                    return Err("--no-rij cannot be combined with --rij".into());
+                }
                 rij = true;
+                rij_set = true;
+            }
+            "--no-rij" => {
+                if rij_set || aux_basis_set {
+                    return Err("--no-rij cannot be combined with --rij or --aux-basis".into());
+                }
+                rij = false;
+                no_rij_flag = true;
+            }
+            "--cosx" => {
                 cosx = true;
+                cosx_set = true;
+            }
+            "--rijcosx" => {
+                if no_rij_flag {
+                    return Err("--no-rij cannot be combined with --rijcosx".into());
+                }
+                rij = true;
+                rij_set = true;
+                cosx = true;
+                cosx_set = true;
             }
             "--cosx-grid" => {
                 cosx_grid_set = true;
@@ -251,11 +283,17 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|e| e.to_string())?;
             }
             "--aux-basis" => {
+                if no_rij_flag {
+                    return Err("--no-rij cannot be combined with --aux-basis".into());
+                }
                 rij = true;
+                rij_set = true;
+                aux_basis_set = true;
                 let v = next_val(&mut i, arg)?.to_ascii_lowercase();
                 jfit_basis = match v.as_str() {
                     "auto-jfit" => calchem_model::JFitBasis::Auto,
                     "def2-jfit-f" => calchem_model::JFitBasis::Def2UpToF,
+                    "def2-mtzvpp-j" | "def2-mtzvpp/j" => calchem_model::JFitBasis::Def2MtzvppJ,
                     _ => return Err(format!("Unknown RI-J auxiliary basis '{v}'")),
                 }
             }
@@ -341,7 +379,10 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--solv-eq" => solv_eq = true,
             "--solv-neq" => solv_neq = true,
-            "--disp" => dispersion = Some(next_val(&mut i, "--disp")?.to_ascii_lowercase()),
+            "--disp" => {
+                disp_set = true;
+                dispersion = Some(next_val(&mut i, "--disp")?.to_ascii_lowercase());
+            }
             "--td-mode" => {
                 td_set = true;
                 let v = next_val(&mut i, arg)?.to_ascii_lowercase();
@@ -494,6 +535,50 @@ fn parse_args() -> Result<CliArgs, String> {
     if task != Task::Opt && opt_set {
         return Err("Optimization flags (--opt-max-cycles, --max-force, ...) require --task opt".into());
     }
+    let norm_xc = xc.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    let is_r2scan3c = norm_xc == "r2scan3c";
+    if is_r2scan3c {
+        if basis_set && !basis.trim().eq_ignore_ascii_case("def2-mtzvpp") {
+            return Err(format!(
+                "--xc r2scan-3c fixes basis to 'def2-mtzvpp'; conflicting --basis '{basis}' is not allowed"
+            ));
+        }
+        if aux_basis_set && jfit_basis != calchem_model::JFitBasis::Def2MtzvppJ {
+            return Err(
+                "--xc r2scan-3c fixes RI-J auxiliary basis to 'def2-mtzvpp-j'; conflicting --aux-basis is not allowed"
+                    .into(),
+            );
+        }
+        if disp_set {
+            return Err(
+                "r2SCAN-3c already includes built-in D4 dispersion and gCP; do not combine with --disp"
+                    .into(),
+            );
+        }
+        if cartesian_flag {
+            return Err(
+                "--xc r2scan-3c requires pure spherical 5D/7F orbitals; --cartesian/--6d is not allowed"
+                    .into(),
+            );
+        }
+        if stored_flag {
+            return Err("--xc r2scan-3c requires RI-J; --stored is not allowed".into());
+        }
+        if no_rij_flag {
+            return Err("--xc r2scan-3c requires RI-J; --no-rij is not allowed".into());
+        }
+        if cosx_set || cosx_grid_set {
+            return Err("--xc r2scan-3c is pure meta-GGA RI-J without COSX; --cosx/--rijcosx is not allowed".into());
+        }
+        xc = "r2scan-3c".to_string();
+        basis = "def2-mtzvpp".to_string();
+        jfit_basis = calchem_model::JFitBasis::Def2MtzvppJ;
+        rij = true;
+        spherical = true;
+        if dispersion.is_none() {
+            dispersion = Some("d4".to_string());
+        }
+    }
     let input_path = input_path.ok_or_else(|| "Missing input .gjf/.xyz file path".to_string())?;
     Ok(CliArgs {
         input_path,
@@ -502,7 +587,7 @@ fn parse_args() -> Result<CliArgs, String> {
         xc,
         basis,
         grid,
-        rij, cosx, cosx_grid, jfit_basis, spherical, lindep_thresh,
+        rij, cosx, cosx_grid, jfit_basis, spherical, is_r2scan3c, lindep_thresh,
         direct,
         gpu,
         charge_override,
@@ -708,6 +793,8 @@ struct JsonReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     dispersion_energy_hartree: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    gcp_energy_hartree: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     gradient_atomic_units: Option<Vec<[f64; 3]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_gradient_atomic_units: Option<f64>,
@@ -786,7 +873,10 @@ fn emit_output(report: &JsonReport, as_json: bool, out_file: Option<&str>) -> Re
         s.push_str(&format!("Final Electronic Energy    : {:.12} Hartree\n", report.electronic_energy_hartree));
         s.push_str(&format!("Nuclear Repulsion Energy   : {:.12} Hartree\n", report.nuclear_repulsion_hartree));
         if let Some(edisp) = report.dispersion_energy_hartree {
-            s.push_str(&format!("Empirical Dispersion (D3) : {:.12} Hartree\n", edisp));
+            s.push_str(&format!("Empirical Dispersion       : {:.12} Hartree\n", edisp));
+        }
+        if let Some(egcp) = report.gcp_energy_hartree {
+            s.push_str(&format!("Geometric Counterpoise gCP : {:.12} Hartree\n", egcp));
         }
         if let Some(esolv) = report.solvation_energy_kcal_mol {
             s.push_str(&format!("Solvation Free Energy      : {:.4} kcal/mol\n", esolv));
@@ -974,7 +1064,11 @@ fn run() -> Result<(), String> {
         threads
     );
 
-    let xc = XcFunctional::from_name(&cli.xc).map_err(|e| e.to_string())?;
+    let xc = if cli.is_r2scan3c {
+        XcFunctional::R2scan
+    } else {
+        XcFunctional::from_name(&cli.xc).map_err(|e| e.to_string())?
+    };
     let grid_level = parse_grid_level(&cli.grid)?;
     if cli.rij && cli.basis.trim().eq_ignore_ascii_case("sto-3g") {
         eprintln!(
@@ -992,11 +1086,40 @@ fn run() -> Result<(), String> {
         Method::Rks => Reference::Rks(xc), Method::Uks => Reference::Uks(xc),
     };
     let is_dft = matches!(cli.method, Method::Rks | Method::Uks);
-    let functional = if is_dft { xc.canonical_name() } else { "hf" };
+    let functional = if cli.is_r2scan3c {
+        "r2scan-3c"
+    } else if is_dft {
+        xc.canonical_name()
+    } else {
+        "hf"
+    };
     if is_dft && xc == XcFunctional::Wb97xd && cli.dispersion.is_some() {
         return Err("wB97X-D already includes built-in D2 dispersion; do not combine with --disp".into());
     }
-    let d3 = cli.dispersion.as_deref().map(|scheme| D3Model::from_scheme(scheme, functional)).transpose().map_err(|e|e.to_string())?;
+    let correction = if cli.is_r2scan3c || cli.dispersion.is_some() {
+        Some(
+            EmpiricalCorrection::from_options(
+                cli.dispersion.as_deref(),
+                functional,
+                cli.is_r2scan3c,
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let eval_empirical = |m: &Molecule| -> Result<(Option<f64>, Option<f64>, f64), String> {
+        if let Some(ref corr) = correction {
+            let bd = corr
+                .breakdown(&m.atoms, m.charge as f64)
+                .map_err(|e| e.to_string())?;
+            let d = corr.dispersion.as_ref().map(|_| bd.dispersion_energy);
+            let g = corr.gcp.as_ref().map(|_| bd.gcp_energy);
+            Ok((d, g, bd.total()))
+        } else {
+            Ok((None, None, 0.0))
+        }
+    };
     let solv = match cli.solv_model.as_deref() {
         Some("pcm" | "iefpcm") => Some(calchem_solv::SolventModel::IefPcm),
         Some("cpcm") => Some(calchem_solv::SolventModel::Cpcm),
@@ -1057,6 +1180,7 @@ fn run() -> Result<(), String> {
     let mut fchk_payload: Option<(Molecule, BasisSet, OwnedFchkWfn)> = None;
     let final_energy;
     let e_disp;
+    let e_gcp;
     match cli.task {
         Task::Gradient if cli.root.is_some() && solv.is_some() => {
             let root = cli.root.expect("root checked");
@@ -1128,17 +1252,15 @@ fn run() -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
             let mut g = g_res.gradient;
-            e_disp = d3
-                .as_ref()
-                .map(|d| d.energy(&mol.atoms))
-                .transpose()
-                .map_err(|e| e.to_string())?;
-            if let Some(d) = &d3 {
-                d.add_gradient(&mol.atoms, &mut g).map_err(|e| e.to_string())?;
+            let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            if let Some(ref corr) = correction {
+                corr.add_gradient(&mol.atoms, mol.charge as f64, &mut g)
+                    .map_err(|e| e.to_string())?;
             }
-            let disp_val = e_disp.unwrap_or(0.0);
             final_energy =
-                res.solvated_energy_hartree + g_res.excitation_energy_hartree + disp_val;
+                res.solvated_energy_hartree + g_res.excitation_energy_hartree + corr_tot;
             extra_gpu_kernels +=
                 res.tddft.gpu_kernel_invocations + g_res.gpu_kernel_invocations;
             extra_gpu_fallbacks +=
@@ -1167,7 +1289,7 @@ fn run() -> Result<(), String> {
                 "td_mode": if cli.tda { "tda" } else { "lr" },
                 "root": root,
                 "state_label": g_res.state_label,
-                "ground_energy_hartree": res.solvated_energy_hartree + disp_val,
+                "ground_energy_hartree": res.solvated_energy_hartree + corr_tot,
                 "excitation_energy_hartree": g_res.excitation_energy_hartree,
                 "excitation_energy_ev": g_res.excitation_energy_hartree * calchem_tddft::HARTREE_TO_EV,
                 "z_iterations": g_res.z_iterations,
@@ -1245,16 +1367,14 @@ fn run() -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
             let mut g = g_res.gradient;
-            e_disp = d3
-                .as_ref()
-                .map(|d| d.energy(&mol.atoms))
-                .transpose()
-                .map_err(|e| e.to_string())?;
-            if let Some(d) = &d3 {
-                d.add_gradient(&mol.atoms, &mut g).map_err(|e| e.to_string())?;
+            let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            if let Some(ref corr) = correction {
+                corr.add_gradient(&mol.atoms, mol.charge as f64, &mut g)
+                    .map_err(|e| e.to_string())?;
             }
-            let disp_val = e_disp.unwrap_or(0.0);
-            final_energy = point.energy() + g_res.excitation_energy_hartree + disp_val;
+            final_energy = point.energy() + g_res.excitation_energy_hartree + corr_tot;
             extra_gpu_kernels += td_res.gpu_kernel_invocations + g_res.gpu_kernel_invocations;
             extra_gpu_fallbacks += td_res.gpu_fallback_invocations + g_res.gpu_fallback_invocations;
             let mut max_g: f64 = 0.0;
@@ -1275,7 +1395,7 @@ fn run() -> Result<(), String> {
                 "td_mode": if cli.tda { "tda" } else { "lr" },
                 "root": root,
                 "state_label": g_res.state_label,
-                "ground_energy_hartree": point.energy() + disp_val,
+                "ground_energy_hartree": point.energy() + corr_tot,
                 "excitation_energy_hartree": g_res.excitation_energy_hartree,
                 "excitation_energy_ev": g_res.excitation_energy_hartree * calchem_tddft::HARTREE_TO_EV,
                 "z_iterations": g_res.z_iterations,
@@ -1324,16 +1444,17 @@ fn run() -> Result<(), String> {
                     OwnedFchkWfn::Restricted(res.wavefunction.clone()),
                 ));
             }
-            e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
-            let disp_val = e_disp.unwrap_or(0.0);
-            final_energy = res.solvated_energy + disp_val;
+            let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            final_energy = res.solvated_energy + corr_tot;
             solv_energy_out = Some(res.delta_g_solv_kcal_mol);
             settings = serde_json::json!({
                 "solvation": "scrf",
                 "model": model,
                 "solvent": name,
                 "cav_radii": resolved_cav_radii,
-                "gas_energy_hartree": res.gas_energy + disp_val,
+                "gas_energy_hartree": res.gas_energy + corr_tot,
                 "solvated_energy_hartree": final_energy,
                 "delta_g_solv_kcal_mol": res.delta_g_solv_kcal_mol,
                 "electrostatic_kcal_mol": res.delta_g_elec_kcal_mol,
@@ -1346,6 +1467,7 @@ fn run() -> Result<(), String> {
                     reference,
                     grid_level,
                     dispersion: cli.dispersion.clone(),
+                    gcp: cli.is_r2scan3c,
                     solvent: Some(name),
                     solvent_model: cli.solv_model.clone(),
                     cav_radii: cli.cav_radii.clone(),
@@ -1415,9 +1537,10 @@ fn run() -> Result<(), String> {
                         OwnedFchkWfn::Unrestricted(res.wavefunction.clone()),
                     ));
                 }
-                e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
-                let disp_val = e_disp.unwrap_or(0.0);
-                final_energy = res.solvated_energy_hartree + disp_val;
+                let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+                e_disp = d_val;
+                e_gcp = g_val;
+                final_energy = res.solvated_energy_hartree + corr_tot;
                 extra_gpu_kernels += res.tddft.gpu_kernel_invocations;
                 extra_gpu_fallbacks += res.tddft.gpu_fallback_invocations;
                 settings = serde_json::json!({
@@ -1472,9 +1595,10 @@ fn run() -> Result<(), String> {
                         OwnedFchkWfn::Restricted(res.wavefunction.clone()),
                     ));
                 }
-                e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e| e.to_string())?;
-                let disp_val = e_disp.unwrap_or(0.0);
-                final_energy = res.solvated_energy_hartree + disp_val;
+                let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+                e_disp = d_val;
+                e_gcp = g_val;
+                final_energy = res.solvated_energy_hartree + corr_tot;
                 extra_gpu_kernels += res.tddft.gpu_kernel_invocations;
                 extra_gpu_fallbacks += res.tddft.gpu_fallback_invocations;
                 settings = serde_json::json!({
@@ -1514,8 +1638,10 @@ fn run() -> Result<(), String> {
                 };
                 fchk_payload = Some((mol.clone(), basis.clone(), owned));
             }
-            e_disp = d3.as_ref().map(|d| d.energy(&mol.atoms)).transpose().map_err(|e|e.to_string())?;
-            final_energy = point.energy() + e_disp.unwrap_or(0.0);
+            let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            final_energy = point.energy() + corr_tot;
             if cli.task == Task::Gradient {
                 let g_res = point
                     .gradient_with_telemetry(&mol, &basis, opts.use_gpu)
@@ -1527,7 +1653,10 @@ fn run() -> Result<(), String> {
                     "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations
                 });
                 let mut g = g_res.gradient;
-                if let Some(d) = &d3 { d.add_gradient(&mol.atoms,&mut g).map_err(|e|e.to_string())?; }
+                if let Some(ref corr) = correction {
+                    corr.add_gradient(&mol.atoms, mol.charge as f64, &mut g)
+                        .map_err(|e| e.to_string())?;
+                }
             let mut max_g: f64 = 0.0;
             let mut sum_g2: f64 = 0.0;
             for atom_g in &g {
@@ -1641,6 +1770,7 @@ fn run() -> Result<(), String> {
                 reference,
                 grid_level,
                 dispersion: cli.dispersion.clone(),
+                gcp: cli.is_r2scan3c,
                 solvent: resolved_solvent.as_ref().map(|(n, _)| n.clone()),
                 solvent_model: cli.solv_model.clone(),
                 cav_radii: cli.cav_radii.clone(),
@@ -1674,7 +1804,9 @@ fn run() -> Result<(), String> {
             scf = opt_res.final_scf.ok_or("Missing final SCF diagnostics")?;
             total_gpu_kernels_override = Some(opt_res.gpu_kernel_invocations);
             total_gpu_fallbacks_override = Some(opt_res.gpu_fallback_invocations);
-            e_disp = d3.as_ref().map(|d| d.energy(&opt_res.molecule.atoms)).transpose().map_err(|e|e.to_string())?;
+            let (d_val, g_val, _) = eval_empirical(&opt_res.molecule)?;
+            e_disp = d_val;
+            e_gcp = g_val;
             let opt_final_td_wfn = opt_res
                 .final_tddft
                 .as_ref()
@@ -1794,12 +1926,12 @@ fn run() -> Result<(), String> {
             } else {
                 None
             };
-            let (f_res, center, correction) = calchem_vib::compute_frequencies_with_checkpoint(
+            let (f_res, center, _correction_val) = calchem_vib::compute_frequencies_with_correction(
                 &mol,
                 &cli.basis,
                 vib_method,
                 &freq_opts,
-                d3.as_ref(),
+                correction.as_ref(),
                 cli.freq_jobs,
                 freq_cp_dir,
                 freq_fp.as_deref(),
@@ -1809,7 +1941,9 @@ fn run() -> Result<(), String> {
             scf = center;
             total_gpu_kernels_override = Some(f_res.gpu_kernel_invocations);
             total_gpu_fallbacks_override = Some(f_res.gpu_fallback_invocations);
-            e_disp = d3.as_ref().map(|_|correction);
+            let (d_val, g_val, _) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
             settings = serde_json::json!({
                 "step_bohr": cli.freq_step,
                 "displacement_jobs": cli.freq_jobs,
@@ -1926,6 +2060,7 @@ fn run() -> Result<(), String> {
         electronic_energy_hartree: scf.electronic_energy_hartree,
         nuclear_repulsion_hartree: scf.nuclear_repulsion_hartree,
         dispersion_energy_hartree: e_disp,
+        gcp_energy_hartree: e_gcp,
         grid: is_dft.then_some(grid_level),
         direct_scf: calchem_scf::should_use_direct(&basis, &opts),
         density_fitting: opts.density_fitting,

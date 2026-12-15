@@ -1,0 +1,2510 @@
+{
+  "name": "def2-mTZVPP/J",
+  "source": "MolSSI-BSE-Grimme2021-def2-mTZVPP-RIJ",
+  "elements": {
+    "1": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          15.6752927,
+          3.6063578,
+          1.2080016
+        ],
+        "coefficients": [
+          0.0186886,
+          0.063167,
+          0.1204609
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.4726794
+        ],
+        "coefficients": [
+          0.0592485
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.20181
+        ],
+        "coefficients": [
+          0.0051272
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          2.0281365,
+          0.535873
+        ],
+        "coefficients": [
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          2.019548
+        ],
+        "coefficients": [
+          1.0
+        ]
+      }
+    ],
+    "2": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          37.39393,
+          6.98669,
+          1.923445
+        ],
+        "coefficients": [
+          0.109967055,
+          0.375204773,
+          0.418477461
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.628757
+        ],
+        "coefficients": [
+          0.10809876
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          3.6002168588
+        ],
+        "coefficients": [
+          -0.0355474326
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.50009035
+        ],
+        "coefficients": [
+          -0.0305239419
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          4.0
+        ],
+        "coefficients": [
+          1.0
+        ]
+      }
+    ],
+    "3": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          149.123127,
+          39.446008,
+          11.643267
+        ],
+        "coefficients": [
+          0.098102142,
+          0.314136042,
+          0.794821701
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.796676
+        ],
+        "coefficients": [
+          0.715648733
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.347824
+        ],
+        "coefficients": [
+          0.120724002
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.510838
+        ],
+        "coefficients": [
+          -0.0166072898
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.201801
+        ],
+        "coefficients": [
+          0.0130083601
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.080859
+        ],
+        "coefficients": [
+          0.0351183244
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.377864
+        ],
+        "coefficients": [
+          0.00619412766
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.159554
+        ],
+        "coefficients": [
+          -0.0167145197
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.560493
+        ],
+        "coefficients": [
+          8.46955306e-05
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.237378
+        ],
+        "coefficients": [
+          0.00130504343
+        ]
+      }
+    ],
+    "4": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          192.462031,
+          60.770566,
+          20.401151
+        ],
+        "coefficients": [
+          0.228499912,
+          0.504070208,
+          1.25469412
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          7.222255
+        ],
+        "coefficients": [
+          1.12042389
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          2.669995
+        ],
+        "coefficients": [
+          0.211711851
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.019315
+        ],
+        "coefficients": [
+          -0.0838709012
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.39692
+        ],
+        "coefficients": [
+          0.101492285
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.155597
+        ],
+        "coefficients": [
+          0.0923380018
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          3.734251
+        ],
+        "coefficients": [
+          -0.0335559307
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.113026
+        ],
+        "coefficients": [
+          0.0107784009
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.918714
+        ],
+        "coefficients": [
+          -0.00415890587
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.355682
+        ],
+        "coefficients": [
+          -0.0308927771
+        ]
+      }
+    ],
+    "5": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          284.8268,
+          84.010592,
+          26.364919
+        ],
+        "coefficients": [
+          0.361958329,
+          0.893620823,
+          2.09865056
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          8.731219
+        ],
+        "coefficients": [
+          1.34494598
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.021338
+        ],
+        "coefficients": [
+          -0.03808614
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.080144
+        ],
+        "coefficients": [
+          0.0341374402
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.39399
+        ],
+        "coefficients": [
+          0.299436044
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.144689
+        ],
+        "coefficients": [
+          0.0376169281
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.222976
+        ],
+        "coefficients": [
+          -0.0176750209
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.494853
+        ],
+        "coefficients": [
+          -0.00772345834
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.208793
+        ],
+        "coefficients": [
+          -0.0431752162
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          2.401898
+        ],
+        "coefficients": [
+          0.034346756
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.764497
+        ],
+        "coefficients": [
+          0.0561736269
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.257494
+        ],
+        "coefficients": [
+          0.0216339552
+        ]
+      }
+    ],
+    "6": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          459.702386,
+          132.957792,
+          41.565817
+        ],
+        "coefficients": [
+          0.431844791,
+          1.11811696,
+          2.73735414
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          13.915561
+        ],
+        "coefficients": [
+          1.93963157
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          4.930529
+        ],
+        "coefficients": [
+          -0.00427563888
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.822948
+        ],
+        "coefficients": [
+          0.0307208053
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.692051
+        ],
+        "coefficients": [
+          0.520828466
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.265093
+        ],
+        "coefficients": [
+          0.124875142
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.32784735795
+        ],
+        "coefficients": [
+          0.0531909851
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.78683365909
+        ],
+        "coefficients": [
+          0.00134419688
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.971018316
+        ],
+        "coefficients": [
+          0.0221986005
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          4.013301
+        ],
+        "coefficients": [
+          0.0524684127
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          1.247505
+        ],
+        "coefficients": [
+          0.0802678252
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.408148
+        ],
+        "coefficients": [
+          0.0296361673
+        ]
+      }
+    ],
+    "7": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          680.54253,
+          196.756214,
+          61.270793
+        ],
+        "coefficients": [
+          0.502578962,
+          1.32478988,
+          3.41406111
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          20.364463
+        ],
+        "coefficients": [
+          2.65034102
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          7.142477
+        ],
+        "coefficients": [
+          -0.00301302617
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          2.608026
+        ],
+        "coefficients": [
+          0.122871912
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.976373
+        ],
+        "coefficients": [
+          0.818031572
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.368633
+        ],
+        "coefficients": [
+          0.194294639
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.47073919407
+        ],
+        "coefficients": [
+          0.0674057471
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.1297740658
+        ],
+        "coefficients": [
+          -0.0225055506
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          2.8300840347
+        ],
+        "coefficients": [
+          0.0355455721
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          5.8329865
+        ],
+        "coefficients": [
+          0.0416040403
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          1.7326865
+        ],
+        "coefficients": [
+          0.011059698
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.5452425
+        ],
+        "coefficients": [
+          0.0484079619
+        ]
+      }
+    ],
+    "8": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          896.10357,
+          269.725232,
+          85.615077
+        ],
+        "coefficients": [
+          0.597607497,
+          1.53580779,
+          4.04702313
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          28.445035
+        ],
+        "coefficients": [
+          3.49842083
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          9.806981
+        ],
+        "coefficients": [
+          -0.0243874987
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.474722
+        ],
+        "coefficients": [
+          0.321477178
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.251921
+        ],
+        "coefficients": [
+          1.1625987
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.453613
+        ],
+        "coefficients": [
+          0.252683069
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.61470886295
+        ],
+        "coefficients": [
+          -0.0855784393
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.4753012711
+        ],
+        "coefficients": [
+          0.0417999594
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          3.695629684
+        ],
+        "coefficients": [
+          -0.0585510786
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          7.652672
+        ],
+        "coefficients": [
+          0.0882984627
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          2.217868
+        ],
+        "coefficients": [
+          0.119262449
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.682337
+        ],
+        "coefficients": [
+          0.0448738917
+        ]
+      }
+    ],
+    "9": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          1076.720723,
+          339.029639,
+          110.587439
+        ],
+        "coefficients": [
+          0.740370863,
+          1.82166092,
+          4.72161217
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          37.165087
+        ],
+        "coefficients": [
+          4.29861898
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          12.791453
+        ],
+        "coefficients": [
+          -0.0713210108
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          4.479767
+        ],
+        "coefficients": [
+          0.577707363
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.58557
+        ],
+        "coefficients": [
+          1.58512555
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.563193
+        ],
+        "coefficients": [
+          0.336676231
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          4.7315641513
+        ],
+        "coefficients": [
+          -0.0611298764
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.8888479646
+        ],
+        "coefficients": [
+          0.0339821526
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.78701998526
+        ],
+        "coefficients": [
+          -0.0473254739
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          23.18557
+        ],
+        "coefficients": [
+          -0.0410642118
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          6.682483
+        ],
+        "coefficients": [
+          -0.133270131
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          2.167677
+        ],
+        "coefficients": [
+          -0.123502519
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.733849
+        ],
+        "coefficients": [
+          -0.0319503914
+        ]
+      }
+    ],
+    "10": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          1273.305718,
+          414.74795,
+          138.155858
+        ],
+        "coefficients": [
+          0.896242049,
+          2.13453736,
+          5.43243958
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          46.890369
+        ],
+        "coefficients": [
+          5.12447677
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          16.152052
+        ],
+        "coefficients": [
+          -0.133437119
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          5.623716
+        ],
+        "coefficients": [
+          0.898305053
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.970762
+        ],
+        "coefficients": [
+          2.09523338
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.692129
+        ],
+        "coefficients": [
+          0.44196115
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          5.9230406
+        ],
+        "coefficients": [
+          0.00333974768
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          2.3644872
+        ],
+        "coefficients": [
+          -0.00991503543
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.985203
+        ],
+        "coefficients": [
+          0.00744345831
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          11.643272
+        ],
+        "coefficients": [
+          -0.00136834589
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          3.4973642
+        ],
+        "coefficients": [
+          0.00191057608
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          1.1102743
+        ],
+        "coefficients": [
+          -0.00316266626
+        ]
+      }
+    ],
+    "11": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          3754.9468758,
+          1406.4560878,
+          543.4611528,
+          216.2389118,
+          88.418011,
+          37.0700801,
+          15.8976971
+        ],
+        "coefficients": [
+          0.368128,
+          0.6386505,
+          2.1314027,
+          4.4341952,
+          6.0193186,
+          2.6066659,
+          -0.6617046
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          6.9557845
+        ],
+        "coefficients": [
+          1.0910786
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.0964156
+        ],
+        "coefficients": [
+          2.3362969
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.3983233
+        ],
+        "coefficients": [
+          0.9741825
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.6386578
+        ],
+        "coefficients": [
+          0.0619929
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.2940844
+        ],
+        "coefficients": [
+          -0.0076913
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.1360866
+        ],
+        "coefficients": [
+          0.0263452
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.0630775
+        ],
+        "coefficients": [
+          0.0027263
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          19.2914768,
+          5.8156595
+        ],
+        "coefficients": [
+          0.0091163,
+          -0.0286151
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.7285804
+        ],
+        "coefficients": [
+          0.0155463
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.5094901
+        ],
+        "coefficients": [
+          0.0133567
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.1497524
+        ],
+        "coefficients": [
+          -0.019481
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          14.0911593,
+          3.9826616
+        ],
+        "coefficients": [
+          0.0025046,
+          0.0012793
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          1.3285602
+        ],
+        "coefficients": [
+          -0.0023986
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.4969388
+        ],
+        "coefficients": [
+          -0.0006677
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.1937075
+        ],
+        "coefficients": [
+          0.0049815
+        ]
+      }
+    ],
+    "12": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          4618.7144348,
+          1715.8572368,
+          660.3662172,
+          262.7772421,
+          107.8796646,
+          45.5809298,
+          19.7676678
+        ],
+        "coefficients": [
+          0.4062037,
+          0.7248204,
+          2.401505,
+          5.0268089,
+          6.8807535,
+          3.0930185,
+          -0.806133
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          8.7738606
+        ],
+        "coefficients": [
+          1.2834607
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.9730763
+        ],
+        "coefficients": [
+          2.9682392
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.8294222
+        ],
+        "coefficients": [
+          1.2081584
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.8535432
+        ],
+        "coefficients": [
+          -0.0228789
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.4020431
+        ],
+        "coefficients": [
+          0.0060268
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.1904672
+        ],
+        "coefficients": [
+          0.0852479
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.0904075
+        ],
+        "coefficients": [
+          0.0238626
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          4.233527,
+          1.3598327
+        ],
+        "coefficients": [
+          -0.0089796,
+          0.0169486
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.5026752
+        ],
+        "coefficients": [
+          -0.01273
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.2043109
+        ],
+        "coefficients": [
+          0.0127291
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.0858908
+        ],
+        "coefficients": [
+          0.0069646
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          15.363934,
+          3.9275269
+        ],
+        "coefficients": [
+          0.0072298,
+          0.0022521
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          1.1824901
+        ],
+        "coefficients": [
+          -0.0081411
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.3985299
+        ],
+        "coefficients": [
+          0.0134364
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.1398822
+        ],
+        "coefficients": [
+          0.0062003
+        ]
+      }
+    ],
+    "13": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          4875.9816108,
+          1839.4838989,
+          715.5582316,
+          286.4958622,
+          117.8265577,
+          49.6666399,
+          21.4066429
+        ],
+        "coefficients": [
+          0.5248525,
+          0.8958282,
+          2.9427043,
+          5.9976464,
+          7.7609764,
+          2.864169,
+          -1.046429
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          9.4098725
+        ],
+        "coefficients": [
+          2.2627888
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          4.2071557
+        ],
+        "coefficients": [
+          3.602698
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.907733
+        ],
+        "coefficients": [
+          0.8061044
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.8747225
+        ],
+        "coefficients": [
+          -0.1790388
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.4042979
+        ],
+        "coefficients": [
+          0.1555884
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.1877731
+        ],
+        "coefficients": [
+          0.1366505
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.087351
+        ],
+        "coefficients": [
+          0.0104116
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          10.9820947,
+          3.3106913
+        ],
+        "coefficients": [
+          0.016388,
+          -0.002935
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.9840322
+        ],
+        "coefficients": [
+          -0.0059291
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.2900384
+        ],
+        "coefficients": [
+          0.0303071
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.0852498
+        ],
+        "coefficients": [
+          0.0068614
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          21.5501974,
+          5.9277503,
+          1.8822054
+        ],
+        "coefficients": [
+          0.0114463,
+          0.0082803,
+          -0.0133523
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.6586442
+        ],
+        "coefficients": [
+          0.0135944
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.2385982
+        ],
+        "coefficients": [
+          0.0185676
+        ]
+      }
+    ],
+    "14": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          5826.765766,
+          2173.1214409,
+          839.4966509,
+          335.2659622,
+          138.1170978,
+          58.5516054,
+          25.4744274
+        ],
+        "coefficients": [
+          0.5677983,
+          1.0118069,
+          3.2799844,
+          6.7361713,
+          8.6949143,
+          3.2431556,
+          -1.2520738
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          11.3418415
+        ],
+        "coefficients": [
+          2.6706099
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          5.1513356
+        ],
+        "coefficients": [
+          4.3474757
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          2.3788654
+        ],
+        "coefficients": [
+          0.8729007
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.1130498
+        ],
+        "coefficients": [
+          -0.3244603
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.5257427
+        ],
+        "coefficients": [
+          0.2956979
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.2497578
+        ],
+        "coefficients": [
+          0.1946885
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.1188768
+        ],
+        "coefficients": [
+          0.0318632
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          8.7836931,
+          2.6158248
+        ],
+        "coefficients": [
+          0.0242245,
+          -0.0153268
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.826604
+        ],
+        "coefficients": [
+          0.0061588
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.2711487
+        ],
+        "coefficients": [
+          0.0428066
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.090087
+        ],
+        "coefficients": [
+          0.0015544
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          10.8892767,
+          2.6605925,
+          0.8067528
+        ],
+        "coefficients": [
+          0.0240593,
+          -0.0189904,
+          0.0242108
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.2859848
+        ],
+        "coefficients": [
+          0.0317147
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.1074329
+        ],
+        "coefficients": [
+          0.0020599
+        ]
+      },
+      {
+        "shell_type": "f",
+        "exponents": [
+          0.8103816,
+          0.1988529
+        ],
+        "coefficients": [
+          0.0088216,
+          0.0020248
+        ]
+      }
+    ],
+    "15": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          7402.6405628,
+          2444.3806296,
+          1031.0485275,
+          387.5215861,
+          159.3342518,
+          72.5438912,
+          29.2976155
+        ],
+        "coefficients": [
+          0.6312551,
+          1.0410015,
+          3.5177235,
+          7.8577024,
+          9.3323916,
+          3.5808385,
+          -1.103988
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          13.1685047
+        ],
+        "coefficients": [
+          2.8706692
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          6.4235268
+        ],
+        "coefficients": [
+          4.9937953
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.1479365
+        ],
+        "coefficients": [
+          1.200375
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.4941282
+        ],
+        "coefficients": [
+          -0.4895877
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.6745215
+        ],
+        "coefficients": [
+          0.3794973
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.3252877
+        ],
+        "coefficients": [
+          0.362504
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.1527285
+        ],
+        "coefficients": [
+          0.0512179
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          10.6100703,
+          3.3972489
+        ],
+        "coefficients": [
+          0.0333958,
+          -0.0239301
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.0821336
+        ],
+        "coefficients": [
+          0.0194214
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.3436265
+        ],
+        "coefficients": [
+          0.0184052
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.1090044
+        ],
+        "coefficients": [
+          0.0008768
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          5.5575593,
+          2.603324,
+          1.2378589
+        ],
+        "coefficients": [
+          0.00664,
+          -0.0123559,
+          0.0087029
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.5939646
+        ],
+        "coefficients": [
+          0.007218
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.2858732
+        ],
+        "coefficients": [
+          -0.0025575
+        ]
+      },
+      {
+        "shell_type": "f",
+        "exponents": [
+          1.0262041,
+          0.2959414
+        ],
+        "coefficients": [
+          0.0104661,
+          0.0038742
+        ]
+      }
+    ],
+    "16": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          7399.0303145,
+          2710.1675859,
+          1034.3279062,
+          410.4645411,
+          168.9762502,
+          71.9687889,
+          31.6172683
+        ],
+        "coefficients": [
+          0.7227933,
+          1.3706745,
+          4.32175,
+          8.7624644,
+          10.5289909,
+          3.0836598,
+          -1.5821203
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          14.2796836
+        ],
+        "coefficients": [
+          4.4920092
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          6.6060948
+        ],
+        "coefficients": [
+          5.6247567
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.1181477
+        ],
+        "coefficients": [
+          0.2331133
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.4954039
+        ],
+        "coefficients": [
+          -0.4527401
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.7254779
+        ],
+        "coefficients": [
+          0.6731617
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.3544216
+        ],
+        "coefficients": [
+          0.4015653
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.1735525
+        ],
+        "coefficients": [
+          0.0610369
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          12.6998799,
+          4.4295784
+        ],
+        "coefficients": [
+          0.0457971,
+          -0.0394968
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.5232889
+        ],
+        "coefficients": [
+          0.0357338
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.5194667
+        ],
+        "coefficients": [
+          -0.0040859
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.1766547
+        ],
+        "coefficients": [
+          -0.003688
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          16.8546461,
+          5.0810461,
+          1.5102323
+        ],
+        "coefficients": [
+          0.0263236,
+          -0.0190773,
+          0.0213668
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.4451331
+        ],
+        "coefficients": [
+          0.0219369
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.1308362
+        ],
+        "coefficients": [
+          0.0016925
+        ]
+      },
+      {
+        "shell_type": "f",
+        "exponents": [
+          1.080986,
+          0.4161474
+        ],
+        "coefficients": [
+          1.0,
+          1.0
+        ]
+      }
+    ],
+    "17": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          8044.276624,
+          2924.5123954,
+          1110.8168739,
+          439.9050761,
+          181.1987287,
+          77.4148302,
+          34.1977273
+        ],
+        "coefficients": [
+          0.8306605,
+          1.6146203,
+          5.0051398,
+          9.9863273,
+          11.344397,
+          2.6726629,
+          -1.6043227
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          15.5648397
+        ],
+        "coefficients": [
+          5.7539291
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          7.2707873
+        ],
+        "coefficients": [
+          6.0638907
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.47119
+        ],
+        "coefficients": [
+          -0.3199326
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.6860808
+        ],
+        "coefficients": [
+          -0.394732
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.8293125
+        ],
+        "coefficients": [
+          0.9334036
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.4110124
+        ],
+        "coefficients": [
+          0.4864175
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.204219
+        ],
+        "coefficients": [
+          0.0781778
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          12.2564993,
+          4.8922575
+        ],
+        "coefficients": [
+          0.0563086,
+          -0.0563007
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.926546
+        ],
+        "coefficients": [
+          0.0469222
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.7525989
+        ],
+        "coefficients": [
+          -0.0071758
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.2932189
+        ],
+        "coefficients": [
+          -0.0162325
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          28.4370504,
+          7.2772298,
+          2.3111621
+        ],
+        "coefficients": [
+          -0.0265404,
+          0.0134848,
+          -0.0136452
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.8580943
+        ],
+        "coefficients": [
+          -0.0131608
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.3376227
+        ],
+        "coefficients": [
+          -0.0045372
+        ]
+      },
+      {
+        "shell_type": "f",
+        "exponents": [
+          1.2035685,
+          0.47
+        ],
+        "coefficients": [
+          1.0,
+          1.0
+        ]
+      }
+    ],
+    "18": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          9188.5309157,
+          3279.0428273,
+          1227.6297914,
+          481.1823792,
+          196.9697695,
+          83.9606192,
+          37.1435409
+        ],
+        "coefficients": [
+          0.8877141,
+          1.8231585,
+          5.6127323,
+          11.215619,
+          12.2962961,
+          2.355209,
+          -1.5769042
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          16.989219
+        ],
+        "coefficients": [
+          7.1038677
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          8.0003093
+        ],
+        "coefficients": [
+          6.454837
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          3.8606959
+        ],
+        "coefficients": [
+          -0.995281
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.8996439
+        ],
+        "coefficients": [
+          -0.1889378
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.9480149
+        ],
+        "coefficients": [
+          1.2108212
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.4771798
+        ],
+        "coefficients": [
+          0.552794
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.2408781
+        ],
+        "coefficients": [
+          0.0788216
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          14.1,
+          5.63
+        ],
+        "coefficients": [
+          0.0563086,
+          -0.0563007
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          2.22
+        ],
+        "coefficients": [
+          1.0
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.87
+        ],
+        "coefficients": [
+          1.0
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.34
+        ],
+        "coefficients": [
+          1.0
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          32.7,
+          8.37,
+          2.66
+        ],
+        "coefficients": [
+          -0.0265404,
+          0.0134848,
+          -0.0136452
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.99
+        ],
+        "coefficients": [
+          1.0
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.39
+        ],
+        "coefficients": [
+          1.0
+        ]
+      },
+      {
+        "shell_type": "f",
+        "exponents": [
+          1.38,
+          0.54
+        ],
+        "coefficients": [
+          1.0,
+          1.0
+        ]
+      }
+    ],
+    "26": [
+      {
+        "shell_type": "s",
+        "exponents": [
+          22231.167535,
+          10088.625256,
+          4961.4420234,
+          2333.9778892,
+          1195.0581566,
+          605.7548994,
+          312.9849847,
+          146.2270422,
+          73.1574429,
+          37.1905224,
+          18.7270618,
+          9.8648356
+        ],
+        "coefficients": [
+          1.5463792,
+          0.561673,
+          4.830656,
+          7.2162778,
+          13.7667481,
+          17.3953035,
+          13.5974545,
+          -0.1052884,
+          -1.5186939,
+          16.4954218,
+          11.2685887,
+          -5.1127291
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          4.9921254
+        ],
+        "coefficients": [
+          1.318303
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          2.531276
+        ],
+        "coefficients": [
+          4.6550254
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          1.2321766
+        ],
+        "coefficients": [
+          1.3101855
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.6265715
+        ],
+        "coefficients": [
+          0.1513152
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.3212932
+        ],
+        "coefficients": [
+          0.0845107
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.1627967
+        ],
+        "coefficients": [
+          0.0694777
+        ]
+      },
+      {
+        "shell_type": "s",
+        "exponents": [
+          0.0808724
+        ],
+        "coefficients": [
+          0.0157801
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          19.0489263
+        ],
+        "coefficients": [
+          -0.0062879
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          5.1364325
+        ],
+        "coefficients": [
+          -0.0049488
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          1.3971534
+        ],
+        "coefficients": [
+          0.0270354
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.3820476
+        ],
+        "coefficients": [
+          -0.0123603
+        ]
+      },
+      {
+        "shell_type": "p",
+        "exponents": [
+          0.1046543
+        ],
+        "coefficients": [
+          0.0199595
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          13.4494385
+        ],
+        "coefficients": [
+          -0.0256685
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          4.6650265
+        ],
+        "coefficients": [
+          -0.0262829
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          1.5953692
+        ],
+        "coefficients": [
+          -0.0486537
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.5410331
+        ],
+        "coefficients": [
+          -0.0025964
+        ]
+      },
+      {
+        "shell_type": "d",
+        "exponents": [
+          0.1829694
+        ],
+        "coefficients": [
+          0.0085806
+        ]
+      },
+      {
+        "shell_type": "f",
+        "exponents": [
+          4.430072,
+          0.6208564
+        ],
+        "coefficients": [
+          -0.0066965,
+          0.0038112
+        ]
+      },
+      {
+        "shell_type": "f",
+        "exponents": [
+          0.0884909
+        ],
+        "coefficients": [
+          -9.53e-05
+        ]
+      }
+    ]
+  }
+}

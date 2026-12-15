@@ -58,6 +58,9 @@ pub fn vdw_radius_bohr(z: u8) -> f64 {
     }
     data::VDW_PAIR_ANGSTROM[pair_index(z as usize, z as usize)] / (2.0 * A0_ANGSTROM)
 }
+pub(crate) fn vdw_pair_bohr(a: u8, b: u8) -> f64 {
+    data::VDW_PAIR_ANGSTROM[pair_index(a as usize, b as usize)] / A0_ANGSTROM
+}
 fn r4r2(z: u8) -> f64 {
     (0.5 * (z as f64).sqrt() * data::R4_OVER_R2[z as usize - 1]).sqrt()
 }

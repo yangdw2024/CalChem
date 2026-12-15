@@ -1708,4 +1708,151 @@ mod tests {
         // Under 1 MB VRAM cap, GpuVxcGrid falls back to CPU while compact grad4c may still run on GPU with FP32/FP64 splitting (< 1e-8 Eh/Bohr).
         assert!(max_abs_grad_diff(&cpu_w, &oom_w.gradient) <= 1e-8);
     }
+
+    #[test]
+    fn test_gate1_mgga_and_r2scan3c_ground_grads_4pt_fd_cpu_gpu() {
+        let _guard = GRAD_GPU_ENV_LOCK.lock().unwrap();
+        let ch2o = Molecule::new(
+            vec![
+                Atom::from_bohr("C", [0.02, -0.01, -0.95]).unwrap(),
+                Atom::from_bohr("O", [-0.03, 0.02, 1.32]).unwrap(),
+                Atom::from_bohr("H", [1.75, 0.04, -2.02]).unwrap(),
+                Atom::from_bohr("H", [-1.72, -0.03, -2.05]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        // Slightly distorted non-planar thiophene (C4H4S)
+        let c4h4s = Molecule::new(
+            vec![
+                Atom::from_angstrom("S", [0.01, 0.00, 1.18]).unwrap(),
+                Atom::from_angstrom("C", [1.24, 0.02, 0.03]).unwrap(),
+                Atom::from_angstrom("C", [-1.23, -0.01, 0.02]).unwrap(),
+                Atom::from_angstrom("C", [0.71, -0.02, -1.25]).unwrap(),
+                Atom::from_angstrom("C", [-0.72, 0.01, -1.24]).unwrap(),
+                Atom::from_angstrom("H", [2.29, 0.04, 0.27]).unwrap(),
+                Atom::from_angstrom("H", [-2.28, -0.03, 0.25]).unwrap(),
+                Atom::from_angstrom("H", [1.33, -0.04, -2.14]).unwrap(),
+                Atom::from_angstrom("H", [-1.34, 0.03, -2.13]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let molecules = [("H2O", distorted_water()), ("CH2O", ch2o), ("C4H4S", c4h4s)];
+        let configs: &[(&str, XcFunctional, &str, bool)] = &[
+            ("r2SCAN/6-31G(d)", XcFunctional::R2scan, "6-31g(d)", false),
+            ("M06-2X/6-31G(d)", XcFunctional::M062x, "6-31g(d)", false),
+            ("TPSSh/6-31G(d)", XcFunctional::Tpssh, "6-31g(d)", false),
+            ("r2SCAN-3c", XcFunctional::R2scan, "def2-mtzvpp", true),
+        ];
+
+        let has_cuda = is_cuda_available();
+        let h_bohr = 5e-4_f64;
+
+        let eval_total = |mol: &Molecule,
+                          xc: XcFunctional,
+                          basis_name: &str,
+                          is_3c: bool,
+                          use_gpu: bool,
+                          eval_grad: bool|
+         -> (f64, Option<GradientResult>) {
+            let bs = BasisSet::from_name(basis_name, mol).unwrap();
+            let mut opts = ScfOptions::default();
+            opts.conv_energy = 1e-12;
+            opts.conv_density = 1e-10;
+            opts.max_iter = 150;
+            opts.use_gpu = use_gpu;
+            if is_3c {
+                opts.spherical = true;
+                opts.density_fitting = true;
+                opts.jfit_basis = JFitBasis::Def2MtzvppJ;
+            }
+            let corr = if is_3c {
+                Some(calchem_dft::EmpiricalCorrection::from_options(None, "r2scan-3c", true).unwrap())
+            } else {
+                None
+            };
+            let grid = MolecularGrid::build_for_basis(mol, &bs, GridLevel::Fine);
+            let wf = calchem_scf::rks_with_grid(mol, &bs, xc, &grid, &opts).unwrap();
+            assert!(wf.converged, "SCF did not converge");
+            if use_gpu {
+                assert!(wf.diagnostics.gpu_kernel_invocations > 0);
+                assert_eq!(wf.diagnostics.gpu_fallback_invocations, 0);
+            }
+            let e_emp = corr
+                .as_ref()
+                .map(|c| c.energy(&mol.atoms, mol.charge as f64).unwrap())
+                .unwrap_or(0.0);
+            let g_opt = if eval_grad {
+                let mut gr =
+                    rks_gradient_with_grid_and_gpu(mol, &bs, xc, &grid, &wf, use_gpu).unwrap();
+                if let Some(ref c) = corr {
+                    c.add_gradient(&mol.atoms, mol.charge as f64, &mut gr.gradient)
+                        .unwrap();
+                }
+                Some(gr)
+            } else {
+                None
+            };
+            (wf.total_energy_hartree + e_emp, g_opt)
+        };
+
+        for (mol_name, mol) in &molecules {
+            for &(cfg_name, xc, basis_name, is_3c) in configs {
+                let (_, g_cpu_opt) = eval_total(mol, xc, basis_name, is_3c, false, true);
+                let g_cpu = g_cpu_opt.unwrap();
+                let g_gpu_opt = if has_cuda {
+                    let (_, gr) = eval_total(mol, xc, basis_name, is_3c, true, true);
+                    let gr = gr.unwrap();
+                    assert!(
+                        gr.gpu_kernel_invocations > 0,
+                        "{mol_name} {cfg_name}: expected gpu_kernel_invocations > 0"
+                    );
+                    assert_eq!(
+                        gr.gpu_fallback_invocations, 0,
+                        "{mol_name} {cfg_name}: unexpected gpu fallback"
+                    );
+                    Some(gr)
+                } else {
+                    None
+                };
+
+                let mut max_err_cpu = 0.0_f64;
+                let mut max_err_gpu = 0.0_f64;
+                for atom_idx in 0..mol.atoms.len() {
+                    for axis in 0..3 {
+                        let sample = |step: f64| -> f64 {
+                            let mut displaced = mol.clone();
+                            displaced.atoms[atom_idx].position_bohr[axis] += step;
+                            eval_total(&displaced, xc, basis_name, is_3c, has_cuda, false).0
+                        };
+                        let ep2 = sample(2.0 * h_bohr);
+                        let ep1 = sample(h_bohr);
+                        let em1 = sample(-h_bohr);
+                        let em2 = sample(-2.0 * h_bohr);
+                        let fd4 = (-ep2 + 8.0 * ep1 - 8.0 * em1 + em2) / (12.0 * h_bohr);
+                        max_err_cpu = max_err_cpu.max((g_cpu.gradient[atom_idx][axis] - fd4).abs());
+                        if let Some(ref gg) = g_gpu_opt {
+                            max_err_gpu =
+                                max_err_gpu.max((gg.gradient[atom_idx][axis] - fd4).abs());
+                        }
+                    }
+                }
+                eprintln!(
+                    "[Gate1-FD4] {:<6} {:<18} cpu_max={:.3e} gpu_max={:.3e} Eh/Bohr",
+                    mol_name, cfg_name, max_err_cpu, max_err_gpu
+                );
+                assert!(
+                    max_err_cpu < 1e-6,
+                    "Gate 1 FD4 CPU failed for {mol_name} {cfg_name}: {max_err_cpu:.3e} >= 1e-6"
+                );
+                if has_cuda {
+                    assert!(
+                        max_err_gpu < 1e-6,
+                        "Gate 1 FD4 GPU failed for {mol_name} {cfg_name}: {max_err_gpu:.3e} >= 1e-6"
+                    );
+                }
+            }
+        }
+    }
 }

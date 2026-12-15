@@ -13,7 +13,7 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 use crate::xc::XcFunctional;
 
 /// Density threshold below which spin XC energy density and derivatives safely vanish.
-const RHO_CUTOFF: f64 = 1e-18;
+pub(crate) const RHO_CUTOFF: f64 = 1e-18;
 
 /// Trait for stack-allocated 3rd-order jet scalars supporting all algebraic and transcendental
 /// primitives required by CalChem's LDA, GGA, hybrid, and range-separated XC functionals.
@@ -77,6 +77,25 @@ pub trait AdScalar:
         let inv = 1.0 / x;
         let inv2 = inv * inv;
         self.compose_unary(x.ln(), inv, -inv2, 2.0 * inv2 * inv)
+    }
+
+    #[inline(always)]
+    fn ln_1p(self) -> Self {
+        let x = self.val();
+        let inv = 1.0 / (1.0 + x);
+        let inv2 = inv * inv;
+        self.compose_unary(x.ln_1p(), inv, -inv2, 2.0 * inv2 * inv)
+    }
+
+    #[inline(always)]
+    fn powf_const(self, p: f64) -> Self {
+        let x = self.val();
+        let d0 = x.powf(p);
+        let inv_x = 1.0 / x;
+        let d1 = p * d0 * inv_x;
+        let d2 = (p - 1.0) * d1 * inv_x;
+        let d3 = (p - 2.0) * d2 * inv_x;
+        self.compose_unary(d0, d1, d2, d3)
     }
 
     #[inline(always)]
@@ -568,6 +587,28 @@ pub fn eval_xc_spin_hd3(
     eval_xc_spin_ad(func, ra, rb, gaa, gab, gbb)
 }
 
+/// Evaluates spin-polarized meta-GGA $f_{\text{xc}}$ on arbitrary 3-direction [`HyperDual3`] inputs.
+#[inline]
+pub fn eval_xc_spin_mgga_hd3(
+    func: XcFunctional,
+    ra: HyperDual3,
+    rb: HyperDual3,
+    gaa: HyperDual3,
+    gab: HyperDual3,
+    gbb: HyperDual3,
+    ta: HyperDual3,
+    tb: HyperDual3,
+) -> HyperDual3 {
+    if ra.val() + rb.val() < RHO_CUTOFF {
+        return HyperDual3::default();
+    }
+    if func.is_meta_gga() {
+        crate::mgga::eval_mgga_spin_ad(func, ra, rb, gaa, gab, gbb, ta, tb)
+    } else {
+        eval_xc_spin_ad(func, ra, rb, gaa, gab, gbb)
+    }
+}
+
 /// Stack-allocated 5-variable 2nd-order jet (`f`, 5 first partials, 15 upper-triangular 2nd partials)
 /// for exact spin-polarized UKS $f_{\text{xc}}$ evaluation in a single forward pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -963,7 +1004,7 @@ fn vwn_channel_ad<T: AdScalar>(x: T, ch: &VwnChannel) -> T {
 }
 
 #[inline]
-fn spin_interp_f_ad<T: AdScalar>(zeta: T) -> (T, f64) {
+pub(crate) fn spin_interp_f_ad<T: AdScalar>(zeta: T) -> (T, f64) {
     let cbrt2_m1 = 2.0_f64.cbrt() - 1.0;
     let inv_denom = 1.0 / (2.0 * cbrt2_m1);
     let fdd0 = 4.0 / (9.0 * cbrt2_m1);
@@ -1105,7 +1146,7 @@ fn lyp_c_ad<T: AdScalar>(ra: T, rb: T, gaa: T, gab: T, gbb: T) -> T {
 }
 
 #[inline]
-fn pbe_x_one_spin_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
+pub(crate) fn pbe_x_one_spin_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
     if rho_s.val() < RHO_CUTOFF {
         return T::constant(0.0);
     }
@@ -1129,16 +1170,16 @@ fn pbe_x_one_spin_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
 }
 
 #[derive(Clone, Copy)]
-struct Pw92Channel {
-    a: f64,
-    alpha1: f64,
-    b1: f64,
-    b2: f64,
-    b3: f64,
-    b4: f64,
+pub(crate) struct Pw92Channel {
+    pub(crate) a: f64,
+    pub(crate) alpha1: f64,
+    pub(crate) b1: f64,
+    pub(crate) b2: f64,
+    pub(crate) b3: f64,
+    pub(crate) b4: f64,
 }
 
-const PW92_G0: Pw92Channel = Pw92Channel {
+pub(crate) const PW92_G0: Pw92Channel = Pw92Channel {
     a: 0.0310907,
     alpha1: 0.21370,
     b1: 7.5957,
@@ -1147,7 +1188,7 @@ const PW92_G0: Pw92Channel = Pw92Channel {
     b4: 0.49294,
 };
 
-const PW92_G1: Pw92Channel = Pw92Channel {
+pub(crate) const PW92_G1: Pw92Channel = Pw92Channel {
     a: 0.01554535,
     alpha1: 0.20548,
     b1: 14.1189,
@@ -1156,7 +1197,7 @@ const PW92_G1: Pw92Channel = Pw92Channel {
     b4: 0.62517,
 };
 
-const PW92_GA: Pw92Channel = Pw92Channel {
+pub(crate) const PW92_GA: Pw92Channel = Pw92Channel {
     a: 0.0168869,
     alpha1: 0.11125,
     b1: 10.357,
@@ -1166,7 +1207,7 @@ const PW92_GA: Pw92Channel = Pw92Channel {
 };
 
 #[inline]
-fn pw92_g_ad<T: AdScalar>(rs: T, ch: &Pw92Channel) -> T {
+pub(crate) fn pw92_g_ad<T: AdScalar>(rs: T, ch: &Pw92Channel) -> T {
     let x = rs.sqrt();
     let x2 = rs;
     let x3 = x2 * x;
@@ -1179,7 +1220,7 @@ fn pw92_g_ad<T: AdScalar>(rs: T, ch: &Pw92Channel) -> T {
 }
 
 #[inline]
-fn pbe_c_closed_shell_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
+pub(crate) fn pbe_c_closed_shell_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
     let rho = rho_s.scale(2.0);
     if rho.val() < RHO_CUTOFF {
         return T::constant(0.0);
@@ -1212,7 +1253,7 @@ fn pbe_c_closed_shell_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
 }
 
 #[inline]
-fn pbe_c_spin_ad<T: AdScalar>(ra: T, rb: T, gaa: T, gab: T, gbb: T) -> T {
+pub(crate) fn pbe_c_spin_ad<T: AdScalar>(ra: T, rb: T, gaa: T, gab: T, gbb: T) -> T {
     let rho = ra + rb;
     if rho.val() < RHO_CUTOFF {
         return T::constant(0.0);
@@ -1384,7 +1425,7 @@ fn wb97_x_one_spin_ad<T: AdScalar>(rho_s: T, gamma_ss: T, params: &Wb97Parameter
 }
 
 #[inline]
-fn pw92_lsda_c_polarized_one_spin_ad<T: AdScalar>(rho_s: T) -> T {
+pub(crate) fn pw92_lsda_c_polarized_one_spin_ad<T: AdScalar>(rho_s: T) -> T {
     if rho_s.val() < RHO_CUTOFF {
         return T::constant(0.0);
     }
@@ -1393,7 +1434,7 @@ fn pw92_lsda_c_polarized_one_spin_ad<T: AdScalar>(rho_s: T) -> T {
 }
 
 #[inline]
-fn pw92_lsda_c_spin_ad<T: AdScalar>(ra: T, rb: T) -> T {
+pub(crate) fn pw92_lsda_c_spin_ad<T: AdScalar>(ra: T, rb: T) -> T {
     let rho = ra + rb;
     if rho.val() < RHO_CUTOFF {
         return T::constant(0.0);
@@ -1464,7 +1505,7 @@ fn wb97_xc_spin_ad<T: AdScalar>(
 }
 
 #[inline]
-fn eval_xc_closed_shell_ad<T: AdScalar>(func: XcFunctional, rs: T, gs: T) -> T {
+pub(crate) fn eval_xc_closed_shell_ad<T: AdScalar>(func: XcFunctional, rs: T, gs: T) -> T {
     match func {
         XcFunctional::Svwn5 => {
             slater_x_one_spin_ad(rs).scale(2.0) + vwn_c_closed_shell_ad(rs, &VWN5_PARAMS)
@@ -1499,6 +1540,12 @@ fn eval_xc_closed_shell_ad<T: AdScalar>(func: XcFunctional, rs: T, gs: T) -> T {
         }
         XcFunctional::Wb97x => wb97_xc_closed_shell_ad(rs, gs, &WB97X),
         XcFunctional::Wb97xd => wb97_xc_closed_shell_ad(rs, gs, &WB97XD),
+        XcFunctional::R2scan
+        | XcFunctional::M062x
+        | XcFunctional::Tpss
+        | XcFunctional::Tpssh => {
+            crate::mgga::eval_mgga_closed_shell_ad(func, rs, gs, T::constant(0.0))
+        }
     }
 }
 
@@ -1553,6 +1600,19 @@ fn eval_xc_spin_ad<T: AdScalar>(
         }
         XcFunctional::Wb97x => wb97_xc_spin_ad(ra, rb, gaa, gbb, &WB97X),
         XcFunctional::Wb97xd => wb97_xc_spin_ad(ra, rb, gaa, gbb, &WB97XD),
+        XcFunctional::R2scan
+        | XcFunctional::M062x
+        | XcFunctional::Tpss
+        | XcFunctional::Tpssh => crate::mgga::eval_mgga_spin_ad(
+            func,
+            ra,
+            rb,
+            gaa,
+            gab,
+            gbb,
+            T::constant(0.0),
+            T::constant(0.0),
+        ),
     }
 }
 
@@ -1597,6 +1657,64 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+struct GxcRpTerms {
+    integ_rp: f64,
+    c_rho: f64,
+    c_g0: f64,
+    c_gr: f64,
+    c_tau: f64,
+    ar_c: f64,
+    r_g0_fac: f64,
+    dr_c: f64,
+}
+
+#[inline]
+fn eval_gxc_mgga_rp_terms(
+    d: &crate::mgga::XcRksMggaDerivs3,
+    rr: f64,
+    gam_r: f64,
+    gr2: f64,
+    tr: f64,
+) -> GxcRpTerms {
+    let integ_rp = 0.5
+        * (d.f_rr * rr * rr
+            + d.f_gg * gam_r * gam_r
+            + d.f_tt * tr * tr
+            + 2.0 * (d.f_rg * rr * gam_r + d.f_rt * rr * tr + d.f_gt * gam_r * tr)
+            + 2.0 * d.v_gamma * gr2);
+    let c_rho = 0.5
+        * (d.g_rrr * rr * rr
+            + d.g_rgg * gam_r * gam_r
+            + d.g_rtt * tr * tr
+            + 2.0 * (d.g_rrg * rr * gam_r + d.g_rrt * rr * tr + d.g_rgt * gam_r * tr)
+            + 2.0 * d.f_rg * gr2);
+    let c_g0 = d.g_rrg * rr * rr
+        + d.g_ggg * gam_r * gam_r
+        + d.g_gtt * tr * tr
+        + 2.0 * (d.g_rgg * rr * gam_r + d.g_rgt * rr * tr + d.g_ggt * gam_r * tr)
+        + 2.0 * d.f_gg * gr2;
+    let c_gr = 2.0 * (d.f_rg * rr + d.f_gg * gam_r + d.f_gt * tr);
+    let c_tau = 0.5
+        * (d.g_rrt * rr * rr
+            + d.g_ggt * gam_r * gam_r
+            + d.g_ttt * tr * tr
+            + 2.0 * (d.g_rgt * rr * gam_r + d.g_rtt * rr * tr + d.g_gtt * gam_r * tr)
+            + 2.0 * d.f_gt * gr2);
+    let ar_c = d.f_rr * rr + d.f_rg * gam_r + d.f_rt * tr;
+    let r_g0_fac = 2.0 * (d.f_rg * rr + d.f_gg * gam_r + d.f_gt * tr);
+    let dr_c = d.f_rt * rr + d.f_gt * gam_r + d.f_tt * tr;
+    GxcRpTerms {
+        integ_rp,
+        c_rho,
+        c_g0,
+        c_gr,
+        c_tau,
+        ar_c,
+        r_g0_fac,
+        dr_c,
+    }
+}
+
 /// Evaluates the closed-shell 3rd-order XC kernel contraction matrix
 /// $$V^{g_{\text{xc}}}_{\mu\nu}[R^+, R^+] = \frac{\partial}{\partial P_{0,\mu\nu}} \operatorname{Tr}\big(R^+ V^{f_{\text{xc}}}[P_0; R^+]\big)$$
 /// where `p0_total` is the total closed-shell ground-state density $P_0 = 2 P_0^\alpha$ and
@@ -1619,6 +1737,7 @@ pub fn eval_gxc_matrix_rks(
     }
     let shells = PrecomputedAoShell::from_basis(basis);
     let is_gga = func.is_gga();
+    let is_mgga = func.is_meta_gga();
     let p0_slice = &p0_total.data;
     let rp_slice = &r_plus.data;
 
@@ -1708,10 +1827,12 @@ pub fn eval_gxc_matrix_rks(
         let mut g0x = vec![0.0f64; b];
         let mut g0y = vec![0.0f64; b];
         let mut g0z = vec![0.0f64; b];
+        let mut tau0 = if is_mgga { vec![0.0f64; b] } else { Vec::new() };
         let mut rho_r = vec![0.0f64; b];
         let mut grx = vec![0.0f64; b];
         let mut gry = vec![0.0f64; b];
         let mut grz = vec![0.0f64; b];
+        let mut tau_r = if is_mgga { vec![0.0f64; b] } else { Vec::new() };
 
         for i in 0..m {
             let off = i * b;
@@ -1741,11 +1862,39 @@ pub fn eval_gxc_matrix_rks(
                 }
             }
         }
+        if is_mgga {
+            let mut tx0 = vec![0.0f64; mb];
+            let mut ty0 = vec![0.0f64; mb];
+            let mut tz0 = vec![0.0f64; mb];
+            let mut txr = vec![0.0f64; mb];
+            let mut tyr = vec![0.0f64; mb];
+            let mut tzr = vec![0.0f64; mb];
+            gemm_nn_into(m, b, m, &p0_sub, &dphi_x, &mut tx0);
+            gemm_nn_into(m, b, m, &p0_sub, &dphi_y, &mut ty0);
+            gemm_nn_into(m, b, m, &p0_sub, &dphi_z, &mut tz0);
+            gemm_nn_into(m, b, m, &rp_sub, &dphi_x, &mut txr);
+            gemm_nn_into(m, b, m, &rp_sub, &dphi_y, &mut tyr);
+            gemm_nn_into(m, b, m, &rp_sub, &dphi_z, &mut tzr);
+            for i in 0..m {
+                let off = i * b;
+                for g in 0..b {
+                    tau0[g] += 0.5
+                        * (tx0[off + g] * dphi_x[off + g]
+                            + ty0[off + g] * dphi_y[off + g]
+                            + tz0[off + g] * dphi_z[off + g]);
+                    tau_r[g] += 0.5
+                        * (txr[off + g] * dphi_x[off + g]
+                            + tyr[off + g] * dphi_y[off + g]
+                            + tzr[off + g] * dphi_z[off + g]);
+                }
+            }
+        }
 
         let mut half_w_cr = vec![0.0f64; b];
         let mut w_cx = vec![0.0f64; b];
         let mut w_cy = vec![0.0f64; b];
         let mut w_cz = vec![0.0f64; b];
+        let mut quarter_w_ct = if is_mgga { vec![0.0f64; b] } else { Vec::new() };
         let mut any_active = false;
         for (g, gp) in pts.iter().enumerate() {
             let r0 = rho0[g];
@@ -1755,7 +1904,20 @@ pub fn eval_gxc_matrix_rks(
             any_active = true;
             let w = gp.weight;
             let rr = rho_r[g];
-            if is_gga {
+            if is_mgga {
+                let g0 = [g0x[g], g0y[g], g0z[g]];
+                let gr = [grx[g], gry[g], grz[g]];
+                let gam0 = dot3(g0, g0);
+                let gam_r = 2.0 * dot3(g0, gr);
+                let gr2 = dot3(gr, gr);
+                let d = crate::mgga::eval_xc_rks_mgga_derivs3(func, r0, gam0, tau0[g].max(0.0));
+                let t = eval_gxc_mgga_rp_terms(&d, rr, gam_r, gr2, tau_r[g]);
+                half_w_cr[g] = 0.5 * w * t.c_rho;
+                w_cx[g] = w * (t.c_g0 * g0[0] + t.c_gr * gr[0]);
+                w_cy[g] = w * (t.c_g0 * g0[1] + t.c_gr * gr[1]);
+                w_cz[g] = w * (t.c_g0 * g0[2] + t.c_gr * gr[2]);
+                quarter_w_ct[g] = 0.25 * w * t.c_tau;
+            } else if is_gga {
                 let g0 = [g0x[g], g0y[g], g0z[g]];
                 let gr = [grx[g], gry[g], grz[g]];
                 let gam0 = dot3(g0, g0);
@@ -1810,6 +1972,22 @@ pub fn eval_gxc_matrix_rks(
 
         let mut v_sub = vec![0.0f64; mm];
         gemm_nt_into(m, m, b, &z, &phi, &mut v_sub);
+        if is_mgga {
+            let mut z_ax = vec![0.0f64; mb];
+            let mut v_tau = vec![0.0f64; mm];
+            for d_ax in [&dphi_x, &dphi_y, &dphi_z] {
+                for i in 0..m {
+                    let off = i * b;
+                    for g in 0..b {
+                        z_ax[off + g] = quarter_w_ct[g] * d_ax[off + g];
+                    }
+                }
+                gemm_nt_into(m, m, b, &z_ax, d_ax, &mut v_tau);
+                for k in 0..mm {
+                    v_sub[k] += v_tau[k];
+                }
+            }
+        }
         for i in 0..m {
             let mu = ao_indices[i];
             let row_out = &mut v_loc[mu * n..(mu + 1) * n];
@@ -1830,6 +2008,7 @@ pub fn eval_gxc_matrix_rks(
                 .fold(
                     || (vec![0.0f64; nn], Vec::with_capacity(2048)),
                     |(mut v_loc, mut buf), (atom_idx, rs, re)| {
+                        buf.clear();
                         MolecularGrid::generate_task_points(
                             mol,
                             grid.level,
@@ -2020,6 +2199,7 @@ fn tddft_xc_grad_pass(
         return vec![[0.0; 3]; n_atoms];
     }
     let is_gga = func.is_gga();
+    let is_mgga = func.is_meta_gga();
     let p0_slice = &p0_total.data;
     let pd_slice = &p_delta_total.data;
     let rp_slice = &r_plus.data;
@@ -2150,14 +2330,17 @@ fn tddft_xc_grad_pass(
         let mut g0x = [0.0f64; GXC_BATCH_SIZE];
         let mut g0y = [0.0f64; GXC_BATCH_SIZE];
         let mut g0z = [0.0f64; GXC_BATCH_SIZE];
+        let mut tau0 = [0.0f64; GXC_BATCH_SIZE];
         let mut rhod = [0.0f64; GXC_BATCH_SIZE];
         let mut gdx = [0.0f64; GXC_BATCH_SIZE];
         let mut gdy = [0.0f64; GXC_BATCH_SIZE];
         let mut gdz = [0.0f64; GXC_BATCH_SIZE];
+        let mut taud = [0.0f64; GXC_BATCH_SIZE];
         let mut rhor = [0.0f64; GXC_BATCH_SIZE];
         let mut grx = [0.0f64; GXC_BATCH_SIZE];
         let mut gry = [0.0f64; GXC_BATCH_SIZE];
         let mut grz = [0.0f64; GXC_BATCH_SIZE];
+        let mut taur = [0.0f64; GXC_BATCH_SIZE];
 
         for r in 0..m {
             let a_off = r * stride4;
@@ -2166,6 +2349,9 @@ fn tddft_xc_grad_pass(
             let gy_r = &ao_4b[a_off + 2 * b..a_off + 3 * b];
             let gz_r = &ao_4b[a_off + 3 * b..a_off + 4 * b];
             let s0_r = &t0_4b[a_off..a_off + b];
+            let g0x_r = &t0_4b[a_off + b..a_off + 2 * b];
+            let g0y_r = &t0_4b[a_off + 2 * b..a_off + 3 * b];
+            let g0z_r = &t0_4b[a_off + 3 * b..a_off + 4 * b];
             for g in 0..b {
                 let s = s0_r[g];
                 rho0[g] += phi_r[g] * s;
@@ -2174,9 +2360,15 @@ fn tddft_xc_grad_pass(
                     g0y[g] += 2.0 * gy_r[g] * s;
                     g0z[g] += 2.0 * gz_r[g] * s;
                 }
+                if is_mgga {
+                    tau0[g] += 0.5 * (gx_r[g] * g0x_r[g] + gy_r[g] * g0y_r[g] + gz_r[g] * g0z_r[g]);
+                }
             }
             if include_gs_and_delta {
                 let sd_r = &td_4b[a_off..a_off + b];
+                let gdx_r = &td_4b[a_off + b..a_off + 2 * b];
+                let gdy_r = &td_4b[a_off + 2 * b..a_off + 3 * b];
+                let gdz_r = &td_4b[a_off + 3 * b..a_off + 4 * b];
                 for g in 0..b {
                     let s = sd_r[g];
                     rhod[g] += phi_r[g] * s;
@@ -2185,10 +2377,16 @@ fn tddft_xc_grad_pass(
                         gdy[g] += 2.0 * gy_r[g] * s;
                         gdz[g] += 2.0 * gz_r[g] * s;
                     }
+                    if is_mgga {
+                        taud[g] += 0.5 * (gx_r[g] * gdx_r[g] + gy_r[g] * gdy_r[g] + gz_r[g] * gdz_r[g]);
+                    }
                 }
             }
             if include_r_plus {
                 let sr_r = &tr_4b[a_off..a_off + b];
+                let grx_r = &tr_4b[a_off + b..a_off + 2 * b];
+                let gry_r = &tr_4b[a_off + 2 * b..a_off + 3 * b];
+                let grz_r = &tr_4b[a_off + 3 * b..a_off + 4 * b];
                 for g in 0..b {
                     let s = sr_r[g];
                     rhor[g] += phi_r[g] * s;
@@ -2196,6 +2394,9 @@ fn tddft_xc_grad_pass(
                         grx[g] += 2.0 * gx_r[g] * s;
                         gry[g] += 2.0 * gy_r[g] * s;
                         grz[g] += 2.0 * gz_r[g] * s;
+                    }
+                    if is_mgga {
+                        taur[g] += 0.5 * (gx_r[g] * grx_r[g] + gy_r[g] * gry_r[g] + gz_r[g] * grz_r[g]);
                     }
                 }
             }
@@ -2208,16 +2409,19 @@ fn tddft_xc_grad_pass(
         let mut w_b0x = [0.0f64; GXC_BATCH_SIZE];
         let mut w_b0y = [0.0f64; GXC_BATCH_SIZE];
         let mut w_b0z = [0.0f64; GXC_BATCH_SIZE];
+        let mut w_t0 = [0.0f64; GXC_BATCH_SIZE];
 
         let mut w_ad = [0.0f64; GXC_BATCH_SIZE];
         let mut w_bdx = [0.0f64; GXC_BATCH_SIZE];
         let mut w_bdy = [0.0f64; GXC_BATCH_SIZE];
         let mut w_bdz = [0.0f64; GXC_BATCH_SIZE];
+        let mut w_td = [0.0f64; GXC_BATCH_SIZE];
 
         let mut w_ar = [0.0f64; GXC_BATCH_SIZE];
         let mut w_brx = [0.0f64; GXC_BATCH_SIZE];
         let mut w_bry = [0.0f64; GXC_BATCH_SIZE];
         let mut w_brz = [0.0f64; GXC_BATCH_SIZE];
+        let mut w_tr = [0.0f64; GXC_BATCH_SIZE];
 
         let mut any_active = false;
         let mut any_weight = false;
@@ -2234,72 +2438,115 @@ fn tddft_xc_grad_pass(
 
             let g0 = [g0x[g], g0y[g], g0z[g]];
             let gam0 = if is_gga { dot3(g0, g0) } else { 0.0 };
-            let d = eval_xc_rks_derivs3(func, r0, gam0);
 
             let mut integ = 0.0;
             let mut a0 = 0.0;
             let mut b0 = [0.0f64; 3];
+            let mut d0_c = 0.0;
             let mut ad_c = 0.0;
             let mut bd_c = [0.0f64; 3];
+            let mut dd_c = 0.0;
             let mut ar_c = 0.0;
             let mut br_c = [0.0f64; 3];
+            let mut dr_c = 0.0;
 
-            if do_gs {
-                let rd = rhod[g];
-                if is_gga {
+            if is_mgga {
+                let d = crate::mgga::eval_xc_rks_mgga_derivs3(func, r0, gam0, tau0[g].max(0.0));
+                if do_gs {
+                    let rd = rhod[g];
                     let gd = [gdx[g], gdy[g], gdz[g]];
                     let gam_d = 2.0 * dot3(g0, gd);
-                    integ += d.f_xc + d.v_rho * rd + d.v_gamma * gam_d;
-                    a0 += d.v_rho + d.f_rr * rd + d.f_rg * gam_d;
-                    let g0_fac = 2.0 * (d.v_gamma + d.f_rg * rd + d.f_gg * gam_d);
+                    let td_v = taud[g];
+                    integ += d.f_xc + d.v_rho * rd + d.v_gamma * gam_d + d.v_tau * td_v;
+                    a0 += d.v_rho + d.f_rr * rd + d.f_rg * gam_d + d.f_rt * td_v;
+                    let g0_fac = 2.0 * (d.v_gamma + d.f_rg * rd + d.f_gg * gam_d + d.f_gt * td_v);
                     for q in 0..3 {
                         b0[q] += g0_fac * g0[q] + 2.0 * d.v_gamma * gd[q];
                     }
+                    d0_c += d.v_tau + d.f_rt * rd + d.f_gt * gam_d + d.f_tt * td_v;
                     ad_c = d.v_rho;
                     for q in 0..3 {
                         bd_c[q] = 2.0 * d.v_gamma * g0[q];
                     }
-                } else {
-                    integ += d.f_xc + d.v_rho * rd;
-                    a0 += d.v_rho + d.f_rr * rd;
-                    ad_c = d.v_rho;
+                    dd_c = d.v_tau;
                 }
-            }
-
-            if do_rp {
-                let rr = rhor[g];
-                if is_gga {
+                if do_rp {
+                    let rr = rhor[g];
                     let gr = [grx[g], gry[g], grz[g]];
                     let gam_r = 2.0 * dot3(g0, gr);
                     let gr2 = dot3(gr, gr);
-                    integ += 0.5
-                        * (d.f_rr * rr * rr
-                            + 2.0 * d.f_rg * rr * gam_r
-                            + d.f_gg * gam_r * gam_r
-                            + 2.0 * d.v_gamma * gr2);
-                    let c_rho = 0.5
-                        * (d.g_rrr * rr * rr
-                            + 2.0 * d.g_rrg * rr * gam_r
-                            + d.g_rgg * gam_r * gam_r
-                            + 2.0 * d.f_rg * gr2);
-                    let c_g0 = d.g_rrg * rr * rr
-                        + 2.0 * d.g_rgg * rr * gam_r
-                        + d.g_ggg * gam_r * gam_r
-                        + 2.0 * d.f_gg * gr2;
-                    let c_gr = 2.0 * (d.f_rg * rr + d.f_gg * gam_r);
-                    a0 += c_rho;
+                    let t = eval_gxc_mgga_rp_terms(&d, rr, gam_r, gr2, taur[g]);
+                    integ += t.integ_rp;
+                    a0 += t.c_rho;
                     for q in 0..3 {
-                        b0[q] += c_g0 * g0[q] + c_gr * gr[q];
+                        b0[q] += t.c_g0 * g0[q] + t.c_gr * gr[q];
                     }
-                    ar_c = d.f_rr * rr + d.f_rg * gam_r;
-                    let r_g0_fac = 2.0 * (d.f_rg * rr + d.f_gg * gam_r);
+                    d0_c += t.c_tau;
+                    ar_c = t.ar_c;
                     for q in 0..3 {
-                        br_c[q] = r_g0_fac * g0[q] + 2.0 * d.v_gamma * gr[q];
+                        br_c[q] = t.r_g0_fac * g0[q] + 2.0 * d.v_gamma * gr[q];
                     }
-                } else {
-                    integ += 0.5 * d.f_rr * rr * rr;
-                    a0 += 0.5 * d.g_rrr * rr * rr;
-                    ar_c = d.f_rr * rr;
+                    dr_c = t.dr_c;
+                }
+            } else {
+                let d = eval_xc_rks_derivs3(func, r0, gam0);
+                if do_gs {
+                    let rd = rhod[g];
+                    if is_gga {
+                        let gd = [gdx[g], gdy[g], gdz[g]];
+                        let gam_d = 2.0 * dot3(g0, gd);
+                        integ += d.f_xc + d.v_rho * rd + d.v_gamma * gam_d;
+                        a0 += d.v_rho + d.f_rr * rd + d.f_rg * gam_d;
+                        let g0_fac = 2.0 * (d.v_gamma + d.f_rg * rd + d.f_gg * gam_d);
+                        for q in 0..3 {
+                            b0[q] += g0_fac * g0[q] + 2.0 * d.v_gamma * gd[q];
+                        }
+                        ad_c = d.v_rho;
+                        for q in 0..3 {
+                            bd_c[q] = 2.0 * d.v_gamma * g0[q];
+                        }
+                    } else {
+                        integ += d.f_xc + d.v_rho * rd;
+                        a0 += d.v_rho + d.f_rr * rd;
+                        ad_c = d.v_rho;
+                    }
+                }
+
+                if do_rp {
+                    let rr = rhor[g];
+                    if is_gga {
+                        let gr = [grx[g], gry[g], grz[g]];
+                        let gam_r = 2.0 * dot3(g0, gr);
+                        let gr2 = dot3(gr, gr);
+                        integ += 0.5
+                            * (d.f_rr * rr * rr
+                                + 2.0 * d.f_rg * rr * gam_r
+                                + d.f_gg * gam_r * gam_r
+                                + 2.0 * d.v_gamma * gr2);
+                        let c_rho = 0.5
+                            * (d.g_rrr * rr * rr
+                                + 2.0 * d.g_rrg * rr * gam_r
+                                + d.g_rgg * gam_r * gam_r
+                                + 2.0 * d.f_rg * gr2);
+                        let c_g0 = d.g_rrg * rr * rr
+                            + 2.0 * d.g_rgg * rr * gam_r
+                            + d.g_ggg * gam_r * gam_r
+                            + 2.0 * d.f_gg * gr2;
+                        let c_gr = 2.0 * (d.f_rg * rr + d.f_gg * gam_r);
+                        a0 += c_rho;
+                        for q in 0..3 {
+                            b0[q] += c_g0 * g0[q] + c_gr * gr[q];
+                        }
+                        ar_c = d.f_rr * rr + d.f_rg * gam_r;
+                        let r_g0_fac = 2.0 * (d.f_rg * rr + d.f_gg * gam_r);
+                        for q in 0..3 {
+                            br_c[q] = r_g0_fac * g0[q] + 2.0 * d.v_gamma * gr[q];
+                        }
+                    } else {
+                        integ += 0.5 * d.f_rr * rr * rr;
+                        a0 += 0.5 * d.g_rrr * rr * rr;
+                        ar_c = d.f_rr * rr;
+                    }
                 }
             }
 
@@ -2312,17 +2559,20 @@ fn tddft_xc_grad_pass(
                 w_b0x[g] = c * b0[0];
                 w_b0y[g] = c * b0[1];
                 w_b0z[g] = c * b0[2];
+                w_t0[g] = -w * d0_c;
                 if do_gs {
                     w_ad[g] = c * ad_c;
                     w_bdx[g] = c * bd_c[0];
                     w_bdy[g] = c * bd_c[1];
                     w_bdz[g] = c * bd_c[2];
+                    w_td[g] = -w * dd_c;
                 }
                 if do_rp {
                     w_ar[g] = c * ar_c;
                     w_brx[g] = c * br_c[0];
                     w_bry[g] = c * br_c[1];
                     w_brz[g] = c * br_c[2];
+                    w_tr[g] = -w * dr_c;
                 }
             }
         }
@@ -2371,7 +2621,10 @@ fn tddft_xc_grad_pass(
                     let hz0 = hzz_r[g];
 
                     // P_0 contribution
-                    let b0_g0 = w_b0x[g] * g0x_r[g] + w_b0y[g] * g0y_r[g] + w_b0z[g] * g0z_r[g];
+                    let g0x_v = g0x_r[g];
+                    let g0y_v = g0y_r[g];
+                    let g0z_v = g0z_r[g];
+                    let b0_g0 = w_b0x[g] * g0x_v + w_b0y[g] * g0y_v + w_b0z[g] * g0z_v;
                     let mut fx = (w_a0[g] * gx + w_b0x[g] * hx0 + w_b0y[g] * hxy0 + w_b0z[g] * hxz0)
                         * s0_r[g]
                         + gx * b0_g0;
@@ -2381,12 +2634,19 @@ fn tddft_xc_grad_pass(
                     let mut fz = (w_a0[g] * gz + w_b0x[g] * hxz0 + w_b0y[g] * hyz0 + w_b0z[g] * hz0)
                         * s0_r[g]
                         + gz * b0_g0;
+                    if is_mgga {
+                        let wt0 = w_t0[g];
+                        fx += wt0 * (hx0 * g0x_v + hxy0 * g0y_v + hxz0 * g0z_v);
+                        fy += wt0 * (hxy0 * g0x_v + hy0 * g0y_v + hyz0 * g0z_v);
+                        fz += wt0 * (hxz0 * g0x_v + hyz0 * g0y_v + hz0 * g0z_v);
+                    }
 
                     if include_gs_and_delta {
                         let sd = td_4b[a_off + g];
-                        let bd_gd = w_bdx[g] * td_4b[a_off + b + g]
-                            + w_bdy[g] * td_4b[a_off + 2 * b + g]
-                            + w_bdz[g] * td_4b[a_off + 3 * b + g];
+                        let gdx_v = td_4b[a_off + b + g];
+                        let gdy_v = td_4b[a_off + 2 * b + g];
+                        let gdz_v = td_4b[a_off + 3 * b + g];
+                        let bd_gd = w_bdx[g] * gdx_v + w_bdy[g] * gdy_v + w_bdz[g] * gdz_v;
                         fx += (w_ad[g] * gx + w_bdx[g] * hx0 + w_bdy[g] * hxy0 + w_bdz[g] * hxz0)
                             * sd
                             + gx * bd_gd;
@@ -2396,13 +2656,20 @@ fn tddft_xc_grad_pass(
                         fz += (w_ad[g] * gz + w_bdx[g] * hxz0 + w_bdy[g] * hyz0 + w_bdz[g] * hz0)
                             * sd
                             + gz * bd_gd;
+                        if is_mgga {
+                            let wtd = w_td[g];
+                            fx += wtd * (hx0 * gdx_v + hxy0 * gdy_v + hxz0 * gdz_v);
+                            fy += wtd * (hxy0 * gdx_v + hy0 * gdy_v + hyz0 * gdz_v);
+                            fz += wtd * (hxz0 * gdx_v + hyz0 * gdy_v + hz0 * gdz_v);
+                        }
                     }
 
                     if include_r_plus {
                         let sr = tr_4b[a_off + g];
-                        let br_gr = w_brx[g] * tr_4b[a_off + b + g]
-                            + w_bry[g] * tr_4b[a_off + 2 * b + g]
-                            + w_brz[g] * tr_4b[a_off + 3 * b + g];
+                        let grx_v = tr_4b[a_off + b + g];
+                        let gry_v = tr_4b[a_off + 2 * b + g];
+                        let grz_v = tr_4b[a_off + 3 * b + g];
+                        let br_gr = w_brx[g] * grx_v + w_bry[g] * gry_v + w_brz[g] * grz_v;
                         fx += (w_ar[g] * gx + w_brx[g] * hx0 + w_bry[g] * hxy0 + w_brz[g] * hxz0)
                             * sr
                             + gx * br_gr;
@@ -2412,6 +2679,12 @@ fn tddft_xc_grad_pass(
                         fz += (w_ar[g] * gz + w_brx[g] * hxz0 + w_bry[g] * hyz0 + w_brz[g] * hz0)
                             * sr
                             + gz * br_gr;
+                        if is_mgga {
+                            let wtr = w_tr[g];
+                            fx += wtr * (hx0 * grx_v + hxy0 * gry_v + hxz0 * grz_v);
+                            fy += wtr * (hxy0 * grx_v + hy0 * gry_v + hyz0 * grz_v);
+                            fz += wtr * (hxz0 * grx_v + hyz0 * gry_v + hz0 * grz_v);
+                        }
                     }
 
                     fx_row += fx;
@@ -2457,6 +2730,7 @@ fn tddft_xc_grad_pass(
                 .fold(
                     || (vec![[0.0f64; 3]; n_atoms], Vec::with_capacity(2048)),
                     |(mut local_grad, mut buf), (atom_idx, rs, re)| {
+                        buf.clear();
                         MolecularGrid::generate_task_points(
                             mol,
                             grid.level,
@@ -2728,6 +3002,115 @@ mod tests {
                 assert!(edge.v_gamma_aa.is_finite() && edge.v_gamma_ab.is_finite() && edge.v_gamma_bb.is_finite());
                 assert!(edge.h.iter().all(|v| v.is_finite()), "{func:?} non-finite edge Hessian");
             }
+        }
+    }
+
+    #[test]
+    fn test_mgga_gxc_matrix_and_tddft_xc_nuclear_gradient_vs_4pt_fd() {
+        use crate::fxc::FxcKernel;
+        use crate::grid::{GridLevel, MolecularGrid};
+        use crate::vxc::evaluate_vxc_rks;
+        use calchem_model::Atom;
+
+        let build_mol = |dz: f64| {
+            Molecule::new(
+                vec![
+                    Atom::from_bohr("O", [0.0, 0.0, 0.22 + dz]).unwrap(),
+                    Atom::from_bohr("H", [0.0, 1.43, -0.89]).unwrap(),
+                    Atom::from_bohr("H", [0.0, -1.43, -0.89]).unwrap(),
+                ],
+                0,
+                1,
+            )
+        };
+        let mol = build_mol(0.0);
+        let bs = BasisSet::from_name("6-31g(d)", &mol).unwrap();
+        let grid = MolecularGrid::build(&mol, GridLevel::Coarse);
+        let n = bs.n_ao;
+
+        let mut p0 = Matrix2D::zeros(n, n);
+        let mut pd = Matrix2D::zeros(n, n);
+        let mut rp = Matrix2D::zeros(n, n);
+        for i in 0..n {
+            p0.set(i, i, 0.28 + 0.01 * (i as f64));
+            pd.set(i, i, 0.03 * (((i + 1) as f64).sin()));
+            rp.set(i, i, 0.04 * (((i + 2) as f64).cos()));
+            for j in (i + 1)..n {
+                let v0 = 0.015 * (((i * 7 + j * 3) as f64).sin());
+                let vd = 0.008 * (((i * 5 + j * 9) as f64).cos());
+                let vr = 0.012 * (((i * 11 + j * 2) as f64).sin());
+                p0.set(i, j, v0);
+                p0.set(j, i, v0);
+                pd.set(i, j, vd);
+                pd.set(j, i, vd);
+                rp.set(i, j, vr);
+                rp.set(j, i, vr);
+            }
+        }
+
+        for func in [
+            XcFunctional::R2scan,
+            XcFunctional::M062x,
+            XcFunctional::Tpss,
+            XcFunctional::Tpssh,
+        ] {
+            // 1. Verify eval_gxc_matrix_rks = d/dP0 Tr(R+ * Fxc[P0; R+])
+            let gxc_ana = eval_gxc_matrix_rks(&bs, &grid, func, &p0, &rp);
+            assert!(gxc_ana.sym_frobenius_error() < 1e-13);
+
+            let eval_f_scalar = |p_test: &Matrix2D| -> f64 {
+                let k = FxcKernel::new(&bs, &grid, func, p_test);
+                let fr = k.contract(&rp, false);
+                let mut tr = 0.0;
+                for idx in 0..(n * n) {
+                    tr += rp.data[idx] * fr.data[idx];
+                }
+                tr
+            };
+            // Directional derivative against test matrix Z_dir
+            let z_dir = &pd;
+            let eps_p = 1e-5;
+            let pert_p = |h: f64| -> f64 {
+                let mut pt = p0.clone();
+                for k in 0..(n * n) {
+                    pt.data[k] += h * z_dir.data[k];
+                }
+                eval_f_scalar(&pt)
+            };
+            let fd_gxc = fd4(pert_p, eps_p);
+            let mut ana_gxc = 0.0;
+            for idx in 0..(n * n) {
+                ana_gxc += gxc_ana.data[idx] * z_dir.data[idx];
+            }
+            assert!(
+                (ana_gxc - fd_gxc).abs() < 1e-7 * (1.0 + fd_gxc.abs()),
+                "{func:?} g_xc directional mismatch: ana={ana_gxc:.10e} fd={fd_gxc:.10e}"
+            );
+
+            // 2. Verify tddft_xc_nuclear_gradient z-component on atom 0 vs 4pt FD of fixed-P Lagrangian
+            let g_ana = tddft_xc_nuclear_gradient(&mol, &bs, &grid, None, func, &p0, &pd, &rp);
+            let eval_lag = |dz: f64| -> f64 {
+                let m = build_mol(dz);
+                let b = BasisSet::from_name("6-31g(d)", &m).unwrap();
+                let gr = MolecularGrid::build(&m, GridLevel::Coarse);
+                let (exc, vxc) = evaluate_vxc_rks(&b, &gr, func, &p0);
+                let fk = FxcKernel::new(&b, &gr, func, &p0);
+                let f_rp = fk.contract(&rp, false);
+                let mut tr_d = 0.0;
+                let mut tr_r = 0.0;
+                for k in 0..(n * n) {
+                    tr_d += pd.data[k] * vxc.data[k];
+                    tr_r += rp.data[k] * f_rp.data[k];
+                }
+                exc + tr_d + tr_r
+            };
+            let fd_z = fd4(eval_lag, 1e-4);
+            let err_z = (g_ana[0][2] - fd_z).abs();
+            assert!(
+                err_z < 1e-7,
+                "{func:?} tddft_xc_nuclear_gradient z mismatch: ana={:.10e} fd={fd_z:.10e} err={err_z:.3e}",
+                g_ana[0][2]
+            );
         }
     }
 }

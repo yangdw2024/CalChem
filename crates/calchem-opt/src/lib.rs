@@ -99,6 +99,9 @@ pub struct OptOptions {
     pub grid_level: GridLevel,
     #[serde(default)]
     pub dispersion: Option<String>,
+    /// Enable Grimme geometric Counterpoise (gCP) correction (e.g., for `r2SCAN-3c`).
+    #[serde(default)]
+    pub gcp: bool,
     #[serde(default)]
     pub solvent: Option<String>,
     /// Solvation model name when `solvent` is set (`"cpcm"`, `"iefpcm"`, `"pcm"`, `"cosmo"`, `"smd"`).
@@ -167,6 +170,7 @@ impl Default for OptOptions {
             reference: Reference::Auto,
             grid_level: GridLevel::Medium,
             dispersion: None,
+            gcp: false,
             solvent: None,
             solvent_model: None,
             cav_radii: None,
@@ -192,12 +196,12 @@ pub fn scf_energy_gradient_with_options(
         scf_energy_gradient(mol, bs, opts.reference, opts.grid_level, &opts.scf_options)?
     };
 
-    // 1. Dispersion correction (e.g. D3(BJ) or D3(0))
-    if opts.dispersion.is_some() {
-        let d3 = dispersion_model(opts)?;
-        let (e_d3, g_d3) = d3.energy_and_gradient(&mol.atoms, true)?;
-        e += e_d3;
-        for (ga, gd) in g.iter_mut().zip(g_d3.iter()) {
+    // 1. Empirical dispersion (D3/D4) + optional gCP correction
+    if opts.dispersion.is_some() || opts.gcp {
+        let corr = empirical_correction(opts)?;
+        let (e_corr, g_corr) = corr.energy_and_gradient(&mol.atoms, mol.charge as f64, true)?;
+        e += e_corr;
+        for (ga, gd) in g.iter_mut().zip(g_corr.iter()) {
             ga[0] += gd[0];
             ga[1] += gd[1];
             ga[2] += gd[2];
@@ -217,18 +221,18 @@ pub fn scf_energy_with_options(
     } else {
         scf_energy(mol, bs, opts.reference, opts.grid_level, &opts.scf_options)?
     };
-    if opts.dispersion.is_some() {
-        e += dispersion_model(opts)?.energy(&mol.atoms)?;
+    if opts.dispersion.is_some() || opts.gcp {
+        e += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
     }
     Ok(e)
 }
 
-fn dispersion_model(opts: &OptOptions) -> Result<calchem_dft::D3Model, CalcError> {
+fn empirical_correction(opts: &OptOptions) -> Result<calchem_dft::EmpiricalCorrection, CalcError> {
     let functional = match opts.reference {
         Reference::Rks(xc) | Reference::Uks(xc) | Reference::DftAuto(xc) => xc.canonical_name(),
         _ => "hf",
     };
-    calchem_dft::D3Model::from_scheme(opts.dispersion.as_deref().unwrap_or(""), functional)
+    calchem_dft::EmpiricalCorrection::from_options(opts.dispersion.as_deref(), functional, opts.gcp)
 }
 
 fn resolve_solvation_options(opts: &OptOptions) -> Result<calchem_solv::SolvationOptions, CalcError> {
@@ -660,8 +664,8 @@ impl TrialPoint {
                         ))
                     })?;
                 let mut energy = solv_res.solvated_energy_hartree + st.excitation_energy_hartree;
-                if opts.dispersion.is_some() {
-                    energy += dispersion_model(opts)?.energy(&mol.atoms)?;
+                if opts.dispersion.is_some() || opts.gcp {
+                    energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
                 }
                 let scf_summary = Some((&solv_res.wavefunction).into());
                 let td_k = solv_res.tddft.gpu_kernel_invocations;
@@ -715,8 +719,8 @@ impl TrialPoint {
                         ))
                     })?;
                 let mut energy = td_res.ground_energy_hartree + st.excitation_energy_hartree;
-                if opts.dispersion.is_some() {
-                    energy += dispersion_model(opts)?.energy(&mol.atoms)?;
+                if opts.dispersion.is_some() || opts.gcp {
+                    energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
                 }
                 let scf_summary = Some(gas_pt.summary());
                 let td_k = td_res.gpu_kernel_invocations;
@@ -742,7 +746,7 @@ impl TrialPoint {
             Some(g) => g.energy(),
             None => solvent_total_energy(mol, &basis, opts)?,
         };
-        if opts.dispersion.is_some() { energy += dispersion_model(opts)?.energy(&mol.atoms)?; }
+        if opts.dispersion.is_some() || opts.gcp { energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?; }
         Ok(Self {
             basis,
             gas,
@@ -792,8 +796,8 @@ impl TrialPoint {
                     Some(&solv_td.engines),
                 )?;
                 let mut g = g_res.gradient;
-                if opts.dispersion.is_some() {
-                    dispersion_model(opts)?.add_gradient(&mol.atoms, &mut g)?;
+                if opts.dispersion.is_some() || opts.gcp {
+                    empirical_correction(opts)?.add_gradient(&mol.atoms, mol.charge as f64, &mut g)?;
                 }
                 return Ok((
                     self.energy,
@@ -828,8 +832,8 @@ impl TrialPoint {
                     Some(engines),
                 )?;
                 let mut g = g_res.gradient;
-                if opts.dispersion.is_some() {
-                    dispersion_model(opts)?.add_gradient(&mol.atoms, &mut g)?;
+                if opts.dispersion.is_some() || opts.gcp {
+                    empirical_correction(opts)?.add_gradient(&mol.atoms, mol.charge as f64, &mut g)?;
                 }
                 return Ok((
                     self.energy,
@@ -850,7 +854,7 @@ impl TrialPoint {
             let guess = Some(gas.mo_guess());
             let g_res = gas.gradient_with_telemetry(mol, &self.basis, opts.scf_options.use_gpu)?;
             let mut g = g_res.gradient;
-            if opts.dispersion.is_some() { dispersion_model(opts)?.add_gradient(&mol.atoms, &mut g)?; }
+            if opts.dispersion.is_some() || opts.gcp { empirical_correction(opts)?.add_gradient(&mol.atoms, mol.charge as f64, &mut g)?; }
             Ok((
                 self.energy,
                 g,
@@ -863,11 +867,11 @@ impl TrialPoint {
         } else {
             let (mut e, mut g, summary) =
                 solvent_energy_and_gradient_with_summary(mol, &self.basis, opts)?;
-            if opts.dispersion.is_some() {
-                let d3 = dispersion_model(opts)?;
-                let (e_d3, g_d3) = d3.energy_and_gradient(&mol.atoms, true)?;
-                e += e_d3;
-                for (ga, gd) in g.iter_mut().zip(g_d3.iter()) {
+            if opts.dispersion.is_some() || opts.gcp {
+                let corr = empirical_correction(opts)?;
+                let (e_corr, g_corr) = corr.energy_and_gradient(&mol.atoms, mol.charge as f64, true)?;
+                e += e_corr;
+                for (ga, gd) in g.iter_mut().zip(g_corr.iter()) {
                     ga[0] += gd[0];
                     ga[1] += gd[1];
                     ga[2] += gd[2];

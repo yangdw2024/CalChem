@@ -18,6 +18,7 @@ use crate::ao_grid::{
     eval_shells_hess_batch_into, AoGradVal, PrecomputedAoShell,
 };
 use crate::grid::{becke_weight_nuclear_gradient, GridPoint, MolecularGrid};
+use crate::mgga::{eval_mgga_rks_derivs1, eval_mgga_spin_derivs1};
 use crate::xc::{eval_xc_spin, XcFunctional};
 
 const GRID_CHUNK_SIZE: usize = 256;
@@ -60,6 +61,9 @@ pub struct RksWorkspace<'a> {
     pub vals: Vec<f64>,
     pub phi_p: Vec<f64>,
     pub z_vec: Vec<f64>,
+    pub sx_vec: Vec<f64>,
+    pub sy_vec: Vec<f64>,
+    pub sz_vec: Vec<f64>,
     pub candidate_shells: Vec<&'a PrecomputedAoShell>,
     pub ao_indices: Vec<usize>,
     pub ao_to_local: Vec<usize>,
@@ -76,6 +80,9 @@ impl<'a> RksWorkspace<'a> {
             vals: Vec::with_capacity(n),
             phi_p: Vec::with_capacity(n),
             z_vec: Vec::with_capacity(n),
+            sx_vec: Vec::with_capacity(n),
+            sy_vec: Vec::with_capacity(n),
+            sz_vec: Vec::with_capacity(n),
             candidate_shells: Vec::with_capacity(n_shells),
             ao_indices: Vec::with_capacity(n),
             ao_to_local: vec![usize::MAX; n],
@@ -102,13 +109,14 @@ fn accumulate_rks_points_with<'a, F>(
     n: usize,
     shells: &'a [PrecomputedAoShell],
     p_slice: &[f64],
+    compute_tau: bool,
     mut eval_fn: F,
     e_loc: &mut f64,
     e_comp: &mut f64,
     v_loc: &mut [f64],
     ws: &mut RksWorkspace<'a>,
 ) where
-    F: FnMut(f64, f64) -> crate::xc::XcPointOut,
+    F: FnMut(f64, f64, f64) -> crate::xc::XcPointOut,
 {
     for sub_chunk in chunk.chunks(BATCH_SIZE) {
         let mut min_c = [f64::INFINITY; 3];
@@ -202,19 +210,50 @@ fn accumulate_rks_points_with<'a, F>(
             ws.phi_p.clear();
             let mut rho_t = 0.0;
             let mut grad_rho_t = [0.0f64; 3];
+            let mut tau_t = 0.0;
 
-            for (k_i, a_i) in ws.active.iter().enumerate() {
-                let li = ws.local_indices[k_i];
-                let sub_p_row = &ws.p_sub[li * m..(li + 1) * m];
-                let mut s = 0.0;
-                for (&lj, &v) in ws.local_indices.iter().zip(ws.vals.iter()) {
-                    s += sub_p_row[lj] * v;
+            if compute_tau {
+                ws.sx_vec.clear();
+                ws.sy_vec.clear();
+                ws.sz_vec.clear();
+                for (k_i, a_i) in ws.active.iter().enumerate() {
+                    let li = ws.local_indices[k_i];
+                    let sub_p_row = &ws.p_sub[li * m..(li + 1) * m];
+                    let mut s = 0.0;
+                    let mut sx = 0.0;
+                    let mut sy = 0.0;
+                    let mut sz = 0.0;
+                    for (&lj, a_j) in ws.local_indices.iter().zip(ws.active.iter()) {
+                        let p = sub_p_row[lj];
+                        s += p * a_j.val;
+                        sx += p * a_j.grad[0];
+                        sy += p * a_j.grad[1];
+                        sz += p * a_j.grad[2];
+                    }
+                    ws.phi_p.push(s);
+                    ws.sx_vec.push(sx);
+                    ws.sy_vec.push(sy);
+                    ws.sz_vec.push(sz);
+                    rho_t += a_i.val * s;
+                    grad_rho_t[0] += 2.0 * a_i.grad[0] * s;
+                    grad_rho_t[1] += 2.0 * a_i.grad[1] * s;
+                    grad_rho_t[2] += 2.0 * a_i.grad[2] * s;
+                    tau_t += 0.5 * (a_i.grad[0] * sx + a_i.grad[1] * sy + a_i.grad[2] * sz);
                 }
-                ws.phi_p.push(s);
-                rho_t += a_i.val * s;
-                grad_rho_t[0] += 2.0 * a_i.grad[0] * s;
-                grad_rho_t[1] += 2.0 * a_i.grad[1] * s;
-                grad_rho_t[2] += 2.0 * a_i.grad[2] * s;
+            } else {
+                for (k_i, a_i) in ws.active.iter().enumerate() {
+                    let li = ws.local_indices[k_i];
+                    let sub_p_row = &ws.p_sub[li * m..(li + 1) * m];
+                    let mut s = 0.0;
+                    for (&lj, &v) in ws.local_indices.iter().zip(ws.vals.iter()) {
+                        s += sub_p_row[lj] * v;
+                    }
+                    ws.phi_p.push(s);
+                    rho_t += a_i.val * s;
+                    grad_rho_t[0] += 2.0 * a_i.grad[0] * s;
+                    grad_rho_t[1] += 2.0 * a_i.grad[1] * s;
+                    grad_rho_t[2] += 2.0 * a_i.grad[2] * s;
+                }
             }
 
             if rho_t < DENSITY_SCREEN {
@@ -223,7 +262,8 @@ fn accumulate_rks_points_with<'a, F>(
 
             let rho_s = 0.5 * rho_t;
             let g_ss = 0.25 * dot3(grad_rho_t, grad_rho_t);
-            let out = eval_fn(rho_s, g_ss);
+            let tau_s = 0.5 * tau_t.max(0.0);
+            let out = eval_fn(rho_s, g_ss, tau_s);
 
             let term = w * out.f_xc - *e_comp;
             let next = *e_loc + term;
@@ -246,14 +286,31 @@ fn accumulate_rks_points_with<'a, F>(
             }
 
             let pt_m = ws.active.len();
-            for i in 0..pt_m {
-                let li = ws.local_indices[i];
-                let phi_i = ws.vals[i];
-                let z_i = ws.z_vec[i];
-                let sub_v_row = &mut ws.v_sub[li * m..(li + 1) * m];
-                for j in 0..=i {
-                    let lj = ws.local_indices[j];
-                    sub_v_row[lj] += z_i * ws.vals[j] + phi_i * ws.z_vec[j];
+            if compute_tau && out.v_tau_a.abs() > 0.0 {
+                let half_w_vtau = 0.5 * w * out.v_tau_a;
+                for i in 0..pt_m {
+                    let li = ws.local_indices[i];
+                    let phi_i = ws.vals[i];
+                    let z_i = ws.z_vec[i];
+                    let grad_i = ws.active[i].grad;
+                    let sub_v_row = &mut ws.v_sub[li * m..(li + 1) * m];
+                    for j in 0..=i {
+                        let lj = ws.local_indices[j];
+                        sub_v_row[lj] += z_i * ws.vals[j]
+                            + phi_i * ws.z_vec[j]
+                            + half_w_vtau * dot3(grad_i, ws.active[j].grad);
+                    }
+                }
+            } else {
+                for i in 0..pt_m {
+                    let li = ws.local_indices[i];
+                    let phi_i = ws.vals[i];
+                    let z_i = ws.z_vec[i];
+                    let sub_v_row = &mut ws.v_sub[li * m..(li + 1) * m];
+                    for j in 0..=i {
+                        let lj = ws.local_indices[j];
+                        sub_v_row[lj] += z_i * ws.vals[j] + phi_i * ws.z_vec[j];
+                    }
                 }
             }
         }
@@ -321,12 +378,20 @@ pub fn evaluate_vxc_rks(
                         rad_end,
                         &mut batch_pts,
                     );
+                    let is_mgga = func.is_meta_gga();
                     accumulate_rks_points_with(
                         &batch_pts,
                         n,
                         &shells,
                         p_slice,
-                        |rs, gss| eval_xc_spin(func, rs, rs, gss, gss, gss),
+                        is_mgga,
+                        |rs, gss, ts| {
+                            if is_mgga {
+                                eval_mgga_rks_derivs1(func, rs, gss, ts)
+                            } else {
+                                eval_xc_spin(func, rs, rs, gss, gss, gss)
+                            }
+                        },
                         &mut e_loc,
                         &mut e_comp,
                         &mut v_loc,
@@ -353,12 +418,20 @@ pub fn evaluate_vxc_rks(
                 let mut v_loc = vec![0.0f64; n * n];
                 let mut ws = RksWorkspace::new(n, shells.len());
 
+                let is_mgga = func.is_meta_gga();
                 accumulate_rks_points_with(
                     chunk,
                     n,
                     &shells,
                     p_slice,
-                    |rs, gss| eval_xc_spin(func, rs, rs, gss, gss, gss),
+                    is_mgga,
+                    |rs, gss, ts| {
+                        if is_mgga {
+                            eval_mgga_rks_derivs1(func, rs, gss, ts)
+                        } else {
+                            eval_xc_spin(func, rs, rs, gss, gss, gss)
+                        }
+                    },
                     &mut e_loc,
                     &mut e_comp,
                     &mut v_loc,
@@ -411,16 +484,26 @@ struct StreamAoBufs {
 struct RksVxcBatchScratch {
     p_sub: Vec<f64>,
     t_buf: Vec<f64>,
+    tx_buf: Vec<f64>,
+    ty_buf: Vec<f64>,
+    tz_buf: Vec<f64>,
     z_buf: Vec<f64>,
+    zx_buf: Vec<f64>,
+    zy_buf: Vec<f64>,
+    zz_buf: Vec<f64>,
     v_sub: Vec<f64>,
+    v_tau_sub: Vec<f64>,
+    v_tmp_sub: Vec<f64>,
     rho: [f64; BATCH_SIZE],
     gx: [f64; BATCH_SIZE],
     gy: [f64; BATCH_SIZE],
     gz: [f64; BATCH_SIZE],
+    tau: [f64; BATCH_SIZE],
     w_vrho: [f64; BATCH_SIZE],
     wu_x: [f64; BATCH_SIZE],
     wu_y: [f64; BATCH_SIZE],
     wu_z: [f64; BATCH_SIZE],
+    w_vtau: [f64; BATCH_SIZE],
 }
 
 impl RksVxcBatchScratch {
@@ -428,16 +511,26 @@ impl RksVxcBatchScratch {
         Self {
             p_sub: Vec::new(),
             t_buf: Vec::new(),
+            tx_buf: Vec::new(),
+            ty_buf: Vec::new(),
+            tz_buf: Vec::new(),
             z_buf: Vec::new(),
+            zx_buf: Vec::new(),
+            zy_buf: Vec::new(),
+            zz_buf: Vec::new(),
             v_sub: Vec::new(),
+            v_tau_sub: Vec::new(),
+            v_tmp_sub: Vec::new(),
             rho: [0.0; BATCH_SIZE],
             gx: [0.0; BATCH_SIZE],
             gy: [0.0; BATCH_SIZE],
             gz: [0.0; BATCH_SIZE],
+            tau: [0.0; BATCH_SIZE],
             w_vrho: [0.0; BATCH_SIZE],
             wu_x: [0.0; BATCH_SIZE],
             wu_y: [0.0; BATCH_SIZE],
             wu_z: [0.0; BATCH_SIZE],
+            w_vtau: [0.0; BATCH_SIZE],
         }
     }
 }
@@ -602,6 +695,7 @@ fn eval_vxc_batch_blas3(
     if m == 0 || b == 0 {
         return;
     }
+    let is_mgga = func.is_meta_gga();
     let mm = m * m;
     let mb = m * b;
     if ws.p_sub.len() < mm {
@@ -611,6 +705,20 @@ fn eval_vxc_batch_blas3(
     if ws.t_buf.len() < mb {
         ws.t_buf.resize(mb, 0.0);
         ws.z_buf.resize(mb, 0.0);
+    }
+    if is_mgga {
+        if ws.tx_buf.len() < mb {
+            ws.tx_buf.resize(mb, 0.0);
+            ws.ty_buf.resize(mb, 0.0);
+            ws.tz_buf.resize(mb, 0.0);
+            ws.zx_buf.resize(mb, 0.0);
+            ws.zy_buf.resize(mb, 0.0);
+            ws.zz_buf.resize(mb, 0.0);
+        }
+        if ws.v_tau_sub.len() < mm {
+            ws.v_tau_sub.resize(mm, 0.0);
+            ws.v_tmp_sub.resize(mm, 0.0);
+        }
     }
 
     for i in 0..m {
@@ -623,6 +731,25 @@ fn eval_vxc_batch_blas3(
     }
 
     calchem_tensor::gemm_nn_into(m, b, m, &ws.p_sub[..mm], &phi[..mb], &mut ws.t_buf[..mb]);
+    if is_mgga {
+        calchem_tensor::gemm_nn_into(m, b, m, &ws.p_sub[..mm], &dphi_x[..mb], &mut ws.tx_buf[..mb]);
+        calchem_tensor::gemm_nn_into(m, b, m, &ws.p_sub[..mm], &dphi_y[..mb], &mut ws.ty_buf[..mb]);
+        calchem_tensor::gemm_nn_into(m, b, m, &ws.p_sub[..mm], &dphi_z[..mb], &mut ws.tz_buf[..mb]);
+        ws.tau[..b].fill(0.0);
+        for i in 0..m {
+            let off = i * b;
+            let dx_row = &dphi_x[off..off + b];
+            let dy_row = &dphi_y[off..off + b];
+            let dz_row = &dphi_z[off..off + b];
+            let tx_row = &ws.tx_buf[off..off + b];
+            let ty_row = &ws.ty_buf[off..off + b];
+            let tz_row = &ws.tz_buf[off..off + b];
+            for g in 0..b {
+                ws.tau[g] += 0.5
+                    * (dx_row[g] * tx_row[g] + dy_row[g] * ty_row[g] + dz_row[g] * tz_row[g]);
+            }
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -700,6 +827,7 @@ fn eval_vxc_batch_blas3(
             ws.wu_x[g] = 0.0;
             ws.wu_y[g] = 0.0;
             ws.wu_z[g] = 0.0;
+            ws.w_vtau[g] = 0.0;
             continue;
         }
         any_active = true;
@@ -709,7 +837,11 @@ fn eval_vxc_batch_blas3(
         let grad_z = 2.0 * ws.gz[g];
         let rho_s = 0.5 * rt;
         let g_ss = 0.25 * (grad_x * grad_x + grad_y * grad_y + grad_z * grad_z);
-        let out = eval_xc_spin(func, rho_s, rho_s, g_ss, g_ss, g_ss);
+        let out = if is_mgga {
+            eval_mgga_rks_derivs1(func, rho_s, g_ss, 0.5 * ws.tau[g].max(0.0))
+        } else {
+            eval_xc_spin(func, rho_s, rho_s, g_ss, g_ss, g_ss)
+        };
 
         let term = w * out.f_xc - *e_comp;
         let next = *e_loc + term;
@@ -721,6 +853,7 @@ fn eval_vxc_batch_blas3(
         ws.wu_x[g] = wu_scale * grad_x;
         ws.wu_y[g] = wu_scale * grad_y;
         ws.wu_z[g] = wu_scale * grad_z;
+        ws.w_vtau[g] = if is_mgga { 0.5 * w * out.v_tau_a } else { 0.0 };
     }
     if !any_active {
         return;
@@ -795,13 +928,49 @@ fn eval_vxc_batch_blas3(
 
     calchem_tensor::gemm_nt_into(m, m, b, &ws.z_buf[..mb], &phi[..mb], &mut ws.v_sub[..mm]);
 
-    for i in 0..m {
-        let mu = ao_indices[i];
-        let row_out = &mut v_loc[mu * n..(mu + 1) * n];
-        let vi_off = i * m;
-        for j in 0..=i {
-            let nu = ao_indices[j];
-            row_out[nu] += ws.v_sub[vi_off + j] + ws.v_sub[j * m + i];
+    if is_mgga {
+        for i in 0..m {
+            let off = i * b;
+            let dx_row = &dphi_x[off..off + b];
+            let dy_row = &dphi_y[off..off + b];
+            let dz_row = &dphi_z[off..off + b];
+            let zx_row = &mut ws.zx_buf[off..off + b];
+            let zy_row = &mut ws.zy_buf[off..off + b];
+            let zz_row = &mut ws.zz_buf[off..off + b];
+            for g in 0..b {
+                let c = ws.w_vtau[g];
+                zx_row[g] = c * dx_row[g];
+                zy_row[g] = c * dy_row[g];
+                zz_row[g] = c * dz_row[g];
+            }
+        }
+        calchem_tensor::gemm_nt_into(m, m, b, &ws.zx_buf[..mb], &dphi_x[..mb], &mut ws.v_tau_sub[..mm]);
+        calchem_tensor::gemm_nt_into(m, m, b, &ws.zy_buf[..mb], &dphi_y[..mb], &mut ws.v_tmp_sub[..mm]);
+        for idx in 0..mm {
+            ws.v_tau_sub[idx] += ws.v_tmp_sub[idx];
+        }
+        calchem_tensor::gemm_nt_into(m, m, b, &ws.zz_buf[..mb], &dphi_z[..mb], &mut ws.v_tmp_sub[..mm]);
+        for idx in 0..mm {
+            ws.v_tau_sub[idx] += ws.v_tmp_sub[idx];
+        }
+        for i in 0..m {
+            let mu = ao_indices[i];
+            let row_out = &mut v_loc[mu * n..(mu + 1) * n];
+            let vi_off = i * m;
+            for j in 0..=i {
+                let nu = ao_indices[j];
+                row_out[nu] += ws.v_sub[vi_off + j] + ws.v_sub[j * m + i] + ws.v_tau_sub[vi_off + j];
+            }
+        }
+    } else {
+        for i in 0..m {
+            let mu = ao_indices[i];
+            let row_out = &mut v_loc[mu * n..(mu + 1) * n];
+            let vi_off = i * m;
+            for j in 0..=i {
+                let nu = ao_indices[j];
+                row_out[nu] += ws.v_sub[vi_off + j] + ws.v_sub[j * m + i];
+            }
         }
     }
 }
@@ -1259,6 +1428,7 @@ impl RksVxcEngine {
         use_fp64: bool,
     ) -> (f64, Matrix2D) {
         let n = self.n_ao;
+        let is_mgga = func.is_meta_gga();
         if let Some(ref gpu_state) = self.gpu {
             if gpu_state.weights_resident {
                 let mut v_lower = vec![0.0f64; n * n];
@@ -1292,54 +1462,107 @@ impl RksVxcEngine {
             if wv.len() != req_len {
                 wv.resize(req_len, 0.0);
             }
-            if gpu_state
-                .grid
-                .eval_rho_grad(&density_total.data, &mut rho_grad)
-            {
+            let n_pts = gpu_state.weights.len();
+            let mut tau_vec = if is_mgga { vec![0.0f64; n_pts] } else { Vec::new() };
+            let rho_ok = if is_mgga {
+                gpu_state.grid.eval_rho_grad_tau(&density_total.data, &mut rho_grad, &mut tau_vec)
+            } else {
+                gpu_state.grid.eval_rho_grad(&density_total.data, &mut rho_grad)
+            };
+            if rho_ok {
                 self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
-                let n_pts = gpu_state.weights.len();
                 wv.fill(0.0);
+                let mut wv_tau = if is_mgga { vec![0.0f64; n_pts] } else { Vec::new() };
                 let workers = rayon::current_num_threads().max(1);
                 let pt_chunk = n_pts.div_ceil(workers).max(1024);
-                let e_xc: f64 = wv
-                    .par_chunks_mut(pt_chunk * 4)
-                    .zip(rho_grad.par_chunks(pt_chunk * 4))
-                    .zip(gpu_state.weights.par_chunks(pt_chunk))
-                    .map(|((wv_ch, rg_ch), w_ch)| {
-                        let mut e_loc = 0.0f64;
-                        let mut e_comp = 0.0f64;
-                        for g in 0..w_ch.len() {
-                            let o = g * 4;
-                            let rt = rg_ch[o];
-                            if rt < DENSITY_SCREEN {
-                                continue;
+                let e_xc: f64 = if is_mgga {
+                    wv.par_chunks_mut(pt_chunk * 4)
+                        .zip(wv_tau.par_chunks_mut(pt_chunk))
+                        .zip(rho_grad.par_chunks(pt_chunk * 4))
+                        .zip(tau_vec.par_chunks(pt_chunk))
+                        .zip(gpu_state.weights.par_chunks(pt_chunk))
+                        .map(|((((wv_ch, wt_ch), rg_ch), tau_ch), w_ch)| {
+                            let mut e_loc = 0.0f64;
+                            let mut e_comp = 0.0f64;
+                            for g in 0..w_ch.len() {
+                                let o = g * 4;
+                                let rt = rg_ch[o];
+                                if rt < DENSITY_SCREEN {
+                                    continue;
+                                }
+                                let w = w_ch[g];
+                                let grad_x = rg_ch[o + 1];
+                                let grad_y = rg_ch[o + 2];
+                                let grad_z = rg_ch[o + 3];
+                                let rho_s = 0.5 * rt;
+                                let g_ss =
+                                    0.25 * (grad_x * grad_x + grad_y * grad_y + grad_z * grad_z);
+                                let out = eval_mgga_rks_derivs1(
+                                    func,
+                                    rho_s,
+                                    g_ss,
+                                    0.5 * tau_ch[g].max(0.0),
+                                );
+                                let term = w * out.f_xc - e_comp;
+                                let next = e_loc + term;
+                                e_comp = (next - e_loc) - term;
+                                e_loc = next;
+
+                                wv_ch[o] = 0.5 * w * out.v_rho_a;
+                                let wu_scale = w * (out.v_gamma_aa + 0.5 * out.v_gamma_ab);
+                                wv_ch[o + 1] = wu_scale * grad_x;
+                                wv_ch[o + 2] = wu_scale * grad_y;
+                                wv_ch[o + 3] = wu_scale * grad_z;
+                                wt_ch[g] = 0.5 * w * out.v_tau_a;
                             }
-                            let w = w_ch[g];
-                            let grad_x = rg_ch[o + 1];
-                            let grad_y = rg_ch[o + 2];
-                            let grad_z = rg_ch[o + 3];
-                            let rho_s = 0.5 * rt;
-                            let g_ss =
-                                0.25 * (grad_x * grad_x + grad_y * grad_y + grad_z * grad_z);
-                            let out = eval_xc_spin(func, rho_s, rho_s, g_ss, g_ss, g_ss);
+                            e_loc
+                        })
+                        .sum()
+                } else {
+                    wv.par_chunks_mut(pt_chunk * 4)
+                        .zip(rho_grad.par_chunks(pt_chunk * 4))
+                        .zip(gpu_state.weights.par_chunks(pt_chunk))
+                        .map(|((wv_ch, rg_ch), w_ch)| {
+                            let mut e_loc = 0.0f64;
+                            let mut e_comp = 0.0f64;
+                            for g in 0..w_ch.len() {
+                                let o = g * 4;
+                                let rt = rg_ch[o];
+                                if rt < DENSITY_SCREEN {
+                                    continue;
+                                }
+                                let w = w_ch[g];
+                                let grad_x = rg_ch[o + 1];
+                                let grad_y = rg_ch[o + 2];
+                                let grad_z = rg_ch[o + 3];
+                                let rho_s = 0.5 * rt;
+                                let g_ss =
+                                    0.25 * (grad_x * grad_x + grad_y * grad_y + grad_z * grad_z);
+                                let out = eval_xc_spin(func, rho_s, rho_s, g_ss, g_ss, g_ss);
 
-                            let term = w * out.f_xc - e_comp;
-                            let next = e_loc + term;
-                            e_comp = (next - e_loc) - term;
-                            e_loc = next;
+                                let term = w * out.f_xc - e_comp;
+                                let next = e_loc + term;
+                                e_comp = (next - e_loc) - term;
+                                e_loc = next;
 
-                            wv_ch[o] = 0.5 * w * out.v_rho_a;
-                            let wu_scale = w * (out.v_gamma_aa + 0.5 * out.v_gamma_ab);
-                            wv_ch[o + 1] = wu_scale * grad_x;
-                            wv_ch[o + 2] = wu_scale * grad_y;
-                            wv_ch[o + 3] = wu_scale * grad_z;
-                        }
-                        e_loc
-                    })
-                    .sum();
+                                wv_ch[o] = 0.5 * w * out.v_rho_a;
+                                let wu_scale = w * (out.v_gamma_aa + 0.5 * out.v_gamma_ab);
+                                wv_ch[o + 1] = wu_scale * grad_x;
+                                wv_ch[o + 2] = wu_scale * grad_y;
+                                wv_ch[o + 3] = wu_scale * grad_z;
+                            }
+                            e_loc
+                        })
+                        .sum()
+                };
 
                 let mut v_lower = vec![0.0f64; n * n];
-                if gpu_state.grid.accumulate_vxc(&wv, &mut v_lower) {
+                let acc_ok = if is_mgga {
+                    gpu_state.grid.accumulate_vxc_tau(&wv, &wv_tau, &mut v_lower)
+                } else {
+                    gpu_state.grid.accumulate_vxc(&wv, &mut v_lower)
+                };
+                if acc_ok {
                     self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
                     let mut v_mat = Matrix2D {
                         rows: n,
@@ -1532,7 +1755,8 @@ pub fn evaluate_vxc_rks_pbe_ab(
                 n,
                 &shells,
                 p_slice,
-                |rs, gss| {
+                false,
+                |rs, gss, _| {
                     let (ex, ec, out) = crate::xc::eval_pbe_ab(params, rs, rs, gss, gss, gss, x_scale);
                     ex_loc += out.f_xc * 0.0; // avoid unused warning
                     let _ = (ex, ec);
@@ -1600,6 +1824,12 @@ pub struct UksWorkspace<'a> {
     pub vals: Vec<f64>,
     pub za_vec: Vec<f64>,
     pub zb_vec: Vec<f64>,
+    pub sax_vec: Vec<f64>,
+    pub say_vec: Vec<f64>,
+    pub saz_vec: Vec<f64>,
+    pub sbx_vec: Vec<f64>,
+    pub sby_vec: Vec<f64>,
+    pub sbz_vec: Vec<f64>,
     pub candidate_shells: Vec<&'a PrecomputedAoShell>,
     pub ao_indices: Vec<usize>,
     pub ao_to_local: Vec<usize>,
@@ -1618,6 +1848,12 @@ impl<'a> UksWorkspace<'a> {
             vals: Vec::with_capacity(n),
             za_vec: Vec::with_capacity(n),
             zb_vec: Vec::with_capacity(n),
+            sax_vec: Vec::with_capacity(n),
+            say_vec: Vec::with_capacity(n),
+            saz_vec: Vec::with_capacity(n),
+            sbx_vec: Vec::with_capacity(n),
+            sby_vec: Vec::with_capacity(n),
+            sbz_vec: Vec::with_capacity(n),
             candidate_shells: Vec::with_capacity(n_shells),
             ao_indices: Vec::with_capacity(n),
             ao_to_local: vec![usize::MAX; n],
@@ -1730,6 +1966,7 @@ fn accumulate_uks_points<'a>(
         ws.va_sub[..m * m].fill(0.0);
         ws.vb_sub[..m * m].fill(0.0);
 
+        let is_mgga = func.is_meta_gga();
         for gp in sub_chunk {
             let w = gp.weight;
             if w.abs() < 1e-24 {
@@ -1752,22 +1989,68 @@ fn accumulate_uks_points<'a>(
             let mut rho_b = 0.0;
             let mut grad_a = [0.0f64; 3];
             let mut grad_b = [0.0f64; 3];
+            let mut tau_a = 0.0;
+            let mut tau_b = 0.0;
 
-            for (k_i, a_i) in ws.active.iter().enumerate() {
-                let li = ws.local_indices[k_i];
-                let sub_pa_row = &ws.pa_sub[li * m..(li + 1) * m];
-                let sub_pb_row = &ws.pb_sub[li * m..(li + 1) * m];
-                let mut sa = 0.0;
-                let mut sb = 0.0;
-                for (&lj, &v) in ws.local_indices.iter().zip(ws.vals.iter()) {
-                    sa += sub_pa_row[lj] * v;
-                    sb += sub_pb_row[lj] * v;
+            if is_mgga {
+                ws.sax_vec.clear();
+                ws.say_vec.clear();
+                ws.saz_vec.clear();
+                ws.sbx_vec.clear();
+                ws.sby_vec.clear();
+                ws.sbz_vec.clear();
+                for (k_i, a_i) in ws.active.iter().enumerate() {
+                    let li = ws.local_indices[k_i];
+                    let sub_pa_row = &ws.pa_sub[li * m..(li + 1) * m];
+                    let sub_pb_row = &ws.pb_sub[li * m..(li + 1) * m];
+                    let mut sa = 0.0;
+                    let mut sb = 0.0;
+                    let (mut sax, mut say, mut saz) = (0.0, 0.0, 0.0);
+                    let (mut sbx, mut sby, mut sbz) = (0.0, 0.0, 0.0);
+                    for (&lj, a_j) in ws.local_indices.iter().zip(ws.active.iter()) {
+                        let pa_ij = sub_pa_row[lj];
+                        let pb_ij = sub_pb_row[lj];
+                        sa += pa_ij * a_j.val;
+                        sb += pb_ij * a_j.val;
+                        sax += pa_ij * a_j.grad[0];
+                        say += pa_ij * a_j.grad[1];
+                        saz += pa_ij * a_j.grad[2];
+                        sbx += pb_ij * a_j.grad[0];
+                        sby += pb_ij * a_j.grad[1];
+                        sbz += pb_ij * a_j.grad[2];
+                    }
+                    ws.sax_vec.push(sax);
+                    ws.say_vec.push(say);
+                    ws.saz_vec.push(saz);
+                    ws.sbx_vec.push(sbx);
+                    ws.sby_vec.push(sby);
+                    ws.sbz_vec.push(sbz);
+                    rho_a += a_i.val * sa;
+                    rho_b += a_i.val * sb;
+                    for q in 0..3 {
+                        grad_a[q] += 2.0 * a_i.grad[q] * sa;
+                        grad_b[q] += 2.0 * a_i.grad[q] * sb;
+                    }
+                    tau_a += 0.5 * (a_i.grad[0] * sax + a_i.grad[1] * say + a_i.grad[2] * saz);
+                    tau_b += 0.5 * (a_i.grad[0] * sbx + a_i.grad[1] * sby + a_i.grad[2] * sbz);
                 }
-                rho_a += a_i.val * sa;
-                rho_b += a_i.val * sb;
-                for q in 0..3 {
-                    grad_a[q] += 2.0 * a_i.grad[q] * sa;
-                    grad_b[q] += 2.0 * a_i.grad[q] * sb;
+            } else {
+                for (k_i, a_i) in ws.active.iter().enumerate() {
+                    let li = ws.local_indices[k_i];
+                    let sub_pa_row = &ws.pa_sub[li * m..(li + 1) * m];
+                    let sub_pb_row = &ws.pb_sub[li * m..(li + 1) * m];
+                    let mut sa = 0.0;
+                    let mut sb = 0.0;
+                    for (&lj, &v) in ws.local_indices.iter().zip(ws.vals.iter()) {
+                        sa += sub_pa_row[lj] * v;
+                        sb += sub_pb_row[lj] * v;
+                    }
+                    rho_a += a_i.val * sa;
+                    rho_b += a_i.val * sb;
+                    for q in 0..3 {
+                        grad_a[q] += 2.0 * a_i.grad[q] * sa;
+                        grad_b[q] += 2.0 * a_i.grad[q] * sb;
+                    }
                 }
             }
 
@@ -1780,7 +2063,11 @@ fn accumulate_uks_points<'a>(
             let gaa = dot3(grad_a, grad_a);
             let gab = dot3(grad_a, grad_b);
             let gbb = dot3(grad_b, grad_b);
-            let out = eval_xc_spin(func, ra, rb, gaa, gab, gbb);
+            let out = if is_mgga {
+                eval_mgga_spin_derivs1(func, ra, rb, gaa, gab, gbb, tau_a.max(0.0), tau_b.max(0.0))
+            } else {
+                eval_xc_spin(func, ra, rb, gaa, gab, gbb)
+            };
 
             let term = w * out.f_xc - *e_comp;
             let next = *e_loc + term;
@@ -1808,18 +2095,39 @@ fn accumulate_uks_points<'a>(
             }
 
             let pt_m = ws.active.len();
-            for i in 0..pt_m {
-                let li = ws.local_indices[i];
-                let phi_i = ws.vals[i];
-                let za_i = ws.za_vec[i];
-                let zb_i = ws.zb_vec[i];
-                let sub_va_row = &mut ws.va_sub[li * m..(li + 1) * m];
-                let sub_vb_row = &mut ws.vb_sub[li * m..(li + 1) * m];
-                for j in 0..=i {
-                    let lj = ws.local_indices[j];
-                    let phi_j = ws.vals[j];
-                    sub_va_row[lj] += za_i * phi_j + phi_i * ws.za_vec[j];
-                    sub_vb_row[lj] += zb_i * phi_j + phi_i * ws.zb_vec[j];
+            if is_mgga && (out.v_tau_a.abs() > 0.0 || out.v_tau_b.abs() > 0.0) {
+                let half_w_ta = 0.5 * w * out.v_tau_a;
+                let half_w_tb = 0.5 * w * out.v_tau_b;
+                for i in 0..pt_m {
+                    let li = ws.local_indices[i];
+                    let phi_i = ws.vals[i];
+                    let za_i = ws.za_vec[i];
+                    let zb_i = ws.zb_vec[i];
+                    let grad_i = ws.active[i].grad;
+                    let sub_va_row = &mut ws.va_sub[li * m..(li + 1) * m];
+                    let sub_vb_row = &mut ws.vb_sub[li * m..(li + 1) * m];
+                    for j in 0..=i {
+                        let lj = ws.local_indices[j];
+                        let phi_j = ws.vals[j];
+                        let gg = dot3(grad_i, ws.active[j].grad);
+                        sub_va_row[lj] += za_i * phi_j + phi_i * ws.za_vec[j] + half_w_ta * gg;
+                        sub_vb_row[lj] += zb_i * phi_j + phi_i * ws.zb_vec[j] + half_w_tb * gg;
+                    }
+                }
+            } else {
+                for i in 0..pt_m {
+                    let li = ws.local_indices[i];
+                    let phi_i = ws.vals[i];
+                    let za_i = ws.za_vec[i];
+                    let zb_i = ws.zb_vec[i];
+                    let sub_va_row = &mut ws.va_sub[li * m..(li + 1) * m];
+                    let sub_vb_row = &mut ws.vb_sub[li * m..(li + 1) * m];
+                    for j in 0..=i {
+                        let lj = ws.local_indices[j];
+                        let phi_j = ws.vals[j];
+                        sub_va_row[lj] += za_i * phi_j + phi_i * ws.za_vec[j];
+                        sub_vb_row[lj] += zb_i * phi_j + phi_i * ws.zb_vec[j];
+                    }
                 }
             }
         }
@@ -2172,71 +2480,147 @@ impl UksVxcEngine {
         pb: &Matrix2D,
     ) -> (f64, Matrix2D, Matrix2D) {
         let n = self.n_ao;
+        let is_mgga = func.is_meta_gga();
         if let Some(ref gpu_state) = self.gpu {
             let mut rg_a = gpu_state.rho_grad.lock().unwrap();
             let mut rg_b = self.rg_b.lock().unwrap();
             let mut wv_a = gpu_state.wv.lock().unwrap();
             let mut wv_b = self.wv_b.lock().unwrap();
-            if gpu_state.grid.eval_rho_grad(&pa.data, &mut rg_a)
-                && gpu_state.grid.eval_rho_grad(&pb.data, &mut rg_b)
-            {
+            let n_pts = gpu_state.weights.len();
+            let mut tau_a = if is_mgga { vec![0.0f64; n_pts] } else { Vec::new() };
+            let mut tau_b = if is_mgga { vec![0.0f64; n_pts] } else { Vec::new() };
+            let rho_ok = if is_mgga {
+                gpu_state.grid.eval_rho_grad_tau(&pa.data, &mut rg_a, &mut tau_a)
+                    && gpu_state.grid.eval_rho_grad_tau(&pb.data, &mut rg_b, &mut tau_b)
+            } else {
+                gpu_state.grid.eval_rho_grad(&pa.data, &mut rg_a)
+                    && gpu_state.grid.eval_rho_grad(&pb.data, &mut rg_b)
+            };
+            if rho_ok {
                 self.gpu_kernel_invocations.fetch_add(2, Ordering::Relaxed);
-                let n_pts = gpu_state.weights.len();
                 wv_a.fill(0.0);
                 wv_b.fill(0.0);
+                let mut wvt_a = if is_mgga { vec![0.0f64; n_pts] } else { Vec::new() };
+                let mut wvt_b = if is_mgga { vec![0.0f64; n_pts] } else { Vec::new() };
                 let workers = rayon::current_num_threads().max(1);
                 let pt_chunk = n_pts.div_ceil(workers).max(1024);
-                let e_xc: f64 = wv_a
-                    .par_chunks_mut(pt_chunk * 4)
-                    .zip(wv_b.par_chunks_mut(pt_chunk * 4))
-                    .zip(rg_a.par_chunks(pt_chunk * 4))
-                    .zip(rg_b.par_chunks(pt_chunk * 4))
-                    .zip(gpu_state.weights.par_chunks(pt_chunk))
-                    .map(|((((wa_ch, wb_ch), ra_ch), rb_ch), w_ch)| {
-                        let mut e_loc = 0.0f64;
-                        let mut e_comp = 0.0f64;
-                        for g in 0..w_ch.len() {
-                            let o = g * 4;
-                            let ra = ra_ch[o].max(0.0);
-                            let rb = rb_ch[o].max(0.0);
-                            if ra + rb < DENSITY_SCREEN {
-                                continue;
+                let e_xc: f64 = if is_mgga {
+                    wv_a.par_chunks_mut(pt_chunk * 4)
+                        .zip(wv_b.par_chunks_mut(pt_chunk * 4))
+                        .zip(wvt_a.par_chunks_mut(pt_chunk))
+                        .zip(wvt_b.par_chunks_mut(pt_chunk))
+                        .zip(rg_a.par_chunks(pt_chunk * 4))
+                        .zip(rg_b.par_chunks(pt_chunk * 4))
+                        .zip(tau_a.par_chunks(pt_chunk))
+                        .zip(tau_b.par_chunks(pt_chunk))
+                        .zip(gpu_state.weights.par_chunks(pt_chunk))
+                        .map(|((((((((wa_ch, wb_ch), wta_ch), wtb_ch), ra_ch), rb_ch), ta_ch), tb_ch), w_ch)| {
+                            let mut e_loc = 0.0f64;
+                            let mut e_comp = 0.0f64;
+                            for g in 0..w_ch.len() {
+                                let o = g * 4;
+                                let ra = ra_ch[o].max(0.0);
+                                let rb = rb_ch[o].max(0.0);
+                                if ra + rb < DENSITY_SCREEN {
+                                    continue;
+                                }
+                                let w = w_ch[g];
+                                let gax = ra_ch[o + 1];
+                                let gay = ra_ch[o + 2];
+                                let gaz = ra_ch[o + 3];
+                                let gbx = rb_ch[o + 1];
+                                let gby = rb_ch[o + 2];
+                                let gbz = rb_ch[o + 3];
+                                let gaa = gax * gax + gay * gay + gaz * gaz;
+                                let gab = gax * gbx + gay * gby + gaz * gbz;
+                                let gbb = gbx * gbx + gby * gby + gbz * gbz;
+                                let out = eval_mgga_spin_derivs1(
+                                    func,
+                                    ra,
+                                    rb,
+                                    gaa,
+                                    gab,
+                                    gbb,
+                                    ta_ch[g].max(0.0),
+                                    tb_ch[g].max(0.0),
+                                );
+
+                                let term = w * out.f_xc - e_comp;
+                                let next = e_loc + term;
+                                e_comp = (next - e_loc) - term;
+                                e_loc = next;
+
+                                wa_ch[o] = 0.5 * w * out.v_rho_a;
+                                wb_ch[o] = 0.5 * w * out.v_rho_b;
+                                wa_ch[o + 1] = w * (2.0 * out.v_gamma_aa * gax + out.v_gamma_ab * gbx);
+                                wa_ch[o + 2] = w * (2.0 * out.v_gamma_aa * gay + out.v_gamma_ab * gby);
+                                wa_ch[o + 3] = w * (2.0 * out.v_gamma_aa * gaz + out.v_gamma_ab * gbz);
+                                wb_ch[o + 1] = w * (2.0 * out.v_gamma_bb * gbx + out.v_gamma_ab * gax);
+                                wb_ch[o + 2] = w * (2.0 * out.v_gamma_bb * gby + out.v_gamma_ab * gay);
+                                wb_ch[o + 3] = w * (2.0 * out.v_gamma_bb * gbz + out.v_gamma_ab * gaz);
+                                wta_ch[g] = 0.5 * w * out.v_tau_a;
+                                wtb_ch[g] = 0.5 * w * out.v_tau_b;
                             }
-                            let w = w_ch[g];
-                            let gax = ra_ch[o + 1];
-                            let gay = ra_ch[o + 2];
-                            let gaz = ra_ch[o + 3];
-                            let gbx = rb_ch[o + 1];
-                            let gby = rb_ch[o + 2];
-                            let gbz = rb_ch[o + 3];
-                            let gaa = gax * gax + gay * gay + gaz * gaz;
-                            let gab = gax * gbx + gay * gby + gaz * gbz;
-                            let gbb = gbx * gbx + gby * gby + gbz * gbz;
-                            let out = eval_xc_spin(func, ra, rb, gaa, gab, gbb);
+                            e_loc
+                        })
+                        .sum()
+                } else {
+                    wv_a.par_chunks_mut(pt_chunk * 4)
+                        .zip(wv_b.par_chunks_mut(pt_chunk * 4))
+                        .zip(rg_a.par_chunks(pt_chunk * 4))
+                        .zip(rg_b.par_chunks(pt_chunk * 4))
+                        .zip(gpu_state.weights.par_chunks(pt_chunk))
+                        .map(|((((wa_ch, wb_ch), ra_ch), rb_ch), w_ch)| {
+                            let mut e_loc = 0.0f64;
+                            let mut e_comp = 0.0f64;
+                            for g in 0..w_ch.len() {
+                                let o = g * 4;
+                                let ra = ra_ch[o].max(0.0);
+                                let rb = rb_ch[o].max(0.0);
+                                if ra + rb < DENSITY_SCREEN {
+                                    continue;
+                                }
+                                let w = w_ch[g];
+                                let gax = ra_ch[o + 1];
+                                let gay = ra_ch[o + 2];
+                                let gaz = ra_ch[o + 3];
+                                let gbx = rb_ch[o + 1];
+                                let gby = rb_ch[o + 2];
+                                let gbz = rb_ch[o + 3];
+                                let gaa = gax * gax + gay * gay + gaz * gaz;
+                                let gab = gax * gbx + gay * gby + gaz * gbz;
+                                let gbb = gbx * gbx + gby * gby + gbz * gbz;
+                                let out = eval_xc_spin(func, ra, rb, gaa, gab, gbb);
 
-                            let term = w * out.f_xc - e_comp;
-                            let next = e_loc + term;
-                            e_comp = (next - e_loc) - term;
-                            e_loc = next;
+                                let term = w * out.f_xc - e_comp;
+                                let next = e_loc + term;
+                                e_comp = (next - e_loc) - term;
+                                e_loc = next;
 
-                            wa_ch[o] = 0.5 * w * out.v_rho_a;
-                            wb_ch[o] = 0.5 * w * out.v_rho_b;
-                            wa_ch[o + 1] = w * (2.0 * out.v_gamma_aa * gax + out.v_gamma_ab * gbx);
-                            wa_ch[o + 2] = w * (2.0 * out.v_gamma_aa * gay + out.v_gamma_ab * gby);
-                            wa_ch[o + 3] = w * (2.0 * out.v_gamma_aa * gaz + out.v_gamma_ab * gbz);
-                            wb_ch[o + 1] = w * (2.0 * out.v_gamma_bb * gbx + out.v_gamma_ab * gax);
-                            wb_ch[o + 2] = w * (2.0 * out.v_gamma_bb * gby + out.v_gamma_ab * gay);
-                            wb_ch[o + 3] = w * (2.0 * out.v_gamma_bb * gbz + out.v_gamma_ab * gaz);
-                        }
-                        e_loc
-                    })
-                    .sum();
+                                wa_ch[o] = 0.5 * w * out.v_rho_a;
+                                wb_ch[o] = 0.5 * w * out.v_rho_b;
+                                wa_ch[o + 1] = w * (2.0 * out.v_gamma_aa * gax + out.v_gamma_ab * gbx);
+                                wa_ch[o + 2] = w * (2.0 * out.v_gamma_aa * gay + out.v_gamma_ab * gby);
+                                wa_ch[o + 3] = w * (2.0 * out.v_gamma_aa * gaz + out.v_gamma_ab * gbz);
+                                wb_ch[o + 1] = w * (2.0 * out.v_gamma_bb * gbx + out.v_gamma_ab * gax);
+                                wb_ch[o + 2] = w * (2.0 * out.v_gamma_bb * gby + out.v_gamma_ab * gay);
+                                wb_ch[o + 3] = w * (2.0 * out.v_gamma_bb * gbz + out.v_gamma_ab * gaz);
+                            }
+                            e_loc
+                        })
+                        .sum()
+                };
 
                 let mut va_lower = vec![0.0f64; n * n];
                 let mut vb_lower = vec![0.0f64; n * n];
-                if gpu_state.grid.accumulate_vxc(&wv_a, &mut va_lower)
-                    && gpu_state.grid.accumulate_vxc(&wv_b, &mut vb_lower)
-                {
+                let acc_ok = if is_mgga {
+                    gpu_state.grid.accumulate_vxc_tau(&wv_a, &wvt_a, &mut va_lower)
+                        && gpu_state.grid.accumulate_vxc_tau(&wv_b, &wvt_b, &mut vb_lower)
+                } else {
+                    gpu_state.grid.accumulate_vxc(&wv_a, &mut va_lower)
+                        && gpu_state.grid.accumulate_vxc(&wv_b, &mut vb_lower)
+                };
+                if acc_ok {
                     self.gpu_kernel_invocations.fetch_add(2, Ordering::Relaxed);
                     let mut va = Matrix2D {
                         rows: n,
@@ -2516,16 +2900,53 @@ fn accumulate_xc_grad_batch_blas3<'a>(
         }
     }
 
+    let is_mgga = func.is_meta_gga();
+    let mut tau_a = [0.0f64; BATCH_SIZE];
+    let mut tau_b = [0.0f64; BATCH_SIZE];
+    if is_mgga {
+        for r in 0..m {
+            let a_off = r * stride4;
+            let gx_r = &ws.ao_4b[a_off + b..a_off + 2 * b];
+            let gy_r = &ws.ao_4b[a_off + 2 * b..a_off + 3 * b];
+            let gz_r = &ws.ao_4b[a_off + 3 * b..a_off + 4 * b];
+            let gpax_r = &ws.ta_4b[a_off + b..a_off + 2 * b];
+            let gpay_r = &ws.ta_4b[a_off + 2 * b..a_off + 3 * b];
+            let gpaz_r = &ws.ta_4b[a_off + 3 * b..a_off + 4 * b];
+            for g in 0..b {
+                tau_a[g] += 0.5 * (gx_r[g] * gpax_r[g] + gy_r[g] * gpay_r[g] + gz_r[g] * gpaz_r[g]);
+            }
+        }
+        if is_closed_shell {
+            tau_b = tau_a;
+        } else {
+            for r in 0..m {
+                let a_off = r * stride4;
+                let gx_r = &ws.ao_4b[a_off + b..a_off + 2 * b];
+                let gy_r = &ws.ao_4b[a_off + 2 * b..a_off + 3 * b];
+                let gz_r = &ws.ao_4b[a_off + 3 * b..a_off + 4 * b];
+                let gpbx_r = &ws.tb_4b[a_off + b..a_off + 2 * b];
+                let gpby_r = &ws.tb_4b[a_off + 2 * b..a_off + 3 * b];
+                let gpbz_r = &ws.tb_4b[a_off + 3 * b..a_off + 4 * b];
+                for g in 0..b {
+                    tau_b[g] +=
+                        0.5 * (gx_r[g] * gpbx_r[g] + gy_r[g] * gpby_r[g] + gz_r[g] * gpbz_r[g]);
+                }
+            }
+        }
+    }
+
     let mut active_pt = [false; BATCH_SIZE];
     let mut f_xc_pts = [0.0f64; BATCH_SIZE];
     let mut w_vra = [0.0f64; BATCH_SIZE];
     let mut w_uax = [0.0f64; BATCH_SIZE];
     let mut w_uay = [0.0f64; BATCH_SIZE];
     let mut w_uaz = [0.0f64; BATCH_SIZE];
+    let mut w_vtau_a = [0.0f64; BATCH_SIZE];
     let mut w_vrb = [0.0f64; BATCH_SIZE];
     let mut w_ubx = [0.0f64; BATCH_SIZE];
     let mut w_uby = [0.0f64; BATCH_SIZE];
     let mut w_ubz = [0.0f64; BATCH_SIZE];
+    let mut w_vtau_b = [0.0f64; BATCH_SIZE];
 
     let mut any_weight = false;
     let mut any_active = false;
@@ -2540,7 +2961,24 @@ fn accumulate_xc_grad_batch_blas3<'a>(
         let gaa = gax[g] * gax[g] + gay[g] * gay[g] + gaz[g] * gaz[g];
         let gab = gax[g] * gbx[g] + gay[g] * gby[g] + gaz[g] * gbz[g];
         let gbb = gbx[g] * gbx[g] + gby[g] * gby[g] + gbz[g] * gbz[g];
-        let out = eval_xc_spin(func, ra, rb, gaa, gab, gbb);
+        let out = if is_mgga {
+            if is_closed_shell {
+                eval_mgga_rks_derivs1(func, ra, gaa, tau_a[g].max(0.0))
+            } else {
+                eval_mgga_spin_derivs1(
+                    func,
+                    ra,
+                    rb,
+                    gaa,
+                    gab,
+                    gbb,
+                    tau_a[g].max(0.0),
+                    tau_b[g].max(0.0),
+                )
+            }
+        } else {
+            eval_xc_spin(func, ra, rb, gaa, gab, gbb)
+        };
         f_xc_pts[g] = out.f_xc;
 
         let w = ws.weights[g];
@@ -2553,6 +2991,7 @@ fn accumulate_xc_grad_batch_blas3<'a>(
                 w_uax[g] = c * ua_fac * gax[g];
                 w_uay[g] = c * ua_fac * gay[g];
                 w_uaz[g] = c * ua_fac * gaz[g];
+                w_vtau_a[g] = if is_mgga { -2.0 * w * out.v_tau_a } else { 0.0 };
             } else {
                 let c = -2.0 * w;
                 let ua_x = 2.0 * out.v_gamma_aa * gax[g] + out.v_gamma_ab * gbx[g];
@@ -2565,10 +3004,12 @@ fn accumulate_xc_grad_batch_blas3<'a>(
                 w_uax[g] = c * ua_x;
                 w_uay[g] = c * ua_y;
                 w_uaz[g] = c * ua_z;
+                w_vtau_a[g] = if is_mgga { -w * out.v_tau_a } else { 0.0 };
                 w_vrb[g] = c * out.v_rho_b;
                 w_ubx[g] = c * ub_x;
                 w_uby[g] = c * ub_y;
                 w_ubz[g] = c * ub_z;
+                w_vtau_b[g] = if is_mgga { -w * out.v_tau_b } else { 0.0 };
             }
         }
     }
@@ -2609,15 +3050,31 @@ fn accumulate_xc_grad_batch_blas3<'a>(
                     let gx = gx_r[g];
                     let gy = gy_r[g];
                     let gz = gz_r[g];
+                    let hxx = hxx_r[g];
+                    let hxy = hxy_r[g];
+                    let hxz = hxz_r[g];
+                    let hyy = hyy_r[g];
+                    let hyz = hyz_r[g];
+                    let hzz = hzz_r[g];
                     let sa = sa_r[g];
                     let vr = w_vra[g];
                     let ux = w_uax[g];
                     let uy = w_uay[g];
                     let uz = w_uaz[g];
-                    let u_gpa = ux * gpax_r[g] + uy * gpay_r[g] + uz * gpaz_r[g];
-                    let fx = (vr * gx + ux * hxx_r[g] + uy * hxy_r[g] + uz * hxz_r[g]) * sa + gx * u_gpa;
-                    let fy = (vr * gy + ux * hxy_r[g] + uy * hyy_r[g] + uz * hyz_r[g]) * sa + gy * u_gpa;
-                    let fz = (vr * gz + ux * hxz_r[g] + uy * hyz_r[g] + uz * hzz_r[g]) * sa + gz * u_gpa;
+                    let gpax = gpax_r[g];
+                    let gpay = gpay_r[g];
+                    let gpaz = gpaz_r[g];
+                    let u_gpa = ux * gpax + uy * gpay + uz * gpaz;
+                    let vta = w_vtau_a[g];
+                    let fx = (vr * gx + ux * hxx + uy * hxy + uz * hxz) * sa
+                        + gx * u_gpa
+                        + vta * (hxx * gpax + hxy * gpay + hxz * gpaz);
+                    let fy = (vr * gy + ux * hxy + uy * hyy + uz * hyz) * sa
+                        + gy * u_gpa
+                        + vta * (hxy * gpax + hyy * gpay + hyz * gpaz);
+                    let fz = (vr * gz + ux * hxz + uy * hyz + uz * hzz) * sa
+                        + gz * u_gpa
+                        + vta * (hxz * gpax + hyz * gpay + hzz * gpaz);
                     fx_row += fx;
                     fy_row += fy;
                     fz_row += fz;
@@ -2650,20 +3107,34 @@ fn accumulate_xc_grad_batch_blas3<'a>(
                     let ubx = w_ubx[g];
                     let uby = w_uby[g];
                     let ubz = w_ubz[g];
-                    let ua_gpa = uax * gpax_r[g] + uay * gpay_r[g] + uaz * gpaz_r[g];
-                    let ub_gpb = ubx * gpbx_r[g] + uby * gpby_r[g] + ubz * gpbz_r[g];
+                    let gpax = gpax_r[g];
+                    let gpay = gpay_r[g];
+                    let gpaz = gpaz_r[g];
+                    let gpbx = gpbx_r[g];
+                    let gpby = gpby_r[g];
+                    let gpbz = gpbz_r[g];
+                    let ua_gpa = uax * gpax + uay * gpay + uaz * gpaz;
+                    let ub_gpb = ubx * gpbx + uby * gpby + ubz * gpbz;
+                    let vta = w_vtau_a[g];
+                    let vtb = w_vtau_b[g];
                     let fx = (vra * gx + uax * hxx + uay * hxy + uaz * hxz) * sa
                         + gx * ua_gpa
                         + (vrb * gx + ubx * hxx + uby * hxy + ubz * hxz) * sb
-                        + gx * ub_gpb;
+                        + gx * ub_gpb
+                        + vta * (hxx * gpax + hxy * gpay + hxz * gpaz)
+                        + vtb * (hxx * gpbx + hxy * gpby + hxz * gpbz);
                     let fy = (vra * gy + uax * hxy + uay * hyy + uaz * hyz) * sa
                         + gy * ua_gpa
                         + (vrb * gy + ubx * hxy + uby * hyy + ubz * hyz) * sb
-                        + gy * ub_gpb;
+                        + gy * ub_gpb
+                        + vta * (hxy * gpax + hyy * gpay + hyz * gpaz)
+                        + vtb * (hxy * gpbx + hyy * gpby + hyz * gpbz);
                     let fz = (vra * gz + uax * hxz + uay * hyz + uaz * hzz) * sa
                         + gz * ua_gpa
                         + (vrb * gz + ubx * hxz + uby * hyz + ubz * hzz) * sb
-                        + gz * ub_gpb;
+                        + gz * ub_gpb
+                        + vta * (hxz * gpax + hyz * gpay + hzz * gpaz)
+                        + vtb * (hxz * gpbx + hyz * gpby + hzz * gpbz);
                     fx_row += fx;
                     fy_row += fy;
                     fz_row += fz;
@@ -2735,6 +3206,7 @@ fn xc_nuclear_gradient_cpu(
                     },
                     |(mut local_grad, mut batch_pts, mut ws, mut cand_shells),
                      (atom_idx, rad_start, rad_end)| {
+                        batch_pts.clear();
                         MolecularGrid::generate_task_points(
                             mol,
                             grid.level,
@@ -3011,29 +3483,173 @@ pub fn xc_nuclear_gradient_with_gpu(
         return (xc_nuclear_gradient_cpu(mol, basis, grid, func, pa, pb), 0, 1);
     };
 
+    let is_mgga = func.is_meta_gga();
     let n_pts = active_pts.len();
     let is_rks = pa.data == pb.data;
     let mut rg_a = vec![0.0f64; n_pts * 4];
-    if !gpu_grid.eval_rho_grad(&pa.data, &mut rg_a) {
+    let mut tau_a = if is_mgga { vec![0.0f64; n_pts] } else { Vec::new() };
+    let ok_a = if is_mgga {
+        gpu_grid.eval_rho_grad_tau(&pa.data, &mut rg_a, &mut tau_a)
+    } else {
+        gpu_grid.eval_rho_grad(&pa.data, &mut rg_a)
+    };
+    if !ok_a {
         return (xc_nuclear_gradient_cpu(mol, basis, grid, func, pa, pb), 0, 1);
     }
     let mut gpu_k = 1usize;
-    let rg_b_vec = if is_rks {
-        Vec::new()
+    let (rg_b_vec, tau_b_vec) = if is_rks {
+        (Vec::new(), Vec::new())
     } else {
         let mut rg_b = vec![0.0f64; n_pts * 4];
-        if !gpu_grid.eval_rho_grad(&pb.data, &mut rg_b) {
+        let mut tau_b = if is_mgga { vec![0.0f64; n_pts] } else { Vec::new() };
+        let ok_b = if is_mgga {
+            gpu_grid.eval_rho_grad_tau(&pb.data, &mut rg_b, &mut tau_b)
+        } else {
+            gpu_grid.eval_rho_grad(&pb.data, &mut rg_b)
+        };
+        if !ok_b {
             return (xc_nuclear_gradient_cpu(mol, basis, grid, func, pa, pb), 0, 1);
         }
         gpu_k += 1;
-        rg_b
+        (rg_b, tau_b)
     };
 
-    let mut wxc = vec![0.0f64; n_pts * 8];
+    let wxc_stride = if is_mgga { 10 } else { 8 };
+    let mut wxc = vec![0.0f64; n_pts * wxc_stride];
     let workers = rayon::current_num_threads().max(1);
     let pt_chunk = n_pts.div_ceil(workers).max(1024);
 
-    let grad_becke = if is_rks {
+    let grad_becke = if is_mgga {
+        if is_rks {
+            wxc.par_chunks_mut(pt_chunk * 10)
+                .zip(rg_a.par_chunks(pt_chunk * 4))
+                .zip(tau_a.par_chunks(pt_chunk))
+                .zip(active_pts.par_chunks(pt_chunk))
+                .map(|(((wxc_ch, ra_ch), ta_ch), pts_ch)| {
+                    let mut local_grad = vec![[0.0f64; 3]; n_atoms];
+                    for g in 0..pts_ch.len() {
+                        let o = g * 4;
+                        let ra = ra_ch[o].max(0.0);
+                        if 2.0 * ra < DENSITY_SCREEN {
+                            continue;
+                        }
+                        let ga = [ra_ch[o + 1], ra_ch[o + 2], ra_ch[o + 3]];
+                        let gaa = dot3(ga, ga);
+                        let out = eval_mgga_rks_derivs1(func, ra, gaa, ta_ch[g].max(0.0));
+                        let gp = pts_ch[g];
+                        let w = gp.weight;
+                        if w.abs() > 1e-24 {
+                            let u_fac = 2.0 * out.v_gamma_aa + out.v_gamma_ab;
+                            let wo = g * 10;
+                            wxc_ch[wo] = w * out.v_rho_a;
+                            wxc_ch[wo + 1] = w * u_fac * ga[0];
+                            wxc_ch[wo + 2] = w * u_fac * ga[1];
+                            wxc_ch[wo + 3] = w * u_fac * ga[2];
+                            wxc_ch[wo + 4] = 0.5 * w * out.v_tau_a;
+                            wxc_ch[wo + 5] = w * out.v_rho_a;
+                            wxc_ch[wo + 6] = wxc_ch[wo + 1];
+                            wxc_ch[wo + 7] = wxc_ch[wo + 2];
+                            wxc_ch[wo + 8] = wxc_ch[wo + 3];
+                            wxc_ch[wo + 9] = wxc_ch[wo + 4];
+                        }
+                        becke_weight_nuclear_gradient(
+                            mol,
+                            gp.host_atom,
+                            gp.coords,
+                            gp.raw_weight,
+                            &mut local_grad,
+                            out.f_xc,
+                        );
+                    }
+                    local_grad
+                })
+                .reduce(
+                    || vec![[0.0f64; 3]; n_atoms],
+                    |mut ga, gb| {
+                        for i in 0..n_atoms {
+                            for q in 0..3 {
+                                ga[i][q] += gb[i][q];
+                            }
+                        }
+                        ga
+                    },
+                )
+        } else {
+            wxc.par_chunks_mut(pt_chunk * 10)
+                .zip(rg_a.par_chunks(pt_chunk * 4))
+                .zip(rg_b_vec.par_chunks(pt_chunk * 4))
+                .zip(tau_a.par_chunks(pt_chunk))
+                .zip(tau_b_vec.par_chunks(pt_chunk))
+                .zip(active_pts.par_chunks(pt_chunk))
+                .map(|(((((wxc_ch, ra_ch), rb_ch), ta_ch), tb_ch), pts_ch)| {
+                    let mut local_grad = vec![[0.0f64; 3]; n_atoms];
+                    for g in 0..pts_ch.len() {
+                        let o = g * 4;
+                        let ra = ra_ch[o].max(0.0);
+                        let rb = rb_ch[o].max(0.0);
+                        if ra + rb < DENSITY_SCREEN {
+                            continue;
+                        }
+                        let ga = [ra_ch[o + 1], ra_ch[o + 2], ra_ch[o + 3]];
+                        let gb = [rb_ch[o + 1], rb_ch[o + 2], rb_ch[o + 3]];
+                        let gaa = dot3(ga, ga);
+                        let gab = dot3(ga, gb);
+                        let gbb = dot3(gb, gb);
+                        let out = eval_mgga_spin_derivs1(
+                            func,
+                            ra,
+                            rb,
+                            gaa,
+                            gab,
+                            gbb,
+                            ta_ch[g].max(0.0),
+                            tb_ch[g].max(0.0),
+                        );
+                        let gp = pts_ch[g];
+                        let w = gp.weight;
+                        if w.abs() > 1e-24 {
+                            let ua0 = 2.0 * out.v_gamma_aa * ga[0] + out.v_gamma_ab * gb[0];
+                            let ua1 = 2.0 * out.v_gamma_aa * ga[1] + out.v_gamma_ab * gb[1];
+                            let ua2 = 2.0 * out.v_gamma_aa * ga[2] + out.v_gamma_ab * gb[2];
+                            let ub0 = 2.0 * out.v_gamma_bb * gb[0] + out.v_gamma_ab * ga[0];
+                            let ub1 = 2.0 * out.v_gamma_bb * gb[1] + out.v_gamma_ab * ga[1];
+                            let ub2 = 2.0 * out.v_gamma_bb * gb[2] + out.v_gamma_ab * ga[2];
+                            let wo = g * 10;
+                            wxc_ch[wo] = w * out.v_rho_a;
+                            wxc_ch[wo + 1] = w * ua0;
+                            wxc_ch[wo + 2] = w * ua1;
+                            wxc_ch[wo + 3] = w * ua2;
+                            wxc_ch[wo + 4] = 0.5 * w * out.v_tau_a;
+                            wxc_ch[wo + 5] = w * out.v_rho_b;
+                            wxc_ch[wo + 6] = w * ub0;
+                            wxc_ch[wo + 7] = w * ub1;
+                            wxc_ch[wo + 8] = w * ub2;
+                            wxc_ch[wo + 9] = 0.5 * w * out.v_tau_b;
+                        }
+                        becke_weight_nuclear_gradient(
+                            mol,
+                            gp.host_atom,
+                            gp.coords,
+                            gp.raw_weight,
+                            &mut local_grad,
+                            out.f_xc,
+                        );
+                    }
+                    local_grad
+                })
+                .reduce(
+                    || vec![[0.0f64; 3]; n_atoms],
+                    |mut ga, gb| {
+                        for i in 0..n_atoms {
+                            for q in 0..3 {
+                                ga[i][q] += gb[i][q];
+                            }
+                        }
+                        ga
+                    },
+                )
+        }
+    } else if is_rks {
         wxc.par_chunks_mut(pt_chunk * 8)
             .zip(rg_a.par_chunks(pt_chunk * 4))
             .zip(active_pts.par_chunks(pt_chunk))
@@ -3153,7 +3769,12 @@ pub fn xc_nuclear_gradient_with_gpu(
     };
 
     let mut grad_ao_flat = vec![0.0f64; n_atoms * 3];
-    if !gpu_grid.eval_grad_force(&pa.data, &pb.data, is_rks, &wxc, &mut grad_ao_flat) {
+    let force_ok = if is_mgga {
+        gpu_grid.eval_grad_force_mgga(&pa.data, &pb.data, is_rks, &wxc, &mut grad_ao_flat)
+    } else {
+        gpu_grid.eval_grad_force(&pa.data, &pb.data, is_rks, &wxc, &mut grad_ao_flat)
+    };
+    if !force_ok {
         return (xc_nuclear_gradient_cpu(mol, basis, grid, func, pa, pb), 0, 1);
     }
     gpu_k += 1;
@@ -3226,9 +3847,17 @@ mod tests {
         let n = basis.n_ao;
 
         let p_tot = make_positive_density(n, 1);
-        let eps = 1e-6;
+        let eps = 5e-6;
 
-        for func in [XcFunctional::Svwn5, XcFunctional::Pbe, XcFunctional::B3lyp] {
+        for func in [
+            XcFunctional::Svwn5,
+            XcFunctional::Pbe,
+            XcFunctional::B3lyp,
+            XcFunctional::R2scan,
+            XcFunctional::M062x,
+            XcFunctional::Tpss,
+            XcFunctional::Tpssh,
+        ] {
             let (_exc, vxc) = evaluate_vxc_rks(&basis, &grid, func, &p_tot);
 
             // Check symmetry and exact partial derivative wrt P^t on representative (mu, nu) pairs
@@ -3239,12 +3868,18 @@ mod tests {
                 );
                 let mut p_p = p_tot.clone();
                 let mut p_m = p_tot.clone();
+                let mut p_p2 = p_tot.clone();
+                let mut p_m2 = p_tot.clone();
                 if mu == nu {
                     p_p.set(mu, mu, p_tot.get(mu, mu) + eps);
                     p_m.set(mu, mu, p_tot.get(mu, mu) - eps);
+                    p_p2.set(mu, mu, p_tot.get(mu, mu) + 2.0 * eps);
+                    p_m2.set(mu, mu, p_tot.get(mu, mu) - 2.0 * eps);
                     let (ep, _) = evaluate_vxc_rks(&basis, &grid, func, &p_p);
                     let (em, _) = evaluate_vxc_rks(&basis, &grid, func, &p_m);
-                    let fd = (ep - em) / (2.0 * eps);
+                    let (ep2, _) = evaluate_vxc_rks(&basis, &grid, func, &p_p2);
+                    let (em2, _) = evaluate_vxc_rks(&basis, &grid, func, &p_m2);
+                    let fd = (8.0 * (ep - em) - (ep2 - em2)) / (12.0 * eps);
                     assert!(
                         (vxc.get(mu, mu) - fd).abs() < 1e-9,
                         "{func:?} RKS diag ({mu},{mu}): ana={} fd={fd}",
@@ -3255,10 +3890,16 @@ mod tests {
                     p_p.set(nu, mu, p_tot.get(nu, mu) + eps);
                     p_m.set(mu, nu, p_tot.get(mu, nu) - eps);
                     p_m.set(nu, mu, p_tot.get(nu, mu) - eps);
+                    p_p2.set(mu, nu, p_tot.get(mu, nu) + 2.0 * eps);
+                    p_p2.set(nu, mu, p_tot.get(nu, mu) + 2.0 * eps);
+                    p_m2.set(mu, nu, p_tot.get(mu, nu) - 2.0 * eps);
+                    p_m2.set(nu, mu, p_tot.get(nu, mu) - 2.0 * eps);
                     let (ep, _) = evaluate_vxc_rks(&basis, &grid, func, &p_p);
                     let (em, _) = evaluate_vxc_rks(&basis, &grid, func, &p_m);
+                    let (ep2, _) = evaluate_vxc_rks(&basis, &grid, func, &p_p2);
+                    let (em2, _) = evaluate_vxc_rks(&basis, &grid, func, &p_m2);
                     // Perturbing both (mu,nu) and (nu,mu) by +eps changes E_xc by 2 * V_xc[mu,nu] * eps!
-                    let fd = (ep - em) / (4.0 * eps);
+                    let fd = (8.0 * (ep - em) - (ep2 - em2)) / (24.0 * eps);
                     assert!(
                         (vxc.get(mu, nu) - fd).abs() < 1e-9,
                         "{func:?} RKS off-diag ({mu},{nu}): ana={} fd={fd}",
@@ -3284,33 +3925,59 @@ mod tests {
         // Open-shell UKS asymmetric spin check (`pa != pb`)
         let pa = make_positive_density(n, 2);
         let pb = make_positive_density(n, 5);
-        for func in [XcFunctional::Blyp, XcFunctional::B3lyp, XcFunctional::Pbe0] {
+        for func in [
+            XcFunctional::Blyp,
+            XcFunctional::B3lyp,
+            XcFunctional::Pbe0,
+            XcFunctional::R2scan,
+            XcFunctional::M062x,
+            XcFunctional::Tpss,
+            XcFunctional::Tpssh,
+        ] {
             let (_, va, vb) = evaluate_vxc_uks(&basis, &grid, func, &pa, &pb);
             for &(mu, nu) in &[(1, 1), (1, 6), (4, 10), (9, 15)] {
                 let mut pa_p = pa.clone();
                 let mut pa_m = pa.clone();
+                let mut pa_p2 = pa.clone();
+                let mut pa_m2 = pa.clone();
                 let mut pb_p = pb.clone();
                 let mut pb_m = pb.clone();
+                let mut pb_p2 = pb.clone();
+                let mut pb_m2 = pb.clone();
                 let denom = if mu == nu {
                     pa_p.set(mu, mu, pa.get(mu, mu) + eps);
                     pa_m.set(mu, mu, pa.get(mu, mu) - eps);
+                    pa_p2.set(mu, mu, pa.get(mu, mu) + 2.0 * eps);
+                    pa_m2.set(mu, mu, pa.get(mu, mu) - 2.0 * eps);
                     pb_p.set(mu, mu, pb.get(mu, mu) + eps);
                     pb_m.set(mu, mu, pb.get(mu, mu) - eps);
-                    2.0 * eps
+                    pb_p2.set(mu, mu, pb.get(mu, mu) + 2.0 * eps);
+                    pb_m2.set(mu, mu, pb.get(mu, mu) - 2.0 * eps);
+                    12.0 * eps
                 } else {
                     pa_p.set(mu, nu, pa.get(mu, nu) + eps);
                     pa_p.set(nu, mu, pa.get(nu, mu) + eps);
                     pa_m.set(mu, nu, pa.get(mu, nu) - eps);
                     pa_m.set(nu, mu, pa.get(nu, mu) - eps);
+                    pa_p2.set(mu, nu, pa.get(mu, nu) + 2.0 * eps);
+                    pa_p2.set(nu, mu, pa.get(nu, mu) + 2.0 * eps);
+                    pa_m2.set(mu, nu, pa.get(mu, nu) - 2.0 * eps);
+                    pa_m2.set(nu, mu, pa.get(nu, mu) - 2.0 * eps);
                     pb_p.set(mu, nu, pb.get(mu, nu) + eps);
                     pb_p.set(nu, mu, pb.get(nu, mu) + eps);
                     pb_m.set(mu, nu, pb.get(mu, nu) - eps);
                     pb_m.set(nu, mu, pb.get(nu, mu) - eps);
-                    4.0 * eps
+                    pb_p2.set(mu, nu, pb.get(mu, nu) + 2.0 * eps);
+                    pb_p2.set(nu, mu, pb.get(nu, mu) + 2.0 * eps);
+                    pb_m2.set(mu, nu, pb.get(mu, nu) - 2.0 * eps);
+                    pb_m2.set(nu, mu, pb.get(nu, mu) - 2.0 * eps);
+                    24.0 * eps
                 };
                 let (epa, _, _) = evaluate_vxc_uks(&basis, &grid, func, &pa_p, &pb);
                 let (ema, _, _) = evaluate_vxc_uks(&basis, &grid, func, &pa_m, &pb);
-                let fda = (epa - ema) / denom;
+                let (ep2a, _, _) = evaluate_vxc_uks(&basis, &grid, func, &pa_p2, &pb);
+                let (em2a, _, _) = evaluate_vxc_uks(&basis, &grid, func, &pa_m2, &pb);
+                let fda = (8.0 * (epa - ema) - (ep2a - em2a)) / denom;
                 assert!(
                     (va.get(mu, nu) - fda).abs() < 1e-9,
                     "{func:?} UKS alpha ({mu},{nu}): ana={} fd={fda}",
@@ -3319,7 +3986,9 @@ mod tests {
 
                 let (epb, _, _) = evaluate_vxc_uks(&basis, &grid, func, &pa, &pb_p);
                 let (emb, _, _) = evaluate_vxc_uks(&basis, &grid, func, &pa, &pb_m);
-                let fdb = (epb - emb) / denom;
+                let (ep2b, _, _) = evaluate_vxc_uks(&basis, &grid, func, &pa, &pb_p2);
+                let (em2b, _, _) = evaluate_vxc_uks(&basis, &grid, func, &pa, &pb_m2);
+                let fdb = (8.0 * (epb - emb) - (ep2b - em2b)) / denom;
                 assert!(
                     (vb.get(mu, nu) - fdb).abs() < 1e-9,
                     "{func:?} UKS beta ({mu},{nu}): ana={} fd={fdb}",
@@ -3340,7 +4009,15 @@ mod tests {
         let pb = make_positive_density(n, 8);
         let h_bohr = 1e-5;
 
-        for func in [XcFunctional::Svwn5, XcFunctional::Pbe, XcFunctional::B3lyp] {
+        for func in [
+            XcFunctional::Svwn5,
+            XcFunctional::Pbe,
+            XcFunctional::B3lyp,
+            XcFunctional::R2scan,
+            XcFunctional::M062x,
+            XcFunctional::Tpss,
+            XcFunctional::Tpssh,
+        ] {
             let ana = xc_nuclear_gradient(&mol, &basis, &grid, func, &pa, &pb);
 
             // Translational invariance check: sum_A dE_xc/dR_A == 0!
@@ -3399,7 +4076,21 @@ mod tests {
         let pa = make_positive_density(n, 3);
         let pb = make_positive_density(n, 8);
 
-        for func in [XcFunctional::Svwn5, XcFunctional::Blyp, XcFunctional::Pbe, XcFunctional::B3lyp, XcFunctional::B3lyp5, XcFunctional::Pbe0, XcFunctional::CamB3lyp, XcFunctional::Wb97x, XcFunctional::Wb97xd] {
+        for func in [
+            XcFunctional::Svwn5,
+            XcFunctional::Blyp,
+            XcFunctional::Pbe,
+            XcFunctional::B3lyp,
+            XcFunctional::B3lyp5,
+            XcFunctional::Pbe0,
+            XcFunctional::CamB3lyp,
+            XcFunctional::Wb97x,
+            XcFunctional::Wb97xd,
+            XcFunctional::R2scan,
+            XcFunctional::M062x,
+            XcFunctional::Tpss,
+            XcFunctional::Tpssh,
+        ] {
             let (e_m, v_m) = evaluate_vxc_rks(&basis, &grid_mat, func, &p_tot);
             let (e_s, v_s) = evaluate_vxc_rks(&basis, &grid_stream, func, &p_tot);
             assert!(
@@ -3450,7 +4141,21 @@ mod tests {
         assert!(gpu_eng.gpu.is_some(), "GPU Vxc engine should initialize on CUDA device");
         let cpu_eng = RksVxcEngine::new_with_gpu(&basis, &grid, false);
 
-        for func in [XcFunctional::Svwn5, XcFunctional::Blyp, XcFunctional::Pbe, XcFunctional::B3lyp, XcFunctional::B3lyp5, XcFunctional::Pbe0, XcFunctional::CamB3lyp, XcFunctional::Wb97x, XcFunctional::Wb97xd] {
+        for func in [
+            XcFunctional::Svwn5,
+            XcFunctional::Blyp,
+            XcFunctional::Pbe,
+            XcFunctional::B3lyp,
+            XcFunctional::B3lyp5,
+            XcFunctional::Pbe0,
+            XcFunctional::CamB3lyp,
+            XcFunctional::Wb97x,
+            XcFunctional::Wb97xd,
+            XcFunctional::R2scan,
+            XcFunctional::M062x,
+            XcFunctional::Tpss,
+            XcFunctional::Tpssh,
+        ] {
             let (e_ref, v_ref) = evaluate_vxc_rks(&basis, &grid, func, &p_tot);
             let (e_cpu, v_cpu) = cpu_eng.evaluate(&basis, &grid, func, &p_tot);
             let (e_gpu, v_gpu) = gpu_eng.evaluate(&basis, &grid, func, &p_tot);
@@ -3498,7 +4203,16 @@ mod tests {
         let gpu_eng = UksVxcEngine::new_with_gpu(&basis, &grid, true);
         assert!(gpu_eng.gpu.is_some(), "GPU UKS Vxc engine should initialize on CUDA device");
 
-        for func in [XcFunctional::Svwn5, XcFunctional::Pbe, XcFunctional::B3lyp, XcFunctional::CamB3lyp] {
+        for func in [
+            XcFunctional::Svwn5,
+            XcFunctional::Pbe,
+            XcFunctional::B3lyp,
+            XcFunctional::CamB3lyp,
+            XcFunctional::R2scan,
+            XcFunctional::M062x,
+            XcFunctional::Tpss,
+            XcFunctional::Tpssh,
+        ] {
             let (e_ref, va_ref, vb_ref) = evaluate_vxc_uks(&basis, &grid, func, &pa, &pb);
             let (e_gpu, va_gpu, vb_gpu) = gpu_eng.evaluate(&basis, &grid, func, &pa, &pb);
             assert!(
@@ -3528,7 +4242,15 @@ mod tests {
         let pb = make_positive_density(n, 9);
 
         if calchem_cuda::is_cuda_available() {
-            for func in [XcFunctional::Svwn5, XcFunctional::Pbe, XcFunctional::B3lyp] {
+            for func in [
+                XcFunctional::Svwn5,
+                XcFunctional::Pbe,
+                XcFunctional::B3lyp,
+                XcFunctional::R2scan,
+                XcFunctional::M062x,
+                XcFunctional::Tpss,
+                XcFunctional::Tpssh,
+            ] {
                 let g_cpu_rks = xc_nuclear_gradient(&mol, &basis, &grid, func, &pa, &pa);
                 let (g_gpu_rks, kr, fbr) =
                     xc_nuclear_gradient_with_gpu(&mol, &basis, &grid, func, &pa, &pa, true);
@@ -3719,6 +4441,8 @@ mod tests {
         let p_tot = make_positive_density(basis.n_ao, 5);
         let (e_ref, v_ref) = evaluate_vxc_rks(&basis, &grid, XcFunctional::B3lyp, &p_tot);
 
+        let (e_ref_mgga, v_ref_mgga) = evaluate_vxc_rks(&basis, &grid, XcFunctional::R2scan, &p_tot);
+
         let prev_cap = std::env::var("CALCHEM_MAX_AO_GRID_BYTES").ok();
         // 1) Pure streaming BLAS-3 (cap = 0)
         std::env::set_var("CALCHEM_MAX_AO_GRID_BYTES", "0");
@@ -3726,6 +4450,8 @@ mod tests {
         assert!(stream_eng.cached_batches.is_empty());
         assert!(!stream_eng.streaming_batches.is_empty());
         let (e_stream, v_stream) = stream_eng.evaluate(&basis, &grid, XcFunctional::B3lyp, &p_tot);
+        let (e_stream_mgga, v_stream_mgga) =
+            stream_eng.evaluate(&basis, &grid, XcFunctional::R2scan, &p_tot);
 
         // 2) Mixed prefix-cache + streaming BLAS-3 (cap = 256 KiB)
         std::env::set_var("CALCHEM_MAX_AO_GRID_BYTES", "262144");
@@ -3733,6 +4459,8 @@ mod tests {
         assert!(!mixed_eng.cached_batches.is_empty());
         assert!(!mixed_eng.streaming_batches.is_empty());
         let (e_mixed, v_mixed) = mixed_eng.evaluate(&basis, &grid, XcFunctional::B3lyp, &p_tot);
+        let (e_mixed_mgga, v_mixed_mgga) =
+            mixed_eng.evaluate(&basis, &grid, XcFunctional::R2scan, &p_tot);
 
         if let Some(prev) = prev_cap {
             std::env::set_var("CALCHEM_MAX_AO_GRID_BYTES", prev);
@@ -3742,6 +4470,22 @@ mod tests {
 
         assert!((e_stream - e_ref).abs() < 1e-12);
         assert!((e_mixed - e_ref).abs() < 1e-12);
+        assert!((e_stream_mgga - e_ref_mgga).abs() < 1e-12);
+        assert!((e_mixed_mgga - e_ref_mgga).abs() < 1e-12);
+        let err_stream_mgga = v_stream_mgga
+            .data
+            .iter()
+            .zip(&v_ref_mgga.data)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        let err_mixed_mgga = v_mixed_mgga
+            .data
+            .iter()
+            .zip(&v_ref_mgga.data)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(err_stream_mgga < 1e-12, "pure streaming meta-GGA Vxc err={err_stream_mgga:.3e}");
+        assert!(err_mixed_mgga < 1e-12, "mixed cache+streaming meta-GGA Vxc err={err_mixed_mgga:.3e}");
         let err_stream = v_stream
             .data
             .iter()
