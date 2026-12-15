@@ -2647,7 +2647,8 @@ mod tests {
                     ("g_ggg", ad.g_ggg, fd_gggg),
                 ];
                 for (name, got, expected) in checks {
-                    let tol = 1e-11 * (1.0 + expected.abs());
+                    // 4-point finite differences of 3rd derivatives can vary by ~1e-11 across platform libms (glibc/Apple/MSVC).
+                    let tol = 1e-10 * (1.0 + expected.abs());
                     let err = (got - expected).abs();
                     assert!(
                         err < tol,

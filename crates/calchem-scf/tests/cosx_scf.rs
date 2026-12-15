@@ -118,12 +118,16 @@ fn test_cosx_rks_and_uks_parity_vs_exact_4c() {
     let e_oh_exact = uks(&oh, &bs_oh, XcFunctional::B3lyp, GridLevel::Fine, &exact_4c_opts())
         .unwrap()
         .total_energy_hartree;
+    // Degenerate Pi-state OH radical benefits from a mild level shift under COSX
+    // to prevent pi_x/pi_y orbital rotation across platform libm rounding.
+    let mut oh_cosx_opts = rijcosx_opts(CosxGridLevel::Medium, false);
+    oh_cosx_opts.level_shift = 0.2;
     let wf_oh_cpu = uks(
         &oh,
         &bs_oh,
         XcFunctional::B3lyp,
         GridLevel::Fine,
-        &rijcosx_opts(CosxGridLevel::Medium, false),
+        &oh_cosx_opts,
     )
     .unwrap();
     assert!(wf_oh_cpu.use_cosx);
