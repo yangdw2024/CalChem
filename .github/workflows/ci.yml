@@ -23,8 +23,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Run Cargo Tests
-        run: cargo test --workspace --no-fail-fast --jobs 4
+        run: cargo test --workspace --release --no-fail-fast --jobs 4
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --jobs 4
       - name: Build Native Release CLI
@@ -46,3 +47,6 @@ jobs:
       - name: Dry-Run npm Tarball Check
         working-directory: npm
         run: npm pack --dry-run
+      - name: Verify PyPI CLI Wrapper Package
+        working-directory: pypi
+        run: python -c "import calchem_qc, calchem_qc.cli; print('calchem-qc', calchem_qc.__version__)"

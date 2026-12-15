@@ -1,6 +1,7 @@
 # CalChem
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24931948.svg)](https://doi.org/10.5281/zenodo.24931948)
+[![Release](https://img.shields.io/github/v/release/yangdw2024/CalChem?style=flat-square&color=2563eb&label=Release)](https://github.com/yangdw2024/CalChem/releases) [![CI](https://img.shields.io/github/actions/workflow/status/yangdw2024/CalChem/ci.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=CI)](https://github.com/yangdw2024/CalChem/actions/workflows/ci.yml) [![Website](https://img.shields.io/badge/Website-Live_Portal-2563eb?style=flat-square&logo=githubpages&logoColor=white)](https://yangdw2024.github.io/CalChem/) [![License](https://img.shields.io/github/license/yangdw2024/CalChem?style=flat-square)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-475569?style=flat-square)](https://yangdw2024.github.io/CalChem/)
 
 Pure Rust (+ optional multi-architecture CUDA) quantum chemistry CLI engine for molecular SCF, analytical gradients, `DLC` geometry optimization, gas & liquid-phase harmonic frequencies, closed-shell & open-shell TD-DFT, `S1`/root excited-state optimization, continuum solvation, and Gaussian v3 `.fchk` export.
 
@@ -158,3 +159,10 @@ See [docs/NATIVE_METHOD_BOUNDARIES.md](docs/NATIVE_METHOD_BOUNDARIES.md) and [do
 ## License
 
 MIT / Apache-2.0 — see repository [LICENSE](LICENSE).
+
+---
+
+## Governance & Resources
+
+- **Interactive Website**: [https://yangdw2024.github.io/CalChem/](https://yangdw2024.github.io/CalChem/)
+- **Trust & Policies**: [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md)

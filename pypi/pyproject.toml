@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "calchem-qc"
+version = "0.6.0"
+description = "Lightweight Python CLI wrapper for CalChem — pure Rust (+ optional CUDA) quantum chemistry engine"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+authors = [{ name = "yangdw2024" }]
+keywords = ["quantum-chemistry", "dft", "tddft", "scf", "rust", "cuda", "calchem"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.urls]
+Homepage = "https://yangdw2024.github.io/CalChem/"
+Repository = "https://github.com/yangdw2024/CalChem"
+Issues = "https://github.com/yangdw2024/CalChem/issues"
+
+[project.scripts]
+calchem = "calchem_qc.cli:main"
+calchem-qc = "calchem_qc.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["calchem_qc*"]
