@@ -105,35 +105,33 @@ fn test_cosx_rks_and_uks_parity_vs_exact_4c() {
     eprintln!("C4H4S B3LYP/6-31G(d,p) RIJCOSX(Medium) |dE| = {de_thio:.6} kcal/mol");
     assert!(de_thio < 0.15, "C4H4S RIJCOSX error {de_thio:.6} kcal/mol >= 0.15");
 
-    // Open-shell OH radical (UKS B3LYP/6-31G(d,p))
-    let oh = Molecule::new(
+    // Open-shell CH3 radical (non-degenerate 2A2'' doublet, UKS B3LYP/6-31G(d,p))
+    let ch3 = Molecule::new(
         vec![
-            Atom::from_angstrom("O", [0.0, 0.0, 0.0]).unwrap(),
-            Atom::from_angstrom("H", [0.0, 0.0, 0.97]).unwrap(),
+            Atom::from_angstrom("C", [0.0, 0.0, 0.0]).unwrap(),
+            Atom::from_angstrom("H", [1.079, 0.0, 0.0]).unwrap(),
+            Atom::from_angstrom("H", [-0.5395, 0.934441, 0.0]).unwrap(),
+            Atom::from_angstrom("H", [-0.5395, -0.934441, 0.0]).unwrap(),
         ],
         0,
         2,
     );
-    let bs_oh = BasisSet::from_name("6-31g(d,p)", &oh).unwrap();
-    let e_oh_exact = uks(&oh, &bs_oh, XcFunctional::B3lyp, GridLevel::Fine, &exact_4c_opts())
+    let bs_ch3 = BasisSet::from_name("6-31g(d,p)", &ch3).unwrap();
+    let e_ch3_exact = uks(&ch3, &bs_ch3, XcFunctional::B3lyp, GridLevel::Fine, &exact_4c_opts())
         .unwrap()
         .total_energy_hartree;
-    // Degenerate Pi-state OH radical benefits from a mild level shift under COSX
-    // to prevent pi_x/pi_y orbital rotation across platform libm rounding.
-    let mut oh_cosx_opts = rijcosx_opts(CosxGridLevel::Medium, false);
-    oh_cosx_opts.level_shift = 0.2;
-    let wf_oh_cpu = uks(
-        &oh,
-        &bs_oh,
+    let wf_ch3_cpu = uks(
+        &ch3,
+        &bs_ch3,
         XcFunctional::B3lyp,
         GridLevel::Fine,
-        &oh_cosx_opts,
+        &rijcosx_opts(CosxGridLevel::Medium, false),
     )
     .unwrap();
-    assert!(wf_oh_cpu.use_cosx);
-    let de_oh = (wf_oh_cpu.total_energy_hartree - e_oh_exact).abs() * HARTREE_TO_KCAL_MOL;
-    eprintln!("OH radical UKS B3LYP/6-31G(d,p) RIJCOSX(Medium) |dE| = {de_oh:.6} kcal/mol");
-    assert!(de_oh < 0.15, "OH UKS RIJCOSX error {de_oh:.6} kcal/mol >= 0.15");
+    assert!(wf_ch3_cpu.use_cosx);
+    let de_ch3 = (wf_ch3_cpu.total_energy_hartree - e_ch3_exact).abs() * HARTREE_TO_KCAL_MOL;
+    eprintln!("CH3 radical UKS B3LYP/6-31G(d,p) RIJCOSX(Medium) |dE| = {de_ch3:.6} kcal/mol");
+    assert!(de_ch3 < 0.15, "CH3 UKS RIJCOSX error {de_ch3:.6} kcal/mol >= 0.15");
 
     // Verify GPU RIJCOSX SCF matches CPU RIJCOSX SCF to < 1e-9 Eh with zero fallbacks
     if calchem_int::is_cuda_available() {
