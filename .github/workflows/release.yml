@@ -4,6 +4,17 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish/mirror (e.g. v0.6.0)"
+        required: false
+        default: "v0.6.0"
+      skip_build:
+        description: "Skip binary builds and GitHub Release upload (e.g. retry crates.io/mirrors only)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -11,6 +22,7 @@ permissions:
 jobs:
   build-release:
     name: Build ${{ matrix.asset }}
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_build }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -57,6 +69,7 @@ jobs:
 
   publish-github-release:
     needs: build-release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_build }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -75,7 +88,7 @@ jobs:
   publish-crates:
     needs: build-release
     runs-on: ubuntu-latest
-    if: ${{ !startsWith(github.ref_name, 'zenodo-') }}
+    if: ${{ always() && (needs.build-release.result == 'success' || needs.build-release.result == 'skipped') && !startsWith(github.ref_name, 'zenodo-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -91,23 +104,38 @@ jobs:
           CRATES="calchem-model calchem-tensor calchem-basis calchem-cuda calchem-int calchem-dft calchem-scf calchem-prop calchem-tddft calchem-solv calchem-grad calchem-vib calchem-opt calchem-cli"
           for c in $CRATES; do
             echo "=== Publishing $c ==="
-            out=$(cargo publish -p "$c" --locked --no-verify 2>&1) || {
-              if echo "$out" | grep -qi "already exists"; then
+            attempt=1
+            while [ "$attempt" -le 4 ]; do
+              set +e
+              out=$(cargo publish -p "$c" --locked --no-verify 2>&1)
+              rc=$?
+              set -e
+              if [ "$rc" -eq 0 ]; then
+                echo "$out"
+                sleep 20
+                break
+              elif echo "$out" | grep -qi "already exists"; then
                 echo "$c already published; skipping."
-                continue
+                break
+              elif echo "$out" | grep -qiE "429|too many requests|rate limit"; then
+                echo "$c hit crates.io rate limit (attempt $attempt/4): $out"
+                if [ "$attempt" -eq 4 ]; then
+                  exit 1
+                fi
+                echo "Sleeping 630s for crates.io new-crate rate-limit window..."
+                sleep 630
+                attempt=$((attempt + 1))
               else
                 echo "$out"
                 exit 1
               fi
-            }
-            echo "$out"
-            sleep 15
+            done
           done
 
   publish-npm:
     needs: build-release
     runs-on: ubuntu-latest
-    if: ${{ !startsWith(github.ref_name, 'zenodo-') }}
+    if: ${{ always() && (needs.build-release.result == 'success' || needs.build-release.result == 'skipped') && !startsWith(github.ref_name, 'zenodo-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -138,7 +166,7 @@ jobs:
   publish-pypi:
     needs: build-release
     runs-on: ubuntu-latest
-    if: ${{ !startsWith(github.ref_name, 'zenodo-') }}
+    if: ${{ always() && (needs.build-release.result == 'success' || needs.build-release.result == 'skipped') && !startsWith(github.ref_name, 'zenodo-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -162,7 +190,7 @@ jobs:
   mirror-git-platforms:
     needs: build-release
     runs-on: ubuntu-latest
-    if: ${{ !startsWith(github.ref_name, 'zenodo-') }}
+    if: ${{ always() && (needs.build-release.result == 'success' || needs.build-release.result == 'skipped') && !startsWith(github.ref_name, 'zenodo-') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -170,20 +198,36 @@ jobs:
       - name: Mirror to Gitee
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           if [ -z "$GITEE_TOKEN" ]; then
             echo "GITEE_TOKEN not set; skipping Gitee mirror."
             exit 0
           fi
-          git push "https://dream-y_2_0:${GITEE_TOKEN}@gitee.com/dream-y_2_0/CalChem.git" HEAD:refs/heads/master --tags --force-with-lease || \
-          git push "https://dream-y_2_0:${GITEE_TOKEN}@gitee.com/dream-y_2_0/CalChem.git" "refs/tags/${GITHUB_REF_NAME}"
+          URL="https://dream-y_2_0:${GITEE_TOKEN}@gitee.com/dream-y_2_0/CalChem.git"
+          git push "$URL" HEAD:refs/heads/master
+          if [[ "$TARGET_TAG" == v* ]] && git rev-parse -q --verify "refs/tags/${TARGET_TAG}" >/dev/null; then
+            if git ls-remote --tags "$URL" "refs/tags/${TARGET_TAG}" | grep -q .; then
+              echo "Tag ${TARGET_TAG} already exists on Gitee; skipping."
+            else
+              git push "$URL" "refs/tags/${TARGET_TAG}"
+            fi
+          fi
       - name: Mirror to GitLab
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           if [ -z "$GITLAB_TOKEN" ]; then
             echo "GITLAB_TOKEN not set; skipping GitLab mirror."
             exit 0
           fi
-          git push "https://oauth2:${GITLAB_TOKEN}@gitlab.com/yangdw2024/CalChem.git" HEAD:refs/heads/master --tags --force-with-lease || \
-          git push "https://oauth2:${GITLAB_TOKEN}@gitlab.com/yangdw2024/CalChem.git" "refs/tags/${GITHUB_REF_NAME}"
+          URL="https://oauth2:${GITLAB_TOKEN}@gitlab.com/yangdw2024/CalChem.git"
+          git push "$URL" HEAD:refs/heads/master
+          if [[ "$TARGET_TAG" == v* ]] && git rev-parse -q --verify "refs/tags/${TARGET_TAG}" >/dev/null; then
+            if git ls-remote --tags "$URL" "refs/tags/${TARGET_TAG}" | grep -q .; then
+              echo "Tag ${TARGET_TAG} already exists on GitLab; skipping."
+            else
+              git push "$URL" "refs/tags/${TARGET_TAG}"
+            fi
+          fi
