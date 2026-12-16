@@ -21,6 +21,19 @@ fn diagonalize_fock(
     x: &Matrix2D,
     xt: &Matrix2D,
     n_occ: usize,
+    use_gpu: bool,
+    la_cnt: &mut crate::GpuLinalgCounters,
+) -> Result<(Vec<f64>, Matrix2D, Matrix2D), CalcError> {
+    let (eps, c, p, _) = crate::diagonalize_fock_with_shift_gpu(fock, x, xt, n_occ, None, 0.0, 2.0, use_gpu, la_cnt)?;
+    Ok((eps, c, p))
+}
+
+#[allow(dead_code)]
+fn _unused_diagonalize_fock(
+    fock: &Matrix2D,
+    x: &Matrix2D,
+    xt: &Matrix2D,
+    n_occ: usize,
 ) -> Result<(Vec<f64>, Matrix2D, Matrix2D), CalcError> {
     let n = fock.rows;
     let fp = matmul(&matmul(xt, fock), x);
@@ -107,8 +120,10 @@ pub fn rhf_with_guess_with_engines(
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 
     // Symmetric / spherical / canonical orthogonalizer
-    let (x, xt, lindep_dropped_modes) =
-        crate::build_orthogonalizer(basis, &s, opts.spherical, opts.lindep_thresh)?;
+    let mut la_cnt = crate::GpuLinalgCounters::default();
+    let (x, xt, lindep_dropped_modes) = crate::build_orthogonalizer_with_gpu(
+        basis, &s, opts.spherical, opts.lindep_thresh, opts.use_gpu, &mut la_cnt,
+    )?;
     let n_mo = x.cols;
     if n_mo < n_occ {
         return Err(CalcError::LinearAlgebra(format!(
@@ -129,7 +144,7 @@ pub fn rhf_with_guess_with_engines(
     } else {
         match crate::guess::sad_guess(mol, basis, &s, n_occ) {
             Ok(p_sad) => (p_sad, true),
-            Err(_) => (diagonalize_fock(&h_core, &x, &xt, n_occ)?.2, false),
+            Err(_) => (diagonalize_fock(&h_core, &x, &xt, n_occ, opts.use_gpu, &mut la_cnt)?.2, false),
         }
     };
     let mut f;
@@ -181,7 +196,7 @@ pub fn rhf_with_guess_with_engines(
         energy_history.push(e_tot);
 
         // Pulay commutator error e = F P S - S P F (projected to X^T e X in spherical mode)
-        let err = crate::scf_commutator(&f, &p, &s, &x, &xt);
+        let err = crate::scf_commutator_with_gpu(&f, &p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
         let diis_err = frobenius_norm(&err);
         diis_err_history.push(diis_err);
 
@@ -200,7 +215,7 @@ pub fn rhf_with_guess_with_engines(
             f.clone()
         };
 
-        let (_eps_new, _c_new, mut p_new) = diagonalize_fock(&f_extrap, &x, &xt, n_occ)?;
+        let (_eps_new, _c_new, mut p_new) = diagonalize_fock(&f_extrap, &x, &xt, n_occ, opts.use_gpu, &mut la_cnt)?;
 
         let effective_damping = if opts.damping > 0.0 && opts.damping < 1.0 {
             opts.damping
@@ -267,9 +282,9 @@ pub fn rhf_with_guess_with_engines(
     let fp_density_tol = opts.conv_density;
     let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6);
 
-    let comm_0 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+    let comm_0 = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
     let comm_norm_0 = frobenius_norm(&comm_0);
-    let (eps_cand, c_cand, p_cand) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
+    let (eps_cand, c_cand, p_cand) = diagonalize_fock(&final_f, &x, &xt, n_occ, opts.use_gpu, &mut la_cnt)?;
     let diff_cand = rms_diff(&p_cand, &final_p);
 
     let mut final_eps = eps_cand;
@@ -286,10 +301,10 @@ pub fn rhf_with_guess_with_engines(
         final_f = fock_builder.build_fock_with_thresh(&h_core, basis, &final_p, 1.0, tight_base);
 
         for fp_step in 1..20 {
-            let comm = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+            let comm = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
             let comm_norm = frobenius_norm(&comm);
             if comm_norm <= fp_comm_tol && fp_step == 1 {
-                let (eps_c, c_c, p_c) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
+                let (eps_c, c_c, p_c) = diagonalize_fock(&final_f, &x, &xt, n_occ, opts.use_gpu, &mut la_cnt)?;
                 if rms_diff(&p_c, &final_p) < fp_density_tol {
                     final_eps = eps_c;
                     final_c = c_c;
@@ -308,7 +323,7 @@ pub fn rhf_with_guess_with_engines(
             } else {
                 final_f.clone()
             };
-            let (eps_new, c_new, mut p_new) = diagonalize_fock(&f_step, &x, &xt, n_occ)?;
+            let (eps_new, c_new, mut p_new) = diagonalize_fock(&f_step, &x, &xt, n_occ, opts.use_gpu, &mut la_cnt)?;
             if !opts.use_diis {
                 let damp = if opts.damping > 0.0 && opts.damping < 1.0 {
                     opts.damping
@@ -325,19 +340,19 @@ pub fn rhf_with_guess_with_engines(
             final_c = c_new;
             final_f =
                 fock_builder.build_fock_with_thresh(&h_core, basis, &final_p, 1.0, tight_base);
-            let comm2 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+            let comm2 = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
             let comm_norm2 = frobenius_norm(&comm2);
             if diff < fp_density_tol && comm_norm2 < fp_comm_tol {
                 if fp_step < 2 {
                     break;
                 }
-                let (eps_exact, c_exact, p_exact) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
+                let (eps_exact, c_exact, p_exact) = diagonalize_fock(&final_f, &x, &xt, n_occ, opts.use_gpu, &mut la_cnt)?;
                 final_eps = eps_exact;
                 final_c = c_exact;
                 final_p = p_exact;
                 final_f = fock_builder
                     .build_fock_with_thresh(&h_core, basis, &final_p, 1.0, tight_base);
-                let comm_exact = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+                let comm_exact = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
                 let norm_exact = frobenius_norm(&comm_exact);
                 if norm_exact.is_finite() && norm_exact <= fp_comm_tol {
                     break;
@@ -346,7 +361,7 @@ pub fn rhf_with_guess_with_engines(
         }
     }
 
-    let comm_chk = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+    let comm_chk = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
     let final_comm_norm = frobenius_norm(&comm_chk);
     if !final_comm_norm.is_finite() || final_comm_norm > fp_comm_tol {
         return Err(CalcError::NotConverged {
@@ -364,8 +379,9 @@ pub fn rhf_with_guess_with_engines(
     }
 
     let engines = fock_builder.reusable_engines();
-    let (gpu_kernel_invocations, gpu_fallback_invocations, rij_metric_truncated_modes) =
-        fock_builder.telemetry();
+    let (f_gpu_k, f_gpu_fb, rij_metric_truncated_modes) = fock_builder.telemetry();
+    let gpu_kernel_invocations = f_gpu_k + la_cnt.kernels;
+    let gpu_fallback_invocations = f_gpu_fb + la_cnt.fallbacks;
     let diis_disk_backed = diis.is_disk_backed();
 
     Ok((ScfWavefunction {

@@ -90,7 +90,7 @@ pub struct SolvationResult {
     pub wavefunction: ScfWavefunction,
 }
 
-pub(crate) enum ReactionFieldSolver {
+pub enum ReactionFieldSolver {
     Boundary {
         cavity: MolecularCavity,
         boundary_matrix: BoundaryMatrix,

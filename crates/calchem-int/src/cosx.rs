@@ -3621,7 +3621,7 @@ impl CosxEngine {
             let n_spin = if p_eff_b.is_some() { 2 } else { 1 };
             let m_max = p_eff_a.iter().fold(0.0f64, |acc, &v| acc.max(v.abs())).max(p_eff_b.as_ref().map_or(0.0, |vb| vb.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()))));
             let try_gpu_res = self.inner.gpu_grid_resident
-                && (self.inner.gpu_grid_resident_df || thresh >= 1e-10 || (thresh >= 5e-12 && m_max <= 0.15))
+                && (self.inner.gpu_grid_resident_df || thresh >= 1e-10 || (thresh >= 5e-12 && (m_max <= 0.15 || n >= 256)))
                 && std::env::var_os("CALCHEM_COSX_NO_GPU_RESIDENT").is_none();
             if try_gpu_res {
                 let mut m_packed = Vec::with_capacity(n_spin * n * n);
@@ -3966,7 +3966,7 @@ impl CosxEngine {
             let n_spin = if p_eff_b.is_some() { 2 } else { 1 };
             let m_max = p_eff_a.iter().fold(0.0f64, |acc, &v| acc.max(v.abs())).max(p_eff_b.as_ref().map_or(0.0, |vb| vb.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()))));
             let try_gpu_res = self.inner.gpu_grid_resident
-                && (self.inner.gpu_grid_resident_df || thresh >= 1e-10 || m_max <= 0.15)
+                && (self.inner.gpu_grid_resident_df || thresh >= 1e-10 || m_max <= 0.15 || (thresh >= 5e-12 && n >= 256))
                 && std::env::var_os("CALCHEM_COSX_NO_GPU_RESIDENT").is_none();
             if try_gpu_res {
                 let mut m_packed = Vec::with_capacity(n_spin * n * n);

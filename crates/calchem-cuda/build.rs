@@ -282,6 +282,8 @@ fn main() {
             println!("cargo:rustc-link-search=native={}", lib_dir.display());
         }
         println!("cargo:rustc-link-lib=static=cudart_static");
+        println!("cargo:rustc-link-lib=dylib=cublas");
+        println!("cargo:rustc-link-lib=dylib=cusolver");
         if !cfg!(target_os = "windows") {
             println!("cargo:rustc-link-lib=dylib=stdc++");
             println!("cargo:rustc-link-lib=dylib=dl");

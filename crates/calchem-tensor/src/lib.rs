@@ -644,21 +644,26 @@ impl SpdFactor {
                 row_sum
             })
             .reduce(|| 0.0_f64, f64::max);
-        let norm_ref = faer::mat::from_row_major_slice::<f64, _, _>(&norm_row, n, n);
         if !diagnostics && n >= 128 {
             // A successful factorization after shifting past the largest possible cutoff
-            // certifies full numerical rank. Use a roundoff margin near the boundary.
+            // certifies full numerical rank. Shift diagonal in-place to avoid an extra N^2 copy.
             let frob_ub = norm_row.par_iter().map(|v| v * v).sum::<f64>().sqrt();
             let lam_ub = upper.min(frob_ub);
             let shift = lam_ub * (rel_cutoff + 4.0 * (n as f64).sqrt() * f64::EPSILON);
-            let mut shifted_row = norm_row.clone();
             for i in 0..n {
-                shifted_row[i * n + i] -= shift;
+                norm_row[i * n + i] -= shift;
             }
-            let shifted_ref = faer::mat::from_row_major_slice::<f64, _, _>(&shifted_row, n, n);
-            if shifted_ref.cholesky(Side::Lower).is_ok() {
+            let shifted_ok = faer::mat::from_row_major_slice::<f64, _, _>(&norm_row, n, n)
+                .cholesky(Side::Lower)
+                .is_ok();
+            for i in 0..n {
+                norm_row[i * n + i] += shift;
+            }
+            if shifted_ok {
+                let norm_ref = faer::mat::from_row_major_slice::<f64, _, _>(&norm_row, n, n);
                 if let Ok(chol) = norm_ref.cholesky(Side::Lower) {
                     let l = chol.compute_l();
+                    drop(norm_row);
                     let mut lower = vec![0.0; n * n];
                     lower.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
                         for j in 0..=i {
@@ -677,7 +682,7 @@ impl SpdFactor {
                 }
             }
         }
-        let norm = norm_ref;
+        let norm = faer::mat::from_row_major_slice::<f64, _, _>(&norm_row, n, n);
         let evd = norm.selfadjoint_eigendecomposition(Side::Lower);
         let s_col = evd.s().column_vector();
         let lambda_max = (0..n).map(|i| s_col.read(i)).fold(0.0_f64, f64::max);

@@ -172,6 +172,7 @@ name = "calchem-scf"
 version = "0.6.0"
 dependencies = [
  "calchem-basis",
+ "calchem-cuda",
  "calchem-dft",
  "calchem-grad",
  "calchem-int",

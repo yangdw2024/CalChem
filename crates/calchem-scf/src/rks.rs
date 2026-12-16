@@ -9,55 +9,8 @@ use calchem_basis::BasisSet;
 use calchem_dft::{GridLevel, MolecularGrid, RksVxcEngine, XcFunctional};
 use calchem_int::{compute_ecp, compute_kinetic, compute_nuclear, compute_overlap};
 use calchem_model::{CalcError, Molecule, ScfDiagnostics, ScfOptions, ScfWavefunction};
-use calchem_tensor::{eigh_sym, frobenius_norm, matmul, rms_diff, Matrix2D};
+use calchem_tensor::{frobenius_norm, rms_diff, Matrix2D};
 use std::time::{Duration, Instant};
-
-fn diagonalize_fock_with_shift(
-    fock: &Matrix2D,
-    x: &Matrix2D,
-    xt: &Matrix2D,
-    n_occ: usize,
-    cp_prev: Option<&Matrix2D>,
-    level_shift: f64,
-) -> Result<(Vec<f64>, Matrix2D, Matrix2D, Matrix2D), CalcError> {
-    let mut fp = matmul(&matmul(xt, fock), x);
-    let n_mo = fp.rows;
-    if level_shift > 0.0 {
-        if let Some(cp_old) = cp_prev {
-            if cp_old.rows == n_mo && cp_old.cols == n_mo {
-                for i in 0..n_mo {
-                    fp.data[i * n_mo + i] += level_shift;
-                    for j in 0..=i {
-                        let mut p_occ_ij = 0.0;
-                        for m in 0..n_occ {
-                            p_occ_ij += cp_old.data[i * n_mo + m] * cp_old.data[j * n_mo + m];
-                        }
-                        let delta = level_shift * p_occ_ij;
-                        fp.data[i * n_mo + j] -= delta;
-                        if i != j {
-                            fp.data[j * n_mo + i] -= delta;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let (eps, cp) = eigh_sym(&fp, 100, 1e-14)?;
-    let c = matmul(x, &cp);
-    // Compute P = 2 * C_occ * C_occ^T
-    let p = calchem_tensor::occ_density_matrix(&c, n_occ, 2.0);
-    Ok((eps, c, p, cp))
-}
-
-fn diagonalize_fock(
-    fock: &Matrix2D,
-    x: &Matrix2D,
-    xt: &Matrix2D,
-    n_occ: usize,
-) -> Result<(Vec<f64>, Matrix2D, Matrix2D), CalcError> {
-    let (eps, c, p, _) = diagonalize_fock_with_shift(fock, x, xt, n_occ, None, 0.0)?;
-    Ok((eps, c, p))
-}
 
 /// Runs a closed-shell Restricted Kohn-Sham (RKS) DFT calculation.
 pub fn rks(
@@ -170,8 +123,15 @@ pub fn rks_with_grid_and_guess_with_engines(
     };
 
     let t_o0 = Instant::now();
-    let (x, xt, lindep_dropped_modes) =
-        crate::build_orthogonalizer(basis, &s, opts.spherical, opts.lindep_thresh)?;
+    let mut la_cnt = crate::GpuLinalgCounters::default();
+    let (x, xt, lindep_dropped_modes) = crate::build_orthogonalizer_with_gpu(
+        basis,
+        &s,
+        opts.spherical,
+        opts.lindep_thresh,
+        opts.use_gpu,
+        &mut la_cnt,
+    )?;
     let n_mo = x.cols;
     if n_mo < n_occ {
         return Err(CalcError::LinearAlgebra(format!(
@@ -192,7 +152,9 @@ pub fn rks_with_grid_and_guess_with_engines(
         match crate::guess::sad_guess(mol, basis, &s, n_occ) {
             Ok(p_sad) => (p_sad, true, None),
             Err(_) => {
-                let (_, _, p_h, cp_h) = diagonalize_fock_with_shift(&h_core, &x, &xt, n_occ, None, 0.0)?;
+                let (_, _, p_h, cp_h) = crate::diagonalize_fock_with_shift_gpu(
+                    &h_core, &x, &xt, n_occ, None, 0.0, 2.0, opts.use_gpu, &mut la_cnt,
+                )?;
                 (p_h, false, Some(cp_h))
             }
         }
@@ -286,7 +248,7 @@ pub fn rks_with_grid_and_guess_with_engines(
         energy_history.push(e_tot);
 
         let t_c0 = Instant::now();
-        let err = crate::scf_commutator(&f, &p, &s, &x, &xt);
+        let err = crate::scf_commutator_with_gpu(&f, &p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
         let diis_err = frobenius_norm(&err);
         diis_err_history.push(diis_err);
         d_comm += t_c0.elapsed();
@@ -312,13 +274,16 @@ pub fn rks_with_grid_and_guess_with_engines(
             0.0
         };
         let t_d0 = Instant::now();
-        let (_eps_new, _c_new, mut p_new, cp_new) = diagonalize_fock_with_shift(
+        let (_eps_new, _c_new, mut p_new, cp_new) = crate::diagonalize_fock_with_shift_gpu(
             &f_extrap,
             &x,
             &xt,
             n_occ,
             cp_prev.as_ref(),
             level_shift,
+            2.0,
+            opts.use_gpu,
+            &mut la_cnt,
         )?;
         cp_prev = Some(cp_new);
         d_diag += t_d0.elapsed();
@@ -427,9 +392,9 @@ pub fn rks_with_grid_and_guess_with_engines(
     let comm_scale = ((n as f64) / 25.0).sqrt().max(1.0);
     let fp_comm_tol = (opts.conv_density * 100.0).max(1e-6) * comm_scale;
 
-    let comm_0 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+    let comm_0 = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
     let comm_norm_0 = frobenius_norm(&comm_0);
-    let (eps_cand, c_cand, p_cand) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
+    let (eps_cand, c_cand, p_cand, _) = crate::diagonalize_fock_with_shift_gpu(&final_f, &x, &xt, n_occ, None, 0.0, 2.0, opts.use_gpu, &mut la_cnt)?;
     let diff_cand = rms_diff(&p_cand, &final_p);
     let mut final_eps = eps_cand;
     let mut final_c = c_cand;
@@ -448,10 +413,10 @@ pub fn rks_with_grid_and_guess_with_engines(
 
         let max_fp_steps = 50;
         for fp_step in 1..max_fp_steps {
-            let comm = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+            let comm = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
             let comm_norm = frobenius_norm(&comm);
             if comm_norm <= fp_comm_tol && fp_step == 1 {
-                let (eps_c, c_c, p_c) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
+                let (eps_c, c_c, p_c, _) = crate::diagonalize_fock_with_shift_gpu(&final_f, &x, &xt, n_occ, None, 0.0, 2.0, opts.use_gpu, &mut la_cnt)?;
                 if rms_diff(&p_c, &final_p) < fp_density_tol {
                     final_eps = eps_c;
                     final_c = c_c;
@@ -471,7 +436,7 @@ pub fn rks_with_grid_and_guess_with_engines(
                 final_f.clone()
             };
 
-            let (eps_new, c_new, mut p_new) = diagonalize_fock(&f_step, &x, &xt, n_occ)?;
+            let (eps_new, c_new, mut p_new, _) = crate::diagonalize_fock_with_shift_gpu(&f_step, &x, &xt, n_occ, None, 0.0, 2.0, opts.use_gpu, &mut la_cnt)?;
             if !opts.use_diis {
                 let damp = if opts.damping > 0.0 && opts.damping < 1.0 {
                     opts.damping
@@ -490,21 +455,21 @@ pub fn rks_with_grid_and_guess_with_engines(
             final_f = f_rebuilt;
             e_elec_final = e_rebuilt;
 
-            let comm2 = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+            let comm2 = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
             let comm_norm2 = frobenius_norm(&comm2);
 
             if diff < fp_density_tol && comm_norm2 < fp_comm_tol {
                 if fp_step < 2 {
                     break;
                 }
-                let (eps_exact, c_exact, p_exact) = diagonalize_fock(&final_f, &x, &xt, n_occ)?;
+                let (eps_exact, c_exact, p_exact, _) = crate::diagonalize_fock_with_shift_gpu(&final_f, &x, &xt, n_occ, None, 0.0, 2.0, opts.use_gpu, &mut la_cnt)?;
                 final_eps = eps_exact;
                 final_c = c_exact;
                 final_p = p_exact;
                 let (f_exact, e_exact) = rebuild_with_acc(&final_p, false);
                 final_f = f_exact;
                 e_elec_final = e_exact;
-                let comm_exact = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+                let comm_exact = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
                 let norm_exact = frobenius_norm(&comm_exact);
                 if norm_exact.is_finite() && norm_exact <= fp_comm_tol {
                     break;
@@ -514,7 +479,7 @@ pub fn rks_with_grid_and_guess_with_engines(
     }
 
     {
-        let comm = crate::scf_commutator(&final_f, &final_p, &s, &x, &xt);
+        let comm = crate::scf_commutator_with_gpu(&final_f, &final_p, &s, &x, &xt, opts.use_gpu, &mut la_cnt);
         let comm_norm = frobenius_norm(&comm);
         if !comm_norm.is_finite() || comm_norm > fp_comm_tol {
             return Err(CalcError::NotConverged {
@@ -554,8 +519,8 @@ pub fn rks_with_grid_and_guess_with_engines(
         .as_ref()
         .map(|(_, cv)| cv.telemetry())
         .unwrap_or((0, 0));
-    let gpu_kernel_invocations = f_gpu_k + vxc_gpu_k + cv_k;
-    let gpu_fallback_invocations = f_gpu_fb + vxc_gpu_fb + cv_fb;
+    let gpu_kernel_invocations = f_gpu_k + vxc_gpu_k + cv_k + la_cnt.kernels;
+    let gpu_fallback_invocations = f_gpu_fb + vxc_gpu_fb + cv_fb + la_cnt.fallbacks;
     let diis_disk_backed = diis.is_disk_backed();
 
     Ok((ScfWavefunction {

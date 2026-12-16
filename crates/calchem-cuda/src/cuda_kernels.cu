@@ -7569,6 +7569,34 @@ __device__ __forceinline__ void eri3c_stream_fused_core_small_f32(
     }
 }
 
+extern "C" __global__ void eri3c_stream_sp_q_pmax_kernel(
+    const ShellPair3CGpu* __restrict__ shell_pairs,
+    const double* __restrict__ p_packed,
+    double* __restrict__ sp_q_pmax,
+    int n_shell_pairs,
+    int width
+) {
+    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (sp_idx >= n_shell_pairs) return;
+    const ShellPair3CGpu sp = shell_pairs[sp_idx];
+    const int li = sp.li, lj = sp.lj;
+    double res = 0.0;
+    if (li >= 0 && li <= 2 && lj >= 0 && lj <= 2) {
+        const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
+        const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
+        const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+        if (sp.col_offset >= 0 && sp.col_offset <= width - n_cols) {
+            double p_max = 0.0;
+            for (int c = 0; c < n_cols; ++c) {
+                double apv = fabs(p_packed[sp.col_offset + c]);
+                if (apv > p_max) p_max = apv;
+            }
+            res = sp.q_ij * p_max;
+        }
+    }
+    sp_q_pmax[sp_idx] = res;
+}
+
 extern "C" __global__ void eri3c_stream_pass1_small_f32_kernel(
     const AuxShellGpu* __restrict__ aux_shells,
     const AuxPrimGpu* __restrict__ aux_prims,
@@ -7580,56 +7608,88 @@ extern "C" __global__ void eri3c_stream_pass1_small_f32_kernel(
     int n_shell_pairs,
     int width,
     int aux_ao_base,
-    int aux_ao_limit
+    int aux_ao_limit,
+    const double* __restrict__ sp_q_pmax
 ) {
     int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int p_idx = (int)blockIdx.y;
-    if (p_idx >= n_aux_shells) return;
-    const AuxShellGpu aux = aux_shells[p_idx];
-    const int lp = aux.lp;
-    if (lp < 0 || lp > 2) return;
-    const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : 6);
-    const int ao_rel = aux.ao_offset - aux_ao_base;
-    if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) return;
-
-    double v_acc[6];
-    for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
-
-    if (sp_idx < n_shell_pairs) {
-        const ShellPair3CGpu sp = shell_pairs[sp_idx];
-        const int li = sp.li;
-        const int lj = sp.lj;
-        if (li >= 0 && lj >= 0 && li + lj <= 2) {
+    bool valid_sp = (sp_idx < n_shell_pairs);
+    ShellPair3CGpu sp;
+    int li = 0, lj = 0, n_cols = 0;
+    double q_pmax = 0.0;
+    double p_local[9];
+    if (valid_sp) {
+        sp = shell_pairs[sp_idx];
+        li = sp.li;
+        lj = sp.lj;
+        if (li < 0 || lj < 0 || li + lj > 2) {
+            valid_sp = false;
+        } else {
             const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
             const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
-            const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
-            if (sp.col_offset >= 0 && sp.col_offset <= width - n_cols) {
-                double p_local[9];
-                double p_max = 0.0;
-                for (int c = 0; c < n_cols; ++c) {
-                    double pv = p_packed[sp.col_offset + c];
-                    p_local[c] = pv;
-                    double apv = fabs(pv);
-                    if (apv > p_max) p_max = apv;
-                }
-                double est = aux.bound * sp.q_ij * p_max;
-                if (est >= 1e-13 && est < 2e-6) {
-                    eri3c_stream_fused_core_small_f32<1>(aux, aux_prims, sp, prim_pairs, p_local, v_acc, nullptr, nullptr);
+            n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+            if (sp.col_offset < 0 || sp.col_offset > width - n_cols) {
+                valid_sp = false;
+            } else {
+                q_pmax = sp_q_pmax[sp_idx];
+                if (q_pmax <= 0.0) {
+                    valid_sp = false;
+                } else {
+                    for (int c = 0; c < n_cols; ++c) p_local[c] = p_packed[sp.col_offset + c];
                 }
             }
         }
     }
-
+    const int ny = (int)gridDim.y;
+    const int p_chunk = (n_aux_shells + ny - 1) / ny;
+    const int p_begin = (int)blockIdx.y * p_chunk;
+    const int p_end = min(n_aux_shells, p_begin + p_chunk);
+    __shared__ AuxShellGpu sh_aux[64];
+    __shared__ int sh_ao_rel[64];
+    __shared__ int sh_np[64];
+    __shared__ int sh_valid[64];
     unsigned int mask = 0xffffffffu;
     int lane = threadIdx.x & 31;
-    for (int pf = 0; pf < np; ++pf) {
-        double v = v_acc[pf];
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_down_sync(mask, v, off);
+    #pragma unroll 1
+    for (int p_base = p_begin; p_base < p_end; p_base += 64) {
+        const int tile_len = min(64, p_end - p_base);
+        if ((int)threadIdx.x < tile_len) {
+            const int t = (int)threadIdx.x;
+            const AuxShellGpu aux = aux_shells[p_base + t];
+            sh_aux[t] = aux;
+            const int lp = aux.lp;
+            const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : 6);
+            const int ao_rel = aux.ao_offset - aux_ao_base;
+            if (lp >= 0 && lp <= 2 && aux.ao_offset >= aux_ao_base && ao_rel >= 0 && ao_rel <= aux_ao_limit - np) {
+                sh_ao_rel[t] = ao_rel;
+                sh_np[t] = np;
+                sh_valid[t] = 1;
+            } else {
+                sh_valid[t] = 0;
+            }
         }
-        if (lane == 0 && v != 0.0) {
-            atomicAdd(&v_out[ao_rel + pf], v);
+        __syncthreads();
+        #pragma unroll 1
+        for (int t = 0; t < tile_len; ++t) {
+            if (!sh_valid[t]) continue;
+            const AuxShellGpu aux = sh_aux[t];
+            const int lp = aux.lp;
+            double est = valid_sp ? (aux.bound * q_pmax) : 0.0;
+            bool active = (est >= 1e-13 && est < 2e-2);
+            if (!__any_sync(mask, active)) continue;
+            const int np = sh_np[t];
+            double v_acc[6];
+            for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
+            if (active) {
+                eri3c_stream_fused_core_small_f32<1>(aux, aux_prims, sp, prim_pairs, p_local, v_acc, nullptr, nullptr);
+            }
+            const int ao_rel = sh_ao_rel[t];
+            for (int pf = 0; pf < np; ++pf) {
+                double v = v_acc[pf];
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+                if (lane == 0 && v != 0.0) atomicAdd(&v_out[ao_rel + pf], v);
+            }
         }
+        __syncthreads();
     }
 }
 
@@ -7644,56 +7704,90 @@ extern "C" __global__ void eri3c_stream_pass1_highl_f32_kernel(
     int n_shell_pairs,
     int width,
     int aux_ao_base,
-    int aux_ao_limit
+    int aux_ao_limit,
+    const double* __restrict__ sp_q_pmax
 ) {
     int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int p_idx = (int)blockIdx.y;
-    if (p_idx >= n_aux_shells) return;
-    const AuxShellGpu aux = aux_shells[p_idx];
-    const int lp = aux.lp;
-    if (lp < 0 || lp > 3) return;
-    const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : ((lp == 2) ? 6 : 10));
-    const int ao_rel = aux.ao_offset - aux_ao_base;
-    if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) return;
-
-    double v_acc[10];
-    for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
-
-    if (sp_idx < n_shell_pairs) {
-        const ShellPair3CGpu sp = shell_pairs[sp_idx];
-        const int li = sp.li;
-        const int lj = sp.lj;
-        if (li >= 0 && li <= 2 && lj >= 0 && lj <= 2 && !(lp <= 2 && li + lj <= 2)) {
+    bool valid_sp = (sp_idx < n_shell_pairs);
+    ShellPair3CGpu sp;
+    int li = 0, lj = 0, n_cols = 0;
+    bool sp_small = false;
+    double q_pmax = 0.0;
+    double p_local[36];
+    if (valid_sp) {
+        sp = shell_pairs[sp_idx];
+        li = sp.li;
+        lj = sp.lj;
+        if (li < 0 || li > 2 || lj < 0 || lj > 2) {
+            valid_sp = false;
+        } else {
             const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
             const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
-            const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
-            if (sp.col_offset >= 0 && sp.col_offset <= width - n_cols) {
-                double p_local[36];
-                double p_max = 0.0;
-                for (int c = 0; c < n_cols; ++c) {
-                    double pv = p_packed[sp.col_offset + c];
-                    p_local[c] = pv;
-                    double apv = fabs(pv);
-                    if (apv > p_max) p_max = apv;
-                }
-                double est = aux.bound * sp.q_ij * p_max;
-                if (est >= 1e-13 && est < 2e-6 && (lp + li + lj) <= 5) {
-                    eri3c_stream_fused_core<float, 1>(aux, aux_prims, sp, prim_pairs, p_local, v_acc, nullptr, nullptr);
+            n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+            sp_small = (li + lj <= 2);
+            if (sp.col_offset < 0 || sp.col_offset > width - n_cols) {
+                valid_sp = false;
+            } else {
+                q_pmax = sp_q_pmax[sp_idx];
+                if (q_pmax <= 0.0) {
+                    valid_sp = false;
+                } else {
+                    for (int c = 0; c < n_cols; ++c) p_local[c] = p_packed[sp.col_offset + c];
                 }
             }
         }
     }
-
+    const int ny = (int)gridDim.y;
+    const int p_chunk = (n_aux_shells + ny - 1) / ny;
+    const int p_begin = (int)blockIdx.y * p_chunk;
+    const int p_end = min(n_aux_shells, p_begin + p_chunk);
+    __shared__ AuxShellGpu sh_aux[64];
+    __shared__ int sh_ao_rel[64];
+    __shared__ int sh_np[64];
+    __shared__ int sh_valid[64];
     unsigned int mask = 0xffffffffu;
     int lane = threadIdx.x & 31;
-    for (int pf = 0; pf < np; ++pf) {
-        double v = v_acc[pf];
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_down_sync(mask, v, off);
+    #pragma unroll 1
+    for (int p_base = p_begin; p_base < p_end; p_base += 64) {
+        const int tile_len = min(64, p_end - p_base);
+        if ((int)threadIdx.x < tile_len) {
+            const int t = (int)threadIdx.x;
+            const AuxShellGpu aux = aux_shells[p_base + t];
+            sh_aux[t] = aux;
+            const int lp = aux.lp;
+            const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : ((lp == 2) ? 6 : 10));
+            const int ao_rel = aux.ao_offset - aux_ao_base;
+            if (lp >= 0 && lp <= 3 && aux.ao_offset >= aux_ao_base && ao_rel >= 0 && ao_rel <= aux_ao_limit - np) {
+                sh_ao_rel[t] = ao_rel;
+                sh_np[t] = np;
+                sh_valid[t] = 1;
+            } else {
+                sh_valid[t] = 0;
+            }
         }
-        if (lane == 0 && v != 0.0) {
-            atomicAdd(&v_out[ao_rel + pf], v);
+        __syncthreads();
+        #pragma unroll 1
+        for (int t = 0; t < tile_len; ++t) {
+            if (!sh_valid[t]) continue;
+            const AuxShellGpu aux = sh_aux[t];
+            const int lp = aux.lp;
+            double est = valid_sp ? (aux.bound * q_pmax) : 0.0;
+            bool active = valid_sp && !(sp_small && lp <= 2) && (lp + li + lj) <= 5 && (est >= 1e-13 && est < 2e-2);
+            if (!__any_sync(mask, active)) continue;
+            const int np = sh_np[t];
+            double v_acc[10];
+            for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
+            if (active) {
+                eri3c_stream_fused_core<float, 1>(aux, aux_prims, sp, prim_pairs, p_local, v_acc, nullptr, nullptr);
+            }
+            const int ao_rel = sh_ao_rel[t];
+            for (int pf = 0; pf < np; ++pf) {
+                double v = v_acc[pf];
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+                if (lane == 0 && v != 0.0) atomicAdd(&v_out[ao_rel + pf], v);
+            }
         }
+        __syncthreads();
     }
 }
 
@@ -7708,226 +7802,145 @@ extern "C" __global__ void eri3c_stream_pass1_exact_f64_kernel(
     int n_shell_pairs,
     int width,
     int aux_ao_base,
-    int aux_ao_limit
+    int aux_ao_limit,
+    const double* __restrict__ sp_q_pmax
 ) {
     int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int p_idx = (int)blockIdx.y;
-    if (p_idx >= n_aux_shells) return;
-    const AuxShellGpu aux = aux_shells[p_idx];
-    const int lp = aux.lp;
-    if (lp < 0 || lp > 3) return;
-    const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : ((lp == 2) ? 6 : 10));
-    const int ao_rel = aux.ao_offset - aux_ao_base;
-    if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) return;
-
-    double v_acc[10];
-    for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
-
-    if (sp_idx < n_shell_pairs) {
-        const ShellPair3CGpu sp = shell_pairs[sp_idx];
-        const int li = sp.li;
-        const int lj = sp.lj;
-        if (li >= 0 && li <= 2 && lj >= 0 && lj <= 2 && !(lp <= 2 && li + lj <= 2)) {
+    bool valid_sp = (sp_idx < n_shell_pairs);
+    ShellPair3CGpu sp;
+    int li = 0, lj = 0, n_cols = 0;
+    bool sp_small = false;
+    double q_pmax = 0.0;
+    double p_local[36];
+    if (valid_sp) {
+        sp = shell_pairs[sp_idx];
+        li = sp.li;
+        lj = sp.lj;
+        if (li < 0 || li > 2 || lj < 0 || lj > 2) {
+            valid_sp = false;
+        } else {
             const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
             const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
-            const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
-            if (sp.col_offset >= 0 && sp.col_offset <= width - n_cols) {
-                double p_local[36];
-                double p_max = 0.0;
-                for (int c = 0; c < n_cols; ++c) {
-                    double pv = p_packed[sp.col_offset + c];
-                    p_local[c] = pv;
-                    double apv = fabs(pv);
-                    if (apv > p_max) p_max = apv;
-                }
-                double est = aux.bound * sp.q_ij * p_max;
-                if (est >= 2e-6 || ((lp + li + lj) > 5 && est >= 1e-13)) {
-                    eri3c_stream_fused_core<double, 1>(aux, aux_prims, sp, prim_pairs, p_local, v_acc, nullptr, nullptr);
+            n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+            sp_small = (li + lj <= 2);
+            if (sp.col_offset < 0 || sp.col_offset > width - n_cols) {
+                valid_sp = false;
+            } else {
+                q_pmax = sp_q_pmax[sp_idx];
+                if (q_pmax <= 0.0) {
+                    valid_sp = false;
+                } else {
+                    for (int c = 0; c < n_cols; ++c) p_local[c] = p_packed[sp.col_offset + c];
                 }
             }
         }
     }
-
+    const int ny = (int)gridDim.y;
+    const int p_chunk = (n_aux_shells + ny - 1) / ny;
+    const int p_begin = (int)blockIdx.y * p_chunk;
+    const int p_end = min(n_aux_shells, p_begin + p_chunk);
+    __shared__ AuxShellGpu sh_aux[64];
+    __shared__ int sh_ao_rel[64];
+    __shared__ int sh_np[64];
+    __shared__ int sh_valid[64];
     unsigned int mask = 0xffffffffu;
     int lane = threadIdx.x & 31;
-    for (int pf = 0; pf < np; ++pf) {
-        double v = v_acc[pf];
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_down_sync(mask, v, off);
+    #pragma unroll 1
+    for (int p_base = p_begin; p_base < p_end; p_base += 64) {
+        const int tile_len = min(64, p_end - p_base);
+        if ((int)threadIdx.x < tile_len) {
+            const int t = (int)threadIdx.x;
+            const AuxShellGpu aux = aux_shells[p_base + t];
+            sh_aux[t] = aux;
+            const int lp = aux.lp;
+            const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : ((lp == 2) ? 6 : 10));
+            const int ao_rel = aux.ao_offset - aux_ao_base;
+            if (lp >= 0 && lp <= 3 && aux.ao_offset >= aux_ao_base && ao_rel >= 0 && ao_rel <= aux_ao_limit - np) {
+                sh_ao_rel[t] = ao_rel;
+                sh_np[t] = np;
+                sh_valid[t] = 1;
+            } else {
+                sh_valid[t] = 0;
+            }
         }
-        if (lane == 0 && v != 0.0) {
-            atomicAdd(&v_out[ao_rel + pf], v);
+        __syncthreads();
+        #pragma unroll 1
+        for (int t = 0; t < tile_len; ++t) {
+            if (!sh_valid[t]) continue;
+            const AuxShellGpu aux = sh_aux[t];
+            const int lp = aux.lp;
+            double est = valid_sp ? (aux.bound * q_pmax) : 0.0;
+            bool active = valid_sp && !(sp_small && lp <= 2) && (est >= 2e-2 || ((lp + li + lj) > 5 && est >= 1e-13));
+            if (!__any_sync(mask, active)) continue;
+            const int np = sh_np[t];
+            double v_acc[10];
+            for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
+            if (active) {
+                eri3c_stream_fused_core<double, 1>(aux, aux_prims, sp, prim_pairs, p_local, v_acc, nullptr, nullptr);
+            }
+            const int ao_rel = sh_ao_rel[t];
+            for (int pf = 0; pf < np; ++pf) {
+                double v = v_acc[pf];
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+                if (lane == 0 && v != 0.0) atomicAdd(&v_out[ao_rel + pf], v);
+            }
         }
+        __syncthreads();
     }
 }
 
-extern "C" __global__ void eri3c_stream_pass2_small_f32_kernel(
-    const AuxShellGpu* __restrict__ aux_shells,
-    const AuxPrimGpu* __restrict__ aux_prims,
-    const ShellPair3CGpu* __restrict__ shell_pairs,
-    const PrimPair3CGpu* __restrict__ prim_pairs,
-    const double* __restrict__ x_chunk,
-    double* __restrict__ j_packed,
-    int n_aux_shells,
-    int n_shell_pairs,
-    int width,
-    int aux_ao_base,
-    int aux_ao_limit
-) {
-    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (sp_idx >= n_shell_pairs) return;
-    const ShellPair3CGpu sp = shell_pairs[sp_idx];
-    const int li = sp.li;
-    const int lj = sp.lj;
-    if (li < 0 || lj < 0 || li + lj > 2) return;
-    const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
-    const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
-    const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
-    if (sp.col_offset < 0 || sp.col_offset > width - n_cols) return;
-
-    double j_acc[9];
-    for (int c = 0; c < n_cols; ++c) j_acc[c] = 0.0;
-
-    for (int p_idx = 0; p_idx < n_aux_shells; ++p_idx) {
-        const AuxShellGpu aux = aux_shells[p_idx];
-        const int lp = aux.lp;
-        if (lp < 0 || lp > 2) continue;
-        const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : 6);
-        const int ao_rel = aux.ao_offset - aux_ao_base;
-        if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) continue;
-
-        double x_local[6];
-        double x_max = 0.0;
-        for (int pf = 0; pf < np; ++pf) {
-            double xv = x_chunk[ao_rel + pf];
-            x_local[pf] = xv;
-            double axv = fabs(xv);
-            if (axv > x_max) x_max = axv;
-        }
-        double est = aux.bound * sp.q_ij * x_max;
-        if (est < 1e-13 || est >= 2e-6) continue;
-        eri3c_stream_fused_core_small_f32<2>(aux, aux_prims, sp, prim_pairs, nullptr, nullptr, x_local, j_acc);
-    }
-
-    for (int c = 0; c < n_cols; ++c) {
-        if (j_acc[c] != 0.0) {
-            j_packed[sp.col_offset + c] += j_acc[c];
-        }
-    }
+extern "C" __global__ void eri3c_stream_pass2_small_f32_kernel(const AuxShellGpu* __restrict__ aux_shells,const AuxPrimGpu* __restrict__ aux_prims,const ShellPair3CGpu* __restrict__ shell_pairs,const PrimPair3CGpu* __restrict__ prim_pairs,const double* __restrict__ x_chunk,double* __restrict__ j_packed,int n_aux_shells,int n_shell_pairs,int width,int aux_ao_base,int aux_ao_limit){
+int sp_idx=(int)(blockIdx.x*blockDim.x+threadIdx.x);bool valid_sp=(sp_idx<n_shell_pairs);ShellPair3CGpu sp;int n_cols=0;
+if(valid_sp){sp=shell_pairs[sp_idx];const int li=sp.li,lj=sp.lj;if(li<0||lj<0||li+lj>2)valid_sp=false;else{const int ni=(li==0)?1:((li==1)?3:6);const int nj=(lj==0)?1:((lj==1)?3:6);n_cols=sp.same_shell?(ni*(ni+1)/2):(ni*nj);if(sp.col_offset<0||sp.col_offset>width-n_cols)valid_sp=false;}}
+double j_acc[9];for(int c=0;c<n_cols;++c)j_acc[c]=0.0;
+const int ny=(int)gridDim.y,p_chunk=(n_aux_shells+ny-1)/ny,p_begin=(int)blockIdx.y*p_chunk,p_end=min(n_aux_shells,p_begin+p_chunk);
+__shared__ AuxShellGpu sh_aux[64];__shared__ double sh_x[64*6];__shared__ double sh_xmax[64];__shared__ int sh_valid[64];
+#pragma unroll 1
+for(int p_base=p_begin;p_base<p_end;p_base+=64){const int tile_len=min(64,p_end-p_base);
+if((int)threadIdx.x<tile_len){const int t=(int)threadIdx.x;const AuxShellGpu aux=aux_shells[p_base+t];sh_aux[t]=aux;const int lp=aux.lp,np=(lp==0)?1:((lp==1)?3:6),ao_rel=aux.ao_offset-aux_ao_base;
+if(lp>=0&&lp<=2&&aux.ao_offset>=aux_ao_base&&ao_rel>=0&&ao_rel<=aux_ao_limit-np){double xmax=0.0;for(int pf=0;pf<np;++pf){double xv=x_chunk[ao_rel+pf];sh_x[t*6+pf]=xv;double axv=fabs(xv);if(axv>xmax)xmax=axv;}sh_xmax[t]=xmax;sh_valid[t]=1;}else{sh_xmax[t]=0.0;sh_valid[t]=0;}}
+__syncthreads();
+if(valid_sp){
+#pragma unroll 1
+for(int t=0;t<tile_len;++t){if(!sh_valid[t])continue;const AuxShellGpu aux=sh_aux[t];double est=aux.bound*sp.q_ij*sh_xmax[t];if(est < 1e-13 || est >= 2e-2)continue;eri3c_stream_fused_core_small_f32<2>(aux,aux_prims,sp,prim_pairs,nullptr,nullptr,&sh_x[t*6],j_acc);}}
+__syncthreads();}
+if(valid_sp){for(int c=0;c<n_cols;++c){if(j_acc[c]!=0.0)atomicAdd(&j_packed[sp.col_offset+c],j_acc[c]);}}
 }
 
-extern "C" __global__ void eri3c_stream_pass2_highl_f32_kernel(
-    const AuxShellGpu* __restrict__ aux_shells,
-    const AuxPrimGpu* __restrict__ aux_prims,
-    const ShellPair3CGpu* __restrict__ shell_pairs,
-    const PrimPair3CGpu* __restrict__ prim_pairs,
-    const double* __restrict__ x_chunk,
-    double* __restrict__ j_packed,
-    int n_aux_shells,
-    int n_shell_pairs,
-    int width,
-    int aux_ao_base,
-    int aux_ao_limit
-) {
-    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (sp_idx >= n_shell_pairs) return;
-    const ShellPair3CGpu sp = shell_pairs[sp_idx];
-    const int li = sp.li;
-    const int lj = sp.lj;
-    if (li < 0 || li > 2 || lj < 0 || lj > 2) return;
-    const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
-    const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
-    const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
-    if (sp.col_offset < 0 || sp.col_offset > width - n_cols) return;
-
-    double j_acc[36];
-    for (int c = 0; c < n_cols; ++c) j_acc[c] = 0.0;
-    const bool sp_small = (li + lj <= 2);
-
-    for (int p_idx = 0; p_idx < n_aux_shells; ++p_idx) {
-        const AuxShellGpu aux = aux_shells[p_idx];
-        const int lp = aux.lp;
-        if (lp < 0 || lp > 3) continue;
-        if (sp_small && lp <= 2) continue;
-        const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : ((lp == 2) ? 6 : 10));
-        const int ao_rel = aux.ao_offset - aux_ao_base;
-        if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) continue;
-
-        double x_local[10];
-        double x_max = 0.0;
-        for (int pf = 0; pf < np; ++pf) {
-            double xv = x_chunk[ao_rel + pf];
-            x_local[pf] = xv;
-            double axv = fabs(xv);
-            if (axv > x_max) x_max = axv;
-        }
-        double est = aux.bound * sp.q_ij * x_max;
-        if (est < 1e-13 || est >= 2e-6 || (lp + li + lj) > 5) continue;
-        eri3c_stream_fused_core<float, 2>(aux, aux_prims, sp, prim_pairs, nullptr, nullptr, x_local, j_acc);
-    }
-
-    for (int c = 0; c < n_cols; ++c) {
-        if (j_acc[c] != 0.0) {
-            j_packed[sp.col_offset + c] += j_acc[c];
-        }
-    }
+extern "C" __global__ void eri3c_stream_pass2_highl_f32_kernel(const AuxShellGpu* __restrict__ aux_shells,const AuxPrimGpu* __restrict__ aux_prims,const ShellPair3CGpu* __restrict__ shell_pairs,const PrimPair3CGpu* __restrict__ prim_pairs,const double* __restrict__ x_chunk,double* __restrict__ j_packed,int n_aux_shells,int n_shell_pairs,int width,int aux_ao_base,int aux_ao_limit){
+int sp_idx=(int)(blockIdx.x*blockDim.x+threadIdx.x);bool valid_sp=(sp_idx<n_shell_pairs);ShellPair3CGpu sp;int li=0,lj=0,n_cols=0;bool sp_small=false;
+if(valid_sp){sp=shell_pairs[sp_idx];li=sp.li;lj=sp.lj;if(li<0||li>2||lj<0||lj>2)valid_sp=false;else{const int ni=(li==0)?1:((li==1)?3:6);const int nj=(lj==0)?1:((lj==1)?3:6);n_cols=sp.same_shell?(ni*(ni+1)/2):(ni*nj);if(sp.col_offset<0||sp.col_offset>width-n_cols)valid_sp=false;sp_small=(li+lj<=2);}}
+double j_acc[36];for(int c=0;c<n_cols;++c)j_acc[c]=0.0;
+const int ny=(int)gridDim.y,p_chunk=(n_aux_shells+ny-1)/ny,p_begin=(int)blockIdx.y*p_chunk,p_end=min(n_aux_shells,p_begin+p_chunk);
+__shared__ AuxShellGpu sh_aux[64];__shared__ double sh_x[64*10];__shared__ double sh_xmax[64];__shared__ int sh_valid[64];
+#pragma unroll 1
+for(int p_base=p_begin;p_base<p_end;p_base+=64){const int tile_len=min(64,p_end-p_base);
+if((int)threadIdx.x<tile_len){const int t=(int)threadIdx.x;const AuxShellGpu aux=aux_shells[p_base+t];sh_aux[t]=aux;const int lp=aux.lp,np=(lp==0)?1:((lp==1)?3:((lp==2)?6:10)),ao_rel=aux.ao_offset-aux_ao_base;
+if(lp>=0&&lp<=3&&aux.ao_offset>=aux_ao_base&&ao_rel>=0&&ao_rel<=aux_ao_limit-np){double xmax=0.0;for(int pf=0;pf<np;++pf){double xv=x_chunk[ao_rel+pf];sh_x[t*10+pf]=xv;double axv=fabs(xv);if(axv>xmax)xmax=axv;}sh_xmax[t]=xmax;sh_valid[t]=1;}else{sh_xmax[t]=0.0;sh_valid[t]=0;}}
+__syncthreads();
+if(valid_sp){
+#pragma unroll 1
+for(int t=0;t<tile_len;++t){if(!sh_valid[t])continue;const AuxShellGpu aux=sh_aux[t];const int lp=aux.lp;if(sp_small&&lp<=2)continue;double est=aux.bound*sp.q_ij*sh_xmax[t];if(est < 1e-13 || est >= 2e-2 || (lp + li + lj) > 5)continue;eri3c_stream_fused_core<float, 2>(aux,aux_prims,sp,prim_pairs,nullptr,nullptr,&sh_x[t*10],j_acc);}}
+__syncthreads();}
+if(valid_sp){for(int c=0;c<n_cols;++c){if(j_acc[c]!=0.0)atomicAdd(&j_packed[sp.col_offset+c],j_acc[c]);}}
 }
 
-extern "C" __global__ void eri3c_stream_pass2_exact_f64_kernel(
-    const AuxShellGpu* __restrict__ aux_shells,
-    const AuxPrimGpu* __restrict__ aux_prims,
-    const ShellPair3CGpu* __restrict__ shell_pairs,
-    const PrimPair3CGpu* __restrict__ prim_pairs,
-    const double* __restrict__ x_chunk,
-    double* __restrict__ j_packed,
-    int n_aux_shells,
-    int n_shell_pairs,
-    int width,
-    int aux_ao_base,
-    int aux_ao_limit
-) {
-    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (sp_idx >= n_shell_pairs) return;
-    const ShellPair3CGpu sp = shell_pairs[sp_idx];
-    const int li = sp.li;
-    const int lj = sp.lj;
-    if (li < 0 || li > 2 || lj < 0 || lj > 2) return;
-    const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
-    const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
-    const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
-    if (sp.col_offset < 0 || sp.col_offset > width - n_cols) return;
-
-    double j_acc[36];
-    for (int c = 0; c < n_cols; ++c) j_acc[c] = 0.0;
-    const bool sp_small = (li + lj <= 2);
-
-    for (int p_idx = 0; p_idx < n_aux_shells; ++p_idx) {
-        const AuxShellGpu aux = aux_shells[p_idx];
-        const int lp = aux.lp;
-        if (lp < 0 || lp > 3) continue;
-        if (sp_small && lp <= 2) continue;
-        const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : ((lp == 2) ? 6 : 10));
-        const int ao_rel = aux.ao_offset - aux_ao_base;
-        if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) continue;
-
-        double x_local[10];
-        double x_max = 0.0;
-        for (int pf = 0; pf < np; ++pf) {
-            double xv = x_chunk[ao_rel + pf];
-            x_local[pf] = xv;
-            double axv = fabs(xv);
-            if (axv > x_max) x_max = axv;
-        }
-        double est = aux.bound * sp.q_ij * x_max;
-        if (est < 2e-6 && !((lp + li + lj) > 5 && est >= 1e-13)) continue;
-        eri3c_stream_fused_core<double, 2>(aux, aux_prims, sp, prim_pairs, nullptr, nullptr, x_local, j_acc);
-    }
-
-    for (int c = 0; c < n_cols; ++c) {
-        if (j_acc[c] != 0.0) {
-            j_packed[sp.col_offset + c] += j_acc[c];
-        }
-    }
+extern "C" __global__ void eri3c_stream_pass2_exact_f64_kernel(const AuxShellGpu* __restrict__ aux_shells,const AuxPrimGpu* __restrict__ aux_prims,const ShellPair3CGpu* __restrict__ shell_pairs,const PrimPair3CGpu* __restrict__ prim_pairs,const double* __restrict__ x_chunk,double* __restrict__ j_packed,int n_aux_shells,int n_shell_pairs,int width,int aux_ao_base,int aux_ao_limit){
+int sp_idx=(int)(blockIdx.x*blockDim.x+threadIdx.x);bool valid_sp=(sp_idx<n_shell_pairs);ShellPair3CGpu sp;int li=0,lj=0,n_cols=0;bool sp_small=false;
+if(valid_sp){sp=shell_pairs[sp_idx];li=sp.li;lj=sp.lj;if(li<0||li>2||lj<0||lj>2)valid_sp=false;else{const int ni=(li==0)?1:((li==1)?3:6);const int nj=(lj==0)?1:((lj==1)?3:6);n_cols=sp.same_shell?(ni*(ni+1)/2):(ni*nj);if(sp.col_offset<0||sp.col_offset>width-n_cols)valid_sp=false;sp_small=(li+lj<=2);}}
+double j_acc[36];for(int c=0;c<n_cols;++c)j_acc[c]=0.0;
+const int ny=(int)gridDim.y,p_chunk=(n_aux_shells+ny-1)/ny,p_begin=(int)blockIdx.y*p_chunk,p_end=min(n_aux_shells,p_begin+p_chunk);
+__shared__ AuxShellGpu sh_aux[64];__shared__ double sh_x[64*10];__shared__ double sh_xmax[64];__shared__ int sh_valid[64];
+#pragma unroll 1
+for(int p_base=p_begin;p_base<p_end;p_base+=64){const int tile_len=min(64,p_end-p_base);
+if((int)threadIdx.x<tile_len){const int t=(int)threadIdx.x;const AuxShellGpu aux=aux_shells[p_base+t];sh_aux[t]=aux;const int lp=aux.lp,np=(lp==0)?1:((lp==1)?3:((lp==2)?6:10)),ao_rel=aux.ao_offset-aux_ao_base;
+if(lp>=0&&lp<=3&&aux.ao_offset>=aux_ao_base&&ao_rel>=0&&ao_rel<=aux_ao_limit-np){double xmax=0.0;for(int pf=0;pf<np;++pf){double xv=x_chunk[ao_rel+pf];sh_x[t*10+pf]=xv;double axv=fabs(xv);if(axv>xmax)xmax=axv;}sh_xmax[t]=xmax;sh_valid[t]=1;}else{sh_xmax[t]=0.0;sh_valid[t]=0;}}
+__syncthreads();
+if(valid_sp){
+#pragma unroll 1
+for(int t=0;t<tile_len;++t){if(!sh_valid[t])continue;const AuxShellGpu aux=sh_aux[t];const int lp=aux.lp;if(sp_small&&lp<=2)continue;double est=aux.bound*sp.q_ij*sh_xmax[t];if(est < 2e-2 && !((lp + li + lj) > 5 && est >= 1e-13))continue;eri3c_stream_fused_core<double, 2>(aux,aux_prims,sp,prim_pairs,nullptr,nullptr,&sh_x[t*10],j_acc);}}
+__syncthreads();}
+if(valid_sp){for(int c=0;c<n_cols;++c){if(j_acc[c]!=0.0)atomicAdd(&j_packed[sp.col_offset+c],j_acc[c]);}}
 }
 
 
@@ -8146,106 +8159,107 @@ extern "C" __global__ void eri3c_stream_pass1_small_f64_kernel(
     int n_shell_pairs,
     int width,
     int aux_ao_base,
-    int aux_ao_limit
+    int aux_ao_limit,
+    const double* __restrict__ sp_q_pmax
 ) {
     int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int p_idx = (int)blockIdx.y;
-    if (p_idx >= n_aux_shells) return;
-    const AuxShellGpu aux = aux_shells[p_idx];
-    const int lp = aux.lp;
-    if (lp < 0 || lp > 2) return;
-    const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : 6);
-    const int ao_rel = aux.ao_offset - aux_ao_base;
-    if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) return;
-
-    double v_acc[6];
-    for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
-
-    if (sp_idx < n_shell_pairs) {
-        const ShellPair3CGpu sp = shell_pairs[sp_idx];
-        const int li = sp.li;
-        const int lj = sp.lj;
-        if (li >= 0 && lj >= 0 && li + lj <= 2) {
+    bool valid_sp = (sp_idx < n_shell_pairs);
+    ShellPair3CGpu sp;
+    int li = 0, lj = 0, n_cols = 0;
+    double q_pmax = 0.0;
+    double p_local[9];
+    if (valid_sp) {
+        sp = shell_pairs[sp_idx];
+        li = sp.li;
+        lj = sp.lj;
+        if (li < 0 || lj < 0 || li + lj > 2) {
+            valid_sp = false;
+        } else {
             const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
             const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
-            const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
-            if (sp.col_offset >= 0 && sp.col_offset <= width - n_cols) {
-                double p_local[9];
-                double p_max = 0.0;
-                for (int c = 0; c < n_cols; ++c) {
-                    double pv = p_packed[sp.col_offset + c];
-                    p_local[c] = pv;
-                    double apv = fabs(pv);
-                    if (apv > p_max) p_max = apv;
-                }
-                double est = aux.bound * sp.q_ij * p_max;
-                if (est >= 2e-6) {
-                    eri3c_stream_fused_core_small_f64<1>(aux, aux_prims, sp, prim_pairs, p_local, v_acc, nullptr, nullptr);
+            n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+            if (sp.col_offset < 0 || sp.col_offset > width - n_cols) {
+                valid_sp = false;
+            } else {
+                q_pmax = sp_q_pmax[sp_idx];
+                if (q_pmax <= 0.0) {
+                    valid_sp = false;
+                } else {
+                    for (int c = 0; c < n_cols; ++c) p_local[c] = p_packed[sp.col_offset + c];
                 }
             }
         }
     }
-
+    const int ny = (int)gridDim.y;
+    const int p_chunk = (n_aux_shells + ny - 1) / ny;
+    const int p_begin = (int)blockIdx.y * p_chunk;
+    const int p_end = min(n_aux_shells, p_begin + p_chunk);
+    __shared__ AuxShellGpu sh_aux[64];
+    __shared__ int sh_ao_rel[64];
+    __shared__ int sh_np[64];
+    __shared__ int sh_valid[64];
     unsigned int mask = 0xffffffffu;
     int lane = threadIdx.x & 31;
-    for (int pf = 0; pf < np; ++pf) {
-        double v = v_acc[pf];
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
-        if (lane == 0 && v != 0.0) atomicAdd(&v_out[ao_rel + pf], v);
+    #pragma unroll 1
+    for (int p_base = p_begin; p_base < p_end; p_base += 64) {
+        const int tile_len = min(64, p_end - p_base);
+        if ((int)threadIdx.x < tile_len) {
+            const int t = (int)threadIdx.x;
+            const AuxShellGpu aux = aux_shells[p_base + t];
+            sh_aux[t] = aux;
+            const int lp = aux.lp;
+            const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : 6);
+            const int ao_rel = aux.ao_offset - aux_ao_base;
+            if (lp >= 0 && lp <= 2 && aux.ao_offset >= aux_ao_base && ao_rel >= 0 && ao_rel <= aux_ao_limit - np) {
+                sh_ao_rel[t] = ao_rel;
+                sh_np[t] = np;
+                sh_valid[t] = 1;
+            } else {
+                sh_valid[t] = 0;
+            }
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int t = 0; t < tile_len; ++t) {
+            if (!sh_valid[t]) continue;
+            const AuxShellGpu aux = sh_aux[t];
+            const int lp = aux.lp;
+            double est = valid_sp ? (aux.bound * q_pmax) : 0.0;
+            bool active = (est >= 2e-2);
+            if (!__any_sync(mask, active)) continue;
+            const int np = sh_np[t];
+            double v_acc[6];
+            for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
+            if (active) {
+                eri3c_stream_fused_core_small_f64<1>(aux, aux_prims, sp, prim_pairs, p_local, v_acc, nullptr, nullptr);
+            }
+            const int ao_rel = sh_ao_rel[t];
+            for (int pf = 0; pf < np; ++pf) {
+                double v = v_acc[pf];
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+                if (lane == 0 && v != 0.0) atomicAdd(&v_out[ao_rel + pf], v);
+            }
+        }
+        __syncthreads();
     }
 }
 
-extern "C" __global__ void eri3c_stream_pass2_small_f64_kernel(
-    const AuxShellGpu* __restrict__ aux_shells,
-    const AuxPrimGpu* __restrict__ aux_prims,
-    const ShellPair3CGpu* __restrict__ shell_pairs,
-    const PrimPair3CGpu* __restrict__ prim_pairs,
-    const double* __restrict__ x_chunk,
-    double* __restrict__ j_packed,
-    int n_aux_shells,
-    int n_shell_pairs,
-    int width,
-    int aux_ao_base,
-    int aux_ao_limit
-) {
-    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (sp_idx >= n_shell_pairs) return;
-    const ShellPair3CGpu sp = shell_pairs[sp_idx];
-    const int li = sp.li;
-    const int lj = sp.lj;
-    if (li < 0 || lj < 0 || li + lj > 2) return;
-    const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
-    const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
-    const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
-    if (sp.col_offset < 0 || sp.col_offset > width - n_cols) return;
-
-    double j_acc[9];
-    for (int c = 0; c < n_cols; ++c) j_acc[c] = 0.0;
-
-    for (int p_idx = 0; p_idx < n_aux_shells; ++p_idx) {
-        const AuxShellGpu aux = aux_shells[p_idx];
-        const int lp = aux.lp;
-        if (lp < 0 || lp > 2) continue;
-        const int np = (lp == 0) ? 1 : ((lp == 1) ? 3 : 6);
-        const int ao_rel = aux.ao_offset - aux_ao_base;
-        if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) continue;
-
-        double x_local[6];
-        double x_max = 0.0;
-        for (int pf = 0; pf < np; ++pf) {
-            double xv = x_chunk[ao_rel + pf];
-            x_local[pf] = xv;
-            double axv = fabs(xv);
-            if (axv > x_max) x_max = axv;
-        }
-        double est = aux.bound * sp.q_ij * x_max;
-        if (est < 2e-6) continue;
-        eri3c_stream_fused_core_small_f64<2>(aux, aux_prims, sp, prim_pairs, nullptr, nullptr, x_local, j_acc);
-    }
-
-    for (int c = 0; c < n_cols; ++c) {
-        if (j_acc[c] != 0.0) j_packed[sp.col_offset + c] += j_acc[c];
-    }
+extern "C" __global__ void eri3c_stream_pass2_small_f64_kernel(const AuxShellGpu* __restrict__ aux_shells,const AuxPrimGpu* __restrict__ aux_prims,const ShellPair3CGpu* __restrict__ shell_pairs,const PrimPair3CGpu* __restrict__ prim_pairs,const double* __restrict__ x_chunk,double* __restrict__ j_packed,int n_aux_shells,int n_shell_pairs,int width,int aux_ao_base,int aux_ao_limit){
+int sp_idx=(int)(blockIdx.x*blockDim.x+threadIdx.x);bool valid_sp=(sp_idx<n_shell_pairs);ShellPair3CGpu sp;int n_cols=0;
+if(valid_sp){sp=shell_pairs[sp_idx];const int li=sp.li,lj=sp.lj;if(li<0||lj<0||li+lj>2)valid_sp=false;else{const int ni=(li==0)?1:((li==1)?3:6);const int nj=(lj==0)?1:((lj==1)?3:6);n_cols=sp.same_shell?(ni*(ni+1)/2):(ni*nj);if(sp.col_offset<0||sp.col_offset>width-n_cols)valid_sp=false;}}
+double j_acc[9];for(int c=0;c<n_cols;++c)j_acc[c]=0.0;
+const int ny=(int)gridDim.y,p_chunk=(n_aux_shells+ny-1)/ny,p_begin=(int)blockIdx.y*p_chunk,p_end=min(n_aux_shells,p_begin+p_chunk);
+__shared__ AuxShellGpu sh_aux[64];__shared__ double sh_x[64*6];__shared__ double sh_xmax[64];__shared__ int sh_valid[64];
+#pragma unroll 1
+for(int p_base=p_begin;p_base<p_end;p_base+=64){const int tile_len=min(64,p_end-p_base);
+if((int)threadIdx.x<tile_len){const int t=(int)threadIdx.x;const AuxShellGpu aux=aux_shells[p_base+t];sh_aux[t]=aux;const int lp=aux.lp,np=(lp==0)?1:((lp==1)?3:6),ao_rel=aux.ao_offset-aux_ao_base;
+if(lp>=0&&lp<=2&&aux.ao_offset>=aux_ao_base&&ao_rel>=0&&ao_rel<=aux_ao_limit-np){double xmax=0.0;for(int pf=0;pf<np;++pf){double xv=x_chunk[ao_rel+pf];sh_x[t*6+pf]=xv;double axv=fabs(xv);if(axv>xmax)xmax=axv;}sh_xmax[t]=xmax;sh_valid[t]=1;}else{sh_xmax[t]=0.0;sh_valid[t]=0;}}
+__syncthreads();
+if(valid_sp){
+#pragma unroll 1
+for(int t=0;t<tile_len;++t){if(!sh_valid[t])continue;const AuxShellGpu aux=sh_aux[t];double est=aux.bound*sp.q_ij*sh_xmax[t];if(est < 2e-2)continue;eri3c_stream_fused_core_small_f64<2>(aux,aux_prims,sp,prim_pairs,nullptr,nullptr,&sh_x[t*6],j_acc);}}
+__syncthreads();}
+if(valid_sp){for(int c=0;c<n_cols;++c){if(j_acc[c]!=0.0)atomicAdd(&j_packed[sp.col_offset+c],j_acc[c]);}}
 }
 
 extern "C" __global__ void eri3c_build_packed_f32_kernel(
@@ -15777,9 +15791,11 @@ struct RijStreamEntry {
     uint64_t d_v = 0;
     uint64_t d_x = 0;
     uint64_t d_j = 0;
+    uint64_t d_sp_q_pmax = 0;
     int max_chunk_n_aux = 0;
     int width = 0;
     int n_shell_pairs = 0;
+    int sp_small_end = 0;
     int n_aux_shells = 0;
     bool p_uploaded = false;
     std::vector<AuxShellGpu> aux_shells;
@@ -15795,9 +15811,10 @@ struct RijStreamEntry {
             if (d_v) cuMemFree(d_v);
             if (d_x) cuMemFree(d_x);
             if (d_j) cuMemFree(d_j);
+            if (d_sp_q_pmax) cuMemFree(d_sp_q_pmax);
         }
         d_aux_sh = d_aux_pr = d_sp = d_pp = 0;
-        d_b_chunk = d_p = d_v = d_x = d_j = 0;
+        d_b_chunk = d_p = d_v = d_x = d_j = d_sp_q_pmax = 0;
         bytes = 0;
         max_chunk_n_aux = 0;
         width = 0;
@@ -16023,6 +16040,7 @@ struct CudaDriverApi {
     void* fn_eri3c = nullptr;
     void* fn_eri3c_pass1_fused = nullptr;
     void* fn_eri3c_pass2_fused = nullptr;
+    void* fn_eri3c_sp_q_pmax = nullptr;
     void* fn_eri3c_pass1_small_f32 = nullptr;
     void* fn_eri3c_pass1_highl_f32 = nullptr;
     void* fn_eri3c_pass1_small_f64 = nullptr;
@@ -16232,7 +16250,7 @@ struct CudaDriverApi {
             cuModuleUnload(rij_mod);
         }
         rij_mod = nullptr;
-        fn_rij_accum = fn_rij_v = fn_eri3c = fn_eri3c_pass1_fused = fn_eri3c_pass2_fused = fn_eri3c_pass1_small_f32 = fn_eri3c_pass1_highl_f32 = fn_eri3c_pass1_small_f64 = fn_eri3c_pass1_exact_f64 = fn_eri3c_pass2_small_f32 = fn_eri3c_pass2_small_f64 = fn_eri3c_pass2_highl_f32 = fn_eri3c_pass2_exact_f64 = fn_eri3c_f32 = fn_rij_accum_f32 = fn_rij_v_f32 = fn_rij_accum_batch = fn_rij_v_batch = fn_rij_accum_batch_f32 = fn_rij_v_batch_f32 = fn_zero_doubles = nullptr;
+        fn_rij_accum = fn_rij_v = fn_eri3c = fn_eri3c_pass1_fused = fn_eri3c_pass2_fused = fn_eri3c_sp_q_pmax = fn_eri3c_pass1_small_f32 = fn_eri3c_pass1_highl_f32 = fn_eri3c_pass1_small_f64 = fn_eri3c_pass1_exact_f64 = fn_eri3c_pass2_small_f32 = fn_eri3c_pass2_small_f64 = fn_eri3c_pass2_highl_f32 = fn_eri3c_pass2_exact_f64 = fn_eri3c_f32 = fn_rij_accum_f32 = fn_rij_v_f32 = fn_rij_accum_batch = fn_rij_v_batch = fn_rij_accum_batch_f32 = fn_rij_v_batch_f32 = fn_zero_doubles = nullptr;
         fn_vxc_rho = fn_vxc_accum = fn_vxc_eval_batch = fn_vxc_accum_batch = nullptr;
         fn_vxc_eval_rho_batch = fn_vxc_contract_rho_batch = fn_fxc_build_z = nullptr;
         fn_fxc_build_z_f32 = fn_fxc_build_z_mgga = fn_fxc_build_z_mgga_f32 = nullptr;
@@ -16423,6 +16441,7 @@ struct CudaDriverApi {
         cuModuleGetFunction(&fn_eri3c, rij_mod, "eri3c_build_packed_kernel");
         cuModuleGetFunction(&fn_eri3c_pass1_fused, rij_mod, "eri3c_stream_pass1_fused_kernel");
         cuModuleGetFunction(&fn_eri3c_pass2_fused, rij_mod, "eri3c_stream_pass2_fused_kernel");
+        cuModuleGetFunction(&fn_eri3c_sp_q_pmax, rij_mod, "eri3c_stream_sp_q_pmax_kernel");
         cuModuleGetFunction(&fn_eri3c_pass1_small_f32, rij_mod, "eri3c_stream_pass1_small_f32_kernel");
         cuModuleGetFunction(&fn_eri3c_pass1_highl_f32, rij_mod, "eri3c_stream_pass1_highl_f32_kernel");
         cuModuleGetFunction(&fn_eri3c_pass1_small_f64, rij_mod, "eri3c_stream_pass1_small_f64_kernel");
@@ -17281,7 +17300,7 @@ int calchem_cuda_rij_stream_upload(
     }
 
     size_t ash_b = 0, apr_b = 0, sp_b = 0, pp_b = 0, chk_cnt = 0, chk_b = 0, w_b = 0, a_b = 0;
-    size_t w2_b = 0, a2_b = 0, total_req = 0;
+    size_t w2_b = 0, a2_b = 0, qpm_b = 0, total_req = 0;
     const bool use_fused = (g_drv.fn_eri3c_pass1_fused != nullptr && g_drv.fn_eri3c_pass2_fused != nullptr);
     if (!safe_mul_sz((size_t)n_aux_shells, sizeof(AuxShellGpu), &ash_b)
         || !safe_mul_sz((size_t)n_aux_prims, sizeof(AuxPrimGpu), &apr_b)
@@ -17293,12 +17312,14 @@ int calchem_cuda_rij_stream_upload(
         || !safe_mul_sz((size_t)max_chunk_n_aux, sizeof(double), &a_b)
         || !safe_mul_sz(2, w_b, &w2_b)
         || !safe_mul_sz(2, a_b, &a2_b)
+        || !safe_mul_sz((size_t)n_shell_pairs, sizeof(double), &qpm_b)
         || !safe_add_sz(ash_b, apr_b, &total_req)
         || !safe_add_sz(total_req, sp_b, &total_req)
         || !safe_add_sz(total_req, pp_b, &total_req)
         || !safe_add_sz(total_req, chk_b, &total_req)
         || !safe_add_sz(total_req, w2_b, &total_req)
-        || !safe_add_sz(total_req, a2_b, &total_req)) {
+        || !safe_add_sz(total_req, a2_b, &total_req)
+        || !safe_add_sz(total_req, qpm_b, &total_req)) {
         return -2;
     }
 
@@ -17316,7 +17337,8 @@ int calchem_cuda_rij_stream_upload(
         || g_drv.cuMemAlloc(&entry.d_p, w_b) != 0
         || g_drv.cuMemAlloc(&entry.d_j, w_b) != 0
         || g_drv.cuMemAlloc(&entry.d_v, a_b) != 0
-        || g_drv.cuMemAlloc(&entry.d_x, a_b) != 0) {
+        || g_drv.cuMemAlloc(&entry.d_x, a_b) != 0
+        || g_drv.cuMemAlloc(&entry.d_sp_q_pmax, qpm_b) != 0) {
         entry.free_all(g_drv.cuMemFree);
         return -4;
     }
@@ -17331,6 +17353,21 @@ int calchem_cuda_rij_stream_upload(
     entry.max_chunk_n_aux = max_chunk_n_aux;
     entry.width = width;
     entry.n_shell_pairs = n_shell_pairs;
+    {
+        int small_end = 0;
+        bool seen_large = false;
+        bool contiguous = true;
+        for (int i = 0; i < n_shell_pairs; ++i) {
+            bool is_sm = (h_shell_pairs[i].li >= 0 && h_shell_pairs[i].lj >= 0 && (h_shell_pairs[i].li + h_shell_pairs[i].lj) <= 2);
+            if (is_sm) {
+                if (seen_large) { contiguous = false; break; }
+                small_end = i + 1;
+            } else {
+                seen_large = true;
+            }
+        }
+        entry.sp_small_end = contiguous ? small_end : n_shell_pairs;
+    }
     entry.n_aux_shells = n_aux_shells;
     entry.p_uploaded = false;
     entry.aux_shells.assign(h_aux_shells, h_aux_shells + n_aux_shells);
@@ -17352,6 +17389,15 @@ int calchem_cuda_rij_stream_pass1_begin(uint64_t stream_id, const double* h_p_pa
     if (g_drv.cuMemcpyHtoD(entry.d_p, h_p_packed, (size_t)width * sizeof(double)) != 0) {
         entry.p_uploaded = false;
         return -5;
+    }
+    if (g_drv.fn_eri3c_sp_q_pmax) {
+        const unsigned int qb = 128;
+        unsigned int qg = ((unsigned int)entry.n_shell_pairs + qb - 1) / qb;
+        void* pq[5] = { &entry.d_sp, &entry.d_p, &entry.d_sp_q_pmax, &entry.n_shell_pairs, &width };
+        if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_sp_q_pmax, qg, 1, 1, qb, 1, 1, 0, nullptr, pq, nullptr) != 0) {
+            entry.p_uploaded = false;
+            return -5;
+        }
     }
     entry.p_uploaded = true;
     return 0;
@@ -17388,6 +17434,15 @@ int calchem_cuda_rij_stream_pass1_v(
             entry.p_uploaded = false;
             return -5;
         }
+        if (g_drv.fn_eri3c_sp_q_pmax) {
+            const unsigned int qb = 128;
+            unsigned int qg = ((unsigned int)entry.n_shell_pairs + qb - 1) / qb;
+            void* pq[5] = { &entry.d_sp, &entry.d_p, &entry.d_sp_q_pmax, &entry.n_shell_pairs, &width };
+            if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_sp_q_pmax, qg, 1, 1, qb, 1, 1, 0, nullptr, pq, nullptr) != 0) {
+                entry.p_uploaded = false;
+                return -5;
+            }
+        }
         entry.p_uploaded = true;
     } else if (!entry.p_uploaded) {
         return -2;
@@ -17408,11 +17463,22 @@ int calchem_cuda_rij_stream_pass1_v(
             &d_aux_sh_slice, &entry.d_aux_pr, &entry.d_sp, &entry.d_pp,
             &entry.d_p, &entry.d_v, &chunk_n_shells, &entry.n_shell_pairs, &width, &ao_start, &chunk_n_aux
         };
-        if (g_drv.fn_eri3c_pass1_small_f32 && g_drv.fn_eri3c_pass1_highl_f32 && g_drv.fn_eri3c_pass1_small_f64 && g_drv.fn_eri3c_pass1_exact_f64) {
-            if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_small_f32, grid_x, grid_y, 1, block_x, 1, 1, 0, nullptr, p_f1, nullptr) != 0
-                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_highl_f32, grid_x, grid_y, 1, block_x, 1, 1, 0, nullptr, p_f1, nullptr) != 0
-                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_small_f64, grid_x, grid_y, 1, block_x, 1, 1, 0, nullptr, p_f1, nullptr) != 0
-                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_exact_f64, grid_x, grid_y, 1, block_x, 1, 1, 0, nullptr, p_f1, nullptr) != 0
+        if (g_drv.fn_eri3c_pass1_small_f32 && g_drv.fn_eri3c_pass1_highl_f32 && g_drv.fn_eri3c_pass1_small_f64 && g_drv.fn_eri3c_pass1_exact_f64 && g_drv.fn_eri3c_sp_q_pmax) {
+            unsigned int grid_y1 = (chunk_n_shells >= 256) ? 16u : 1u;
+            int n_sp_sm = entry.sp_small_end;
+            unsigned int gx_sm = (n_sp_sm > 0) ? (((unsigned int)n_sp_sm + block_x - 1) / block_x) : 0u;
+            void* p_f1_all[12] = {
+                &d_aux_sh_slice, &entry.d_aux_pr, &entry.d_sp, &entry.d_pp,
+                &entry.d_p, &entry.d_v, &chunk_n_shells, &entry.n_shell_pairs, &width, &ao_start, &chunk_n_aux, &entry.d_sp_q_pmax
+            };
+            void* p_f1_sm[12] = {
+                &d_aux_sh_slice, &entry.d_aux_pr, &entry.d_sp, &entry.d_pp,
+                &entry.d_p, &entry.d_v, &chunk_n_shells, &n_sp_sm, &width, &ao_start, &chunk_n_aux, &entry.d_sp_q_pmax
+            };
+            if ((gx_sm > 0 && g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_small_f32, gx_sm, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_sm, nullptr) != 0)
+                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_highl_f32, grid_x, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_all, nullptr) != 0
+                || (gx_sm > 0 && g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_small_f64, gx_sm, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_sm, nullptr) != 0)
+                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_exact_f64, grid_x, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_all, nullptr) != 0
                 || g_drv.cuCtxSynchronize() != 0) {
                 return -5;
             }
@@ -17494,11 +17560,18 @@ int calchem_cuda_rij_stream_pass2_accum(
             &d_aux_sh_slice, &entry.d_aux_pr, &entry.d_sp, &entry.d_pp,
             &entry.d_x, &entry.d_j, &chunk_n_shells, &entry.n_shell_pairs, &width, &ao_start, &chunk_n_aux
         };
+        unsigned int grid_y2 = (chunk_n_shells >= 256) ? 16u : 1u;
         if (g_drv.fn_eri3c_pass2_small_f32 && g_drv.fn_eri3c_pass2_highl_f32 && g_drv.fn_eri3c_pass2_small_f64 && g_drv.fn_eri3c_pass2_exact_f64) {
-            if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_small_f32, grid_x, 1, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0
-                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_highl_f32, grid_x, 1, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0
-                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_small_f64, grid_x, 1, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0
-                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_exact_f64, grid_x, 1, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0) {
+            int n_sp_sm = entry.sp_small_end;
+            unsigned int gx_sm = (n_sp_sm > 0) ? (((unsigned int)n_sp_sm + block_x - 1) / block_x) : 0u;
+            void* p_f2_sm[11] = {
+                &d_aux_sh_slice, &entry.d_aux_pr, &entry.d_sp, &entry.d_pp,
+                &entry.d_x, &entry.d_j, &chunk_n_shells, &n_sp_sm, &width, &ao_start, &chunk_n_aux
+            };
+            if ((gx_sm > 0 && g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_small_f32, gx_sm, grid_y2, 1, block_x, 1, 1, 0, nullptr, p_f2_sm, nullptr) != 0)
+                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_highl_f32, grid_x, grid_y2, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0
+                || (gx_sm > 0 && g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_small_f64, gx_sm, grid_y2, 1, block_x, 1, 1, 0, nullptr, p_f2_sm, nullptr) != 0)
+                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_exact_f64, grid_x, grid_y2, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0) {
                 return -5;
             }
         } else if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_fused, grid_x, 1, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0

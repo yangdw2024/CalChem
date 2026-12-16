@@ -28,7 +28,7 @@ use calchem_int::{
 use calchem_model::{CalcError, CosxGridLevel, Molecule, ScfOptions};
 use calchem_scf::ScfReusableEngines;
 use calchem_solv::{
-    build_lr_pcm_kernel, compute_pcm_electronic_quadratic_gradient, compute_pcm_gradient_analytic,
+    build_lr_pcm_kernel, compute_pcm_tddft_gradients_with_solver,
     LrPcmKernel, SolvationOptions, SolvationResponseMode,
 };
 use calchem_tddft::TddftResult;
@@ -103,10 +103,13 @@ fn ov_to_ao_sym(
     c_virt_t: &Matrix2D,
     n_occ: usize,
     n_virt: usize,
+    use_gpu: bool,
+    linalg_counters: &mut calchem_scf::GpuLinalgCounters,
 ) -> Matrix2D {
     let mut u_mat = Matrix2D::zeros(n_occ, n_virt);
     u_mat.data.copy_from_slice(u);
-    let d = matmul(&matmul(c_occ, &u_mat), c_virt_t);
+    let t = calchem_scf::gpu_matmul(c_occ, &u_mat, use_gpu, linalg_counters);
+    let d = calchem_scf::gpu_matmul(&t, c_virt_t, use_gpu, linalg_counters);
     let n = d.rows;
     let mut d_sym = Matrix2D::zeros(n, n);
     for i in 0..n {
@@ -127,10 +130,13 @@ fn ov_to_ao_anti(
     c_virt_t: &Matrix2D,
     n_occ: usize,
     n_virt: usize,
+    use_gpu: bool,
+    linalg_counters: &mut calchem_scf::GpuLinalgCounters,
 ) -> Matrix2D {
     let mut u_mat = Matrix2D::zeros(n_occ, n_virt);
     u_mat.data.copy_from_slice(u);
-    let d = matmul(&matmul(c_occ, &u_mat), c_virt_t);
+    let t = calchem_scf::gpu_matmul(c_occ, &u_mat, use_gpu, linalg_counters);
+    let d = calchem_scf::gpu_matmul(&t, c_virt_t, use_gpu, linalg_counters);
     let n = d.rows;
     let mut d_anti = Matrix2D::zeros(n, n);
     for i in 0..n {
@@ -409,8 +415,9 @@ pub fn tddft_excited_gradient(
         t_ao.data[idx] = t_ao_vv.data[idx] + t_ao_oo.data[idx];
     }
 
-    let r_plus = ov_to_ao_sym(&p_vec, &c_occ, &c_virt_t, n_occ, n_virt);
-    let r_minus = ov_to_ao_anti(&m_vec, &c_occ, &c_virt_t, n_occ, n_virt);
+    let mut linalg_counters = calchem_scf::GpuLinalgCounters::default();
+    let r_plus = ov_to_ao_sym(&p_vec, &c_occ, &c_virt_t, n_occ, n_virt, opts.use_gpu, &mut linalg_counters);
+    let r_minus = ov_to_ao_anti(&m_vec, &c_occ, &c_virt_t, n_occ, n_virt, opts.use_gpu, &mut linalg_counters);
 
     // ------------------------------------------------------------------------
     // Step 2: Prepare 2e, Fxc, g_xc, and LR-PCM response operators
@@ -591,7 +598,7 @@ pub fn tddft_excited_gradient(
     let pcm_td_ref: Option<&LrPcmKernel> = pcm_td_owned.as_ref().or(pcm_gs_opt.as_ref());
 
     let nn = n_ao * n_ao;
-    let cosx_resp_thresh = 1e-12_f64;
+    let cosx_resp_thresh = 5e-12_f64;
 
     // Evaluates H^+[M_sym] = J[M] - 0.5*c_hf*K[M] - 0.5*lr_beta*K_LR[M] + 0.5*V_fxc[M] + V_RF[M].
     let eval_h_plus = |m_sym: &Matrix2D,
@@ -805,6 +812,8 @@ pub fn tddft_excited_gradient(
         gm
     };
 
+    let prof = std::env::var_os("CALCHEM_PROFILE").is_some();
+    let t_rhs = std::time::Instant::now();
     // Assemble RHS components: H^+_GS[T], V^{g_xc}[R+, R+], G^+_td[R+], G^-_td[R-]
     let h_plus_t = eval_h_plus(
         &t_ao,
@@ -858,6 +867,8 @@ pub fn tddft_excited_gradient(
         }
     }
 
+    let rhs_sec = t_rhs.elapsed().as_secs_f64();
+    let t_pcg = std::time::Instant::now();
     // Orbital energy differences diag[i * n_virt + a] = eps_{n_occ + a} - eps_i
     let mut diag = vec![0.0f64; n_ov];
     for i in 0..n_occ {
@@ -870,6 +881,7 @@ pub fn tddft_excited_gradient(
     // Apply (A + B)_GS to an OV vector u, normalizing to unit norm before 2e/Fxc/COSX
     // contractions so Schwarz/COSX/GPU screening thresholds remain scale-invariant even when
     // ||p_dir|| << 1 in late PCG iterations.
+    let linalg_cell = std::cell::RefCell::new(calchem_scf::GpuLinalgCounters::default());
     let apply_apb_gs = |u: &[f64]| -> Vec<f64> {
         let u_norm = dot_slice(u, u).sqrt();
         if u_norm < 1e-30 {
@@ -877,14 +889,21 @@ pub fn tddft_excited_gradient(
         }
         let inv_n = 1.0 / u_norm;
         let u_unit: Vec<f64> = u.iter().map(|&v| v * inv_n).collect();
-        let d_sym = ov_to_ao_sym(&u_unit, &c_occ, &c_virt_t, n_occ, n_virt);
+        let d_sym = {
+            let mut lc = linalg_cell.borrow_mut();
+            ov_to_ao_sym(&u_unit, &c_occ, &c_virt_t, n_occ, n_virt, opts.use_gpu, &mut lc)
+        };
         let h_u = eval_h_plus(
             &d_sym,
             cosx_scf_opt.as_ref(),
             fxc_scf_opt.as_ref(),
             pcm_gs_opt.as_ref(),
         );
-        let ov = matmul(&matmul(&c_occ_t, &h_u), &c_virt);
+        let ov = {
+            let mut lc = linalg_cell.borrow_mut();
+            let tmp = calchem_scf::gpu_matmul(&c_occ_t, &h_u, opts.use_gpu, &mut lc);
+            calchem_scf::gpu_matmul(&tmp, &c_virt, opts.use_gpu, &mut lc)
+        };
         let mut out = vec![0.0f64; n_ov];
         for idx in 0..n_ov {
             out[idx] = u_norm * (diag[idx] * u_unit[idx] + 4.0 * ov.data[idx]);
@@ -993,7 +1012,11 @@ pub fn tddft_excited_gradient(
     // ------------------------------------------------------------------------
     // Step 3: Relaxed density P^\Delta = T + Z, P_ex = P_0 + P^\Delta, and W^{ex}
     // ------------------------------------------------------------------------
-    let d_z_sym = ov_to_ao_sym(&z_vec, &c_occ, &c_virt_t, n_occ, n_virt);
+    let pcg_sec = t_pcg.elapsed().as_secs_f64();
+    let z_lc = linalg_cell.into_inner();
+    linalg_counters.kernels += z_lc.kernels;
+    linalg_counters.fallbacks += z_lc.fallbacks;
+    let d_z_sym = ov_to_ao_sym(&z_vec, &c_occ, &c_virt_t, n_occ, n_virt, opts.use_gpu, &mut linalg_counters);
     let mut p_delta = Matrix2D::zeros(n_ao, n_ao);
     let mut p_ex = Matrix2D::zeros(n_ao, n_ao);
     for idx in 0..nn {
@@ -1152,19 +1175,21 @@ pub fn tddft_excited_gradient(
         }
     }
 
+    let t_cosx = std::time::Instant::now();
     // 4b. RI-J Coulomb nuclear gradient via exact polarization identity:
     //     E_J = 0.5 Tr(P_ex J[P_ex]) - 0.5 Tr(P_delta J[P_delta]) + 2 Tr(R+ J[R+])
     let mut g_rij_total = vec![[0.0f64; 3]; n_atoms];
     if let Some(ref rij) = rij_opt {
-        let (g1, k1, fb1) = rij.compute_coulomb_gradient_with_telemetry(n_atoms, basis, &p_ex)?;
-        let (g2, k2, fb2) =
-            rij.compute_coulomb_gradient_with_telemetry(n_atoms, basis, &p_delta)?;
-        let (g3, k3, fb3) = rij.compute_coulomb_gradient_with_telemetry(n_atoms, basis, &r_plus)?;
-        gpu_kernel_invocations += k1 + k2 + k3;
-        gpu_fallback_invocations += fb1 + fb2 + fb3;
+        let (g_rij_batched, k_rij, fb_rij) = rij.compute_coulomb_gradients_multi_with_telemetry(
+            n_atoms,
+            basis,
+            &[(&p_ex, 1.0), (&p_delta, -1.0), (&r_plus, 4.0)],
+        )?;
+        gpu_kernel_invocations += k_rij;
+        gpu_fallback_invocations += fb_rij;
         for a in 0..n_atoms {
             for q in 0..3 {
-                g_rij_total[a][q] += g1[a][q] - g2[a][q] + 4.0 * g3[a][q];
+                g_rij_total[a][q] += g_rij_batched[a][q];
             }
         }
     }
@@ -1478,24 +1503,24 @@ pub fn tddft_excited_gradient(
 
     // 4f. LR-PCM / SMD continuum solvation nuclear gradient
     if let Some((ref solv_opts, _resp_mode)) = opts.solvation {
-        let g_pcm_ex = compute_pcm_gradient_analytic(mol, basis, &p_ex, solv_opts)?;
-        let g_pcm_pd =
-            compute_pcm_electronic_quadratic_gradient(mol, basis, &p_delta, solv_opts, None)?;
-        let g_pcm_rp = compute_pcm_electronic_quadratic_gradient(
-            mol,
-            basis,
-            &r_plus,
-            solv_opts,
-            pcm_resp_eps,
-        )?;
-        for a in 0..n_atoms {
-            for q in 0..3 {
-                grad[a][q] += g_pcm_ex[a][q] - g_pcm_pd[a][q] + 4.0 * g_pcm_rp[a][q];
-            }
-        }
+        let g_pcm = compute_pcm_tddft_gradients_with_solver(mol, basis, solv_opts, None, &p_ex, &p_delta, &r_plus, pcm_resp_eps)?; for a in 0..n_atoms { for q in 0..3 { grad[a][q] += g_pcm[a][q]; } }
+
+
+
+
     }
 
+    if prof {
+        eprintln!(
+            "[tddft_grad_profile] rhs={:.3}s pcg={:.3}s post_pcg_to_1e={:.3}s",
+            rhs_sec,
+            pcg_sec,
+            t_cosx.elapsed().as_secs_f64()
+        );
+    }
     // GPU telemetry aggregation (deltas only, no double counting)
+    gpu_kernel_invocations += linalg_counters.kernels;
+    gpu_fallback_invocations += linalg_counters.fallbacks;
     if let Some(ref direct) = direct_opt {
         let (dk, dfb) = direct.gpu_telemetry();
         gpu_kernel_invocations += dk;

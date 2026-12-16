@@ -183,14 +183,196 @@ pub fn validate_open_shell_stored_resources(
 ///   eigenvalues fall in `(1e-12, lindep_thresh)`.
 /// - Spherical (`spherical == true` with D/F shells): `X = T * X_sph` (`n_cart x n_mo`),
 ///   restricting all MOs and densities strictly to the pure `5D/7F` spherical harmonic subspace.
+/// Minimum AO dimension at which SCF linear algebra (`S^{-1/2}`, `X^T F X`, eigensolve,
+/// `P = occ * C_occ C_occ^T`, and `FPS - SPF`) offloads to cuBLAS/cuSOLVER.
+pub const GPU_LINALG_MIN_AO: usize = 512;
+
+/// Telemetry counters for GPU linear algebra calls and graceful CPU fallbacks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuLinalgCounters {
+    pub kernels: usize,
+    pub fallbacks: usize,
+}
+
+/// Matrix multiplication `A * B` with cuBLAS `cublasDgemm_v2` offload when `use_gpu` is true
+/// and any matrix dimension is `>= GPU_LINALG_MIN_AO`, falling back to CPU `matmul` cleanly.
+pub fn gpu_matmul(
+    a: &calchem_tensor::Matrix2D,
+    b: &calchem_tensor::Matrix2D,
+    use_gpu: bool,
+    counters: &mut GpuLinalgCounters,
+) -> calchem_tensor::Matrix2D {
+    if use_gpu
+        && a.cols == b.rows
+        && (a.rows >= GPU_LINALG_MIN_AO
+            || a.cols >= GPU_LINALG_MIN_AO
+            || b.cols >= GPU_LINALG_MIN_AO)
+    {
+        let mut c = vec![0.0f64; a.rows * b.cols];
+        match calchem_cuda::linalg::cublas_dgemm_row_major(
+            a.rows,
+            b.cols,
+            a.cols,
+            1.0,
+            &a.data,
+            false,
+            &b.data,
+            false,
+            0.0,
+            &mut c,
+        ) {
+            Ok(true) => {
+                counters.kernels += 1;
+                return calchem_tensor::Matrix2D {
+                    rows: a.rows,
+                    cols: b.cols,
+                    data: c,
+                };
+            }
+            Ok(false) | Err(_) => {
+                counters.fallbacks += 1;
+            }
+        }
+    }
+    calchem_tensor::matmul(a, b)
+}
+
+/// Symmetric eigensolve with cuSOLVER `cusolverDnDsyevd` offload when `use_gpu` is true
+/// and `a.rows >= GPU_LINALG_MIN_AO`, falling back to CPU `eigh_sym` cleanly.
+pub fn gpu_eigh_sym(
+    a: &calchem_tensor::Matrix2D,
+    use_gpu: bool,
+    counters: &mut GpuLinalgCounters,
+) -> Result<(Vec<f64>, calchem_tensor::Matrix2D), calchem_model::CalcError> {
+    if use_gpu && a.rows == a.cols && a.rows >= GPU_LINALG_MIN_AO {
+        match calchem_cuda::linalg::cusolver_dsyevd(a.rows, &a.data) {
+            Ok(Some((evals, evecs_row))) => {
+                counters.kernels += 1;
+                return Ok((
+                    evals,
+                    calchem_tensor::Matrix2D {
+                        rows: a.rows,
+                        cols: a.rows,
+                        data: evecs_row,
+                    },
+                ));
+            }
+            Ok(None) | Err(_) => {
+                counters.fallbacks += 1;
+            }
+        }
+    }
+    calchem_tensor::eigh_sym(a, 100, 1e-14)
+}
+
+/// Occupied density matrix `P = occ_factor * C_occ * C_occ^T` with cuBLAS offload
+/// when `use_gpu` is true and `c.rows >= GPU_LINALG_MIN_AO`.
+pub fn gpu_occ_density_matrix(
+    c: &calchem_tensor::Matrix2D,
+    n_occ: usize,
+    occ_factor: f64,
+    use_gpu: bool,
+    counters: &mut GpuLinalgCounters,
+) -> calchem_tensor::Matrix2D {
+    if use_gpu && c.rows >= GPU_LINALG_MIN_AO && n_occ > 0 && n_occ <= c.cols {
+        let mut c_occ = vec![0.0f64; c.rows * n_occ];
+        for mu in 0..c.rows {
+            let src_row = &c.data[mu * c.cols..mu * c.cols + n_occ];
+            c_occ[mu * n_occ..(mu + 1) * n_occ].copy_from_slice(src_row);
+        }
+        let mut p_data = vec![0.0f64; c.rows * c.rows];
+        match calchem_cuda::linalg::cublas_dgemm_row_major(
+            c.rows,
+            c.rows,
+            n_occ,
+            occ_factor,
+            &c_occ,
+            false,
+            &c_occ,
+            true,
+            0.0,
+            &mut p_data,
+        ) {
+            Ok(true) => {
+                counters.kernels += 1;
+                return calchem_tensor::Matrix2D {
+                    rows: c.rows,
+                    cols: c.rows,
+                    data: p_data,
+                };
+            }
+            Ok(false) | Err(_) => {
+                counters.fallbacks += 1;
+            }
+        }
+    }
+    calchem_tensor::occ_density_matrix(c, n_occ, occ_factor)
+}
+
+/// Diagonalizes a Fock matrix in the orthogonalized basis `X` (with optional level shift)
+/// using GPU cuBLAS/cuSOLVER when `use_gpu` is true and `x.rows >= GPU_LINALG_MIN_AO`.
+pub fn diagonalize_fock_with_shift_gpu(
+    fock: &calchem_tensor::Matrix2D,
+    x: &calchem_tensor::Matrix2D,
+    xt: &calchem_tensor::Matrix2D,
+    n_occ: usize,
+    cp_prev: Option<&calchem_tensor::Matrix2D>,
+    level_shift: f64,
+    occ_factor: f64,
+    use_gpu: bool,
+    counters: &mut GpuLinalgCounters,
+) -> Result<(Vec<f64>, calchem_tensor::Matrix2D, calchem_tensor::Matrix2D, calchem_tensor::Matrix2D), calchem_model::CalcError> {
+    let xt_f = gpu_matmul(xt, fock, use_gpu, counters);
+    let mut fp = gpu_matmul(&xt_f, x, use_gpu, counters);
+    let n_mo = fp.rows;
+    if level_shift > 0.0 {
+        if let Some(cp_old) = cp_prev {
+            if cp_old.rows == n_mo && cp_old.cols == n_mo {
+                for i in 0..n_mo {
+                    fp.data[i * n_mo + i] += level_shift;
+                    for j in 0..=i {
+                        let mut p_occ_ij = 0.0;
+                        for m in 0..n_occ {
+                            p_occ_ij += cp_old.data[i * n_mo + m] * cp_old.data[j * n_mo + m];
+                        }
+                        let delta = level_shift * p_occ_ij;
+                        fp.data[i * n_mo + j] -= delta;
+                        if i != j {
+                            fp.data[j * n_mo + i] -= delta;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (eps, cp) = gpu_eigh_sym(&fp, use_gpu, counters)?;
+    let c = gpu_matmul(x, &cp, use_gpu, counters);
+    let p = gpu_occ_density_matrix(&c, n_occ, occ_factor, use_gpu, counters);
+    Ok((eps, c, p, cp))
+}
+
 pub fn build_orthogonalizer(
     basis: &calchem_basis::BasisSet,
     s: &calchem_tensor::Matrix2D,
     spherical: bool,
     lindep_thresh: f64,
 ) -> Result<(calchem_tensor::Matrix2D, calchem_tensor::Matrix2D, usize), calchem_model::CalcError> {
+    let mut counters = GpuLinalgCounters::default();
+    build_orthogonalizer_with_gpu(basis, s, spherical, lindep_thresh, false, &mut counters)
+}
+
+/// GPU-capable variant of [`build_orthogonalizer`] that offloads `eigh_sym` and `matmul`
+/// to cuSOLVER/cuBLAS when `use_gpu` is true and dimension `>= GPU_LINALG_MIN_AO`.
+pub fn build_orthogonalizer_with_gpu(
+    basis: &calchem_basis::BasisSet,
+    s: &calchem_tensor::Matrix2D,
+    spherical: bool,
+    lindep_thresh: f64,
+    use_gpu: bool,
+    counters: &mut GpuLinalgCounters,
+) -> Result<(calchem_tensor::Matrix2D, calchem_tensor::Matrix2D, usize), calchem_model::CalcError> {
     use calchem_model::CalcError;
-    use calchem_tensor::{eigh_sym, matmul, transpose, Matrix2D};
+    use calchem_tensor::{transpose, Matrix2D};
 
     if !lindep_thresh.is_finite() || lindep_thresh < 0.0 {
         return Err(CalcError::InvalidMolecule(format!(
@@ -199,9 +381,15 @@ pub fn build_orthogonalizer(
     }
     let eff_thresh = lindep_thresh.max(1e-12);
 
-    let orthogonalize_subspace = |s_sub: &Matrix2D, label: &str| -> Result<(Matrix2D, usize), CalcError> {
+    fn orthogonalize_subspace(
+        s_sub: &Matrix2D,
+        label: &str,
+        eff_thresh: f64,
+        use_gpu: bool,
+        counters: &mut GpuLinalgCounters,
+    ) -> Result<(Matrix2D, usize), CalcError> {
         let dim = s_sub.rows;
-        let (s_vals, s_vecs) = eigh_sym(s_sub, 100, 1e-14)?;
+        let (s_vals, s_vecs) = gpu_eigh_sym(s_sub, use_gpu, counters)?;
         let mut keep: Vec<(usize, f64)> = Vec::with_capacity(dim);
         for (i, &val) in s_vals.iter().enumerate() {
             if !val.is_finite() || val <= 1e-12 {
@@ -224,7 +412,9 @@ pub fn build_orthogonalizer(
             for &(i, val) in &keep {
                 s_inv_sqrt.set(i, i, 1.0 / val.sqrt());
             }
-            let x_sym = matmul(&matmul(&s_vecs, &s_inv_sqrt), &transpose(&s_vecs));
+            let tmp = gpu_matmul(&s_vecs, &s_inv_sqrt, use_gpu, counters);
+            let s_vecs_t = transpose(&s_vecs);
+            let x_sym = gpu_matmul(&tmp, &s_vecs_t, use_gpu, counters);
             Ok((x_sym, 0))
         } else {
             let n_keep = keep.len();
@@ -237,7 +427,7 @@ pub fn build_orthogonalizer(
             }
             Ok((x_can, dropped))
         }
-    };
+    }
 
     let n_cart = basis.n_ao;
     let n_sph = basis.n_ao_spherical();
@@ -249,14 +439,15 @@ pub fn build_orthogonalizer(
             data: t_data,
         };
         let t_t = transpose(&t_mat);
-        let s_sph = matmul(&matmul(&t_t, s), &t_mat);
-        let (x_sph, dropped) = orthogonalize_subspace(&s_sph, "Spherical")?;
-        let x = matmul(&t_mat, &x_sph);
+        let t_t_s = gpu_matmul(&t_t, s, use_gpu, counters);
+        let s_sph = gpu_matmul(&t_t_s, &t_mat, use_gpu, counters);
+        let (x_sph, dropped) = orthogonalize_subspace(&s_sph, "Spherical", eff_thresh, use_gpu, counters)?;
+        let x = gpu_matmul(&t_mat, &x_sph, use_gpu, counters);
         let xt = transpose(&x);
         return Ok((x, xt, dropped));
     }
 
-    let (x, dropped) = orthogonalize_subspace(s, "Cartesian")?;
+    let (x, dropped) = orthogonalize_subspace(s, "Cartesian", eff_thresh, use_gpu, counters)?;
     let xt = transpose(&x);
     Ok((x, xt, dropped))
 }
@@ -290,15 +481,33 @@ pub fn scf_commutator(
     x: &calchem_tensor::Matrix2D,
     xt: &calchem_tensor::Matrix2D,
 ) -> calchem_tensor::Matrix2D {
-    use calchem_tensor::{matmul, Matrix2D};
-    let fps = matmul(&matmul(f, p), s);
-    let spf = matmul(&matmul(s, p), f);
+    let mut counters = GpuLinalgCounters::default();
+    scf_commutator_with_gpu(f, p, s, x, xt, false, &mut counters)
+}
+
+/// GPU-capable variant of [`scf_commutator`] that offloads `FPS - SPF` (and `X^T E X`)
+/// to cuBLAS when `use_gpu` is true and `f.rows >= GPU_LINALG_MIN_AO`.
+pub fn scf_commutator_with_gpu(
+    f: &calchem_tensor::Matrix2D,
+    p: &calchem_tensor::Matrix2D,
+    s: &calchem_tensor::Matrix2D,
+    x: &calchem_tensor::Matrix2D,
+    xt: &calchem_tensor::Matrix2D,
+    use_gpu: bool,
+    counters: &mut GpuLinalgCounters,
+) -> calchem_tensor::Matrix2D {
+    use calchem_tensor::Matrix2D;
+    let fp = gpu_matmul(f, p, use_gpu, counters);
+    let fps = gpu_matmul(&fp, s, use_gpu, counters);
+    let sp = gpu_matmul(s, p, use_gpu, counters);
+    let spf = gpu_matmul(&sp, f, use_gpu, counters);
     let mut e = Matrix2D::zeros(f.rows, f.cols);
     for i in 0..e.data.len() {
         e.data[i] = fps.data[i] - spf.data[i];
     }
     if x.cols < f.rows {
-        matmul(&matmul(xt, &e), x)
+        let xt_e = gpu_matmul(xt, &e, use_gpu, counters);
+        gpu_matmul(&xt_e, x, use_gpu, counters)
     } else {
         e
     }
@@ -356,3 +565,83 @@ pub struct ScfReusableEngines {
     pub cosx_coarse: Option<std::sync::Arc<calchem_int::CosxEngine>>,
     pub rij: Option<std::sync::Arc<calchem_int::RiJEngine>>,
 }
+
+#[cfg(test)]
+mod gpu_linalg_tests {
+    use super::*;
+    use calchem_tensor::{transpose, Matrix2D};
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_spd_mat(n: usize, seed: u64) -> Matrix2D {
+        let mut s = seed;
+        let mut data = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in i..n {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let val = ((s >> 33) as f64) / ((1u64 << 31) as f64) - 1.0;
+                let entry = if i == j { (n as f64) * 0.5 + val.abs() + 2.0 } else { 0.02 * val };
+                data[i * n + j] = entry;
+                data[j * n + i] = entry;
+            }
+        }
+        Matrix2D { rows: n, cols: n, data }
+    }
+
+    #[test]
+    fn test_scf_gpu_linalg_512_subspace_parity_and_1mb_fallback() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !calchem_cuda::is_cuda_available() {
+            return;
+        }
+        let n_ao = 512usize;
+        let n_mo = 500usize;
+        let n_occ = 40usize;
+        let f = make_spd_mat(n_ao, 11);
+        let s = make_spd_mat(n_ao, 29);
+        let mut x = Matrix2D::zeros(n_ao, n_mo);
+        for i in 0..n_mo {
+            x.set(i, i, 1.0);
+        }
+        let xt = transpose(&x);
+
+        let mut cpu_cnt = GpuLinalgCounters::default();
+        let (eps_cpu, _c_cpu, p_cpu, _) = diagonalize_fock_with_shift_gpu(
+            &f, &x, &xt, n_occ, None, 0.0, 2.0, false, &mut cpu_cnt,
+        ).unwrap();
+        let comm_cpu = scf_commutator_with_gpu(&f, &p_cpu, &s, &x, &xt, false, &mut cpu_cnt);
+
+        let mut gpu_cnt = GpuLinalgCounters::default();
+        let (eps_gpu, _c_gpu, p_gpu, _) = diagonalize_fock_with_shift_gpu(
+            &f, &x, &xt, n_occ, None, 0.0, 2.0, true, &mut gpu_cnt,
+        ).unwrap();
+        let comm_gpu = scf_commutator_with_gpu(&f, &p_gpu, &s, &x, &xt, true, &mut gpu_cnt);
+
+        assert!(gpu_cnt.kernels >= 6, "expected GPU linalg kernels >= 6, got {}", gpu_cnt.kernels);
+        assert_eq!(gpu_cnt.fallbacks, 0);
+        let max_eps_err = eps_cpu.iter().zip(&eps_gpu).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_eps_err < 1e-11, "512 subspace eigenvalue parity err = {max_eps_err}");
+        let max_comm_err = comm_cpu.data.iter().zip(&comm_gpu.data).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_comm_err < 1e-9, "512 commutator parity err = {max_comm_err}");
+
+        let prev = std::env::var_os("CALCHEM_MAX_GPU_MEM_MB");
+        std::env::set_var("CALCHEM_MAX_GPU_MEM_MB", "1");
+        let mut fb_cnt = GpuLinalgCounters::default();
+        let (eps_fb, _, p_fb, _) = diagonalize_fock_with_shift_gpu(
+            &f, &x, &xt, n_occ, None, 0.0, 2.0, true, &mut fb_cnt,
+        ).unwrap();
+        let comm_fb = scf_commutator_with_gpu(&f, &p_fb, &s, &x, &xt, true, &mut fb_cnt);
+        match prev {
+            Some(v) => std::env::set_var("CALCHEM_MAX_GPU_MEM_MB", v),
+            None => std::env::remove_var("CALCHEM_MAX_GPU_MEM_MB"),
+        }
+        assert!(fb_cnt.fallbacks > 0, "expected graceful CPU fallback under 1 MiB cap");
+        assert_eq!(fb_cnt.kernels, 0);
+        let fb_eps_err = eps_cpu.iter().zip(&eps_fb).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(fb_eps_err < 1e-13);
+        let fb_comm_err = comm_cpu.data.iter().zip(&comm_fb.data).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(fb_comm_err < 1e-12);
+    }
+}
+

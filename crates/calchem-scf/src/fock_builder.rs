@@ -339,9 +339,14 @@ impl RksFockBuilder {
         let n = p.rows;
         if let Some(cosx_stages) = cosx_opt {
             let cosx = cosx_stages.select(use_coarse_cosx);
+            let cosx_gpu_floor = if n >= 256 && std::env::var_os("CALCHEM_COSX_FP64").is_none() {
+                5e-12
+            } else {
+                0.0
+            };
             if let Some((alpha, beta, omega)) = range_sep {
                 if alpha.abs() >= 1e-15 && beta.abs() >= 1e-15 {
-                    let t_rsh = direct_k_thresh_with_base(base_thresh, alpha.abs().min(beta.abs()));
+                    let t_rsh = direct_k_thresh_with_base(base_thresh, alpha.abs().min(beta.abs())).max(cosx_gpu_floor);
                     let k_weighted =
                         cosx.build_k_rsh(&p.data, 0.5 * alpha, 0.5 * beta, omega, t_rsh);
                     return Some(Matrix2D {
@@ -355,7 +360,7 @@ impl RksFockBuilder {
                     let k_std = cosx.build_k(
                         &p.data,
                         None,
-                        direct_k_thresh_with_base(base_thresh, alpha),
+                        direct_k_thresh_with_base(base_thresh, alpha).max(cosx_gpu_floor),
                     );
                     let half_alpha = 0.5 * alpha;
                     for i in 0..n * n {
@@ -366,7 +371,7 @@ impl RksFockBuilder {
                     let k_lr = cosx.build_k(
                         &p.data,
                         Some(omega),
-                        direct_k_thresh_with_base(base_thresh, beta),
+                        direct_k_thresh_with_base(base_thresh, beta).max(cosx_gpu_floor),
                     );
                     let half_beta = 0.5 * beta;
                     for i in 0..n * n {
@@ -384,7 +389,7 @@ impl RksFockBuilder {
                 let mut k_std = cosx.build_k(
                     &p.data,
                     None,
-                    direct_k_thresh_with_base(base_thresh, exx),
+                    direct_k_thresh_with_base(base_thresh, exx).max(cosx_gpu_floor),
                 );
                 let half_exx = 0.5 * exx;
                 for val in &mut k_std {
@@ -1223,7 +1228,7 @@ impl RksFockAccumulator {
         }
 
         let use_coarse_cosx = self.pass == 0;
-        let full_k_thresh = if self.pass == 1 && ((iter == 1 && last_rms_d == 0.0 && prev_diis_err == 0.0) || self.has_lindep) {
+        let full_k_thresh = if self.pass == 1 && (((iter == 1 && last_rms_d == 0.0 && prev_diis_err == 0.0) && n < 256) || self.has_lindep) {
             base_thresh.min(5e-13)
         } else {
             base_thresh
@@ -1269,7 +1274,7 @@ impl RksFockAccumulator {
             self.pending_tight_rebuild = false;
         } else if dp_max > 0.0 {
             let inc_thresh = if self.pass == 1 {
-                (base_thresh * dp_max.min(1.0)).max(1e-15)
+                (base_thresh * dp_max.min(1.0)).max(if n >= 256 { 5e-12 } else { 1e-15 })
             } else {
                 (base_thresh * dp_max.min(1.0).max(1e-2)).max(1e-12)
             };

@@ -14,6 +14,7 @@ calchem-basis = { path = "../calchem-basis", version = "0.6.0" }
 calchem-tensor = { path = "../calchem-tensor", version = "0.6.0" }
 calchem-int = { path = "../calchem-int", version = "0.6.0" }
 calchem-dft = { path = "../calchem-dft", version = "0.6.0" }
+calchem-cuda = { path = "../calchem-cuda", version = "0.6.0" }
 rayon = { workspace = true }
 
 [dev-dependencies]

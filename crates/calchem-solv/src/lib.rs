@@ -23,7 +23,7 @@ pub use cavity::{
 };
 pub use gradient::{
     compute_pcm_electronic_quadratic_gradient, compute_pcm_gradient_analytic,
-    compute_pcm_gradient_fd, pcm_energy_for_density, run_pcm_gradient,
+    compute_pcm_gradient_fd, compute_pcm_tddft_gradients_with_solver, pcm_energy_for_density, run_pcm_gradient,
 };
 pub use hessian::{compute_pcm_skeleton_and_hessian, PcmHessianResult};
 pub use matrix::BoundaryMatrix;

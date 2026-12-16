@@ -1,6 +1,8 @@
 use calchem_model::CalcError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+pub mod linalg;
+
 #[cfg(not(no_cuda))]
 #[repr(C, align(16))]
 struct AlignedBytes<T: ?Sized>(T);
