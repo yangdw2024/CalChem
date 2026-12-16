@@ -150,6 +150,38 @@ pub fn gemm_nt_into(m: usize, n: usize, k: usize, a: &[f64], b: &[f64], out: &mu
     );
 }
 
+/// Single-threaded zero-allocation row-major FP32 GEMM: `out(m x n) = a(m x k) * b(n x k)^T`.
+#[inline]
+pub fn gemm_nt_into_f32(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], out: &mut [f32]) {
+    let a_mat = faer::mat::from_row_major_slice::<f32, _, _>(a, m, k);
+    let b_mat = faer::mat::from_row_major_slice::<f32, _, _>(b, n, k);
+    let out_mat = faer::mat::from_row_major_slice_mut::<f32, _, _>(out, m, n);
+    faer::linalg::matmul::matmul(
+        out_mat,
+        a_mat,
+        b_mat.transpose(),
+        None,
+        1.0,
+        faer::Parallelism::None,
+    );
+}
+
+/// Single-threaded zero-allocation row-major FP32 GEMM: `out(m x n) = a(m x k) * b(k x n)`.
+#[inline]
+pub fn gemm_nn_into_f32(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], out: &mut [f32]) {
+    let a_mat = faer::mat::from_row_major_slice::<f32, _, _>(a, m, k);
+    let b_mat = faer::mat::from_row_major_slice::<f32, _, _>(b, k, n);
+    let out_mat = faer::mat::from_row_major_slice_mut::<f32, _, _>(out, m, n);
+    faer::linalg::matmul::matmul(
+        out_mat,
+        a_mat,
+        b_mat,
+        None,
+        1.0,
+        faer::Parallelism::None,
+    );
+}
+
 /// Computes `scale * C_occ * C_occ^T` where `C_occ` is the first `n_occ` columns of `c`.
 pub fn occ_density_matrix(c: &Matrix2D, n_occ: usize, scale: f64) -> Matrix2D {
     let n = c.rows;

@@ -3687,12 +3687,11 @@ impl RiJEngine {
         let n_aux = self.aux_basis.n_aux;
         if let Some(ref packed_tensor) = self.packed_b {
             let gpu_ready = self.use_gpu && calchem_cuda::is_cuda_available();
-            if !gpu_ready && !packed_tensor.is_device_only() {
+            if gpu_ready || !packed_tensor.is_device_only() {
                 let width = self.packed_pairs.len();
-                let b_tensor = packed_tensor.as_slice();
                 let mut d_batch = vec![0.0f64; k_vecs * width];
-                for (vi, d) in densities.iter().enumerate() {
-                    let row_dst = &mut d_batch[vi * width..(vi + 1) * width];
+                d_batch.par_chunks_exact_mut(width).enumerate().for_each(|(vi, row_dst)| {
+                    let d = &densities[vi];
                     for (k, &(uv, vu)) in self.packed_pairs.iter().enumerate() {
                         row_dst[k] = if uv == vu {
                             d.data[uv]
@@ -3700,27 +3699,65 @@ impl RiJEngine {
                             d.data[uv] + d.data[vu]
                         };
                     }
-                }
+                });
                 let mut v_batch = vec![0.0f64; k_vecs * n_aux];
-                gemm_nt_into(k_vecs, n_aux, width, &d_batch, b_tensor, &mut v_batch);
-                let mut x_batch = vec![0.0f64; k_vecs * n_aux];
-                for vi in 0..k_vecs {
-                    let x = self.solve_metric_cart(&v_batch[vi * n_aux..(vi + 1) * n_aux]);
-                    x_batch[vi * n_aux..(vi + 1) * n_aux].copy_from_slice(&x);
+                let mut used_gpu_batch = false;
+                if gpu_ready {
+                    used_gpu_batch = packed_tensor.view().contract_v_batch(
+                        &d_batch,
+                        &mut v_batch,
+                        k_vecs,
+                        n_aux,
+                        width,
+                    );
+                    if used_gpu_batch {
+                        self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                let mut j_batch = vec![0.0f64; k_vecs * width];
-                gemm_nn_into(k_vecs, width, n_aux, &x_batch, b_tensor, &mut j_batch);
-                return (0..k_vecs)
-                    .map(|vi| {
-                        let j_data = &j_batch[vi * width..(vi + 1) * width];
-                        let mut j = Matrix2D::zeros(n_ao, n_ao);
-                        for (&(uv, vu), &value) in self.packed_pairs.iter().zip(j_data) {
-                            j.data[uv] = value;
-                            j.data[vu] = value;
+                if !used_gpu_batch && !packed_tensor.is_device_only() {
+                    let b_tensor = packed_tensor.as_slice();
+                    gemm_nt_into(k_vecs, n_aux, width, &d_batch, b_tensor, &mut v_batch);
+                    used_gpu_batch = !gpu_ready;
+                }
+                let ok_v = (gpu_ready && used_gpu_batch) || (!gpu_ready && !packed_tensor.is_device_only());
+                if ok_v {
+                    let mut x_batch = vec![0.0f64; k_vecs * n_aux];
+                    x_batch.par_chunks_exact_mut(n_aux).enumerate().for_each(|(vi, dst)| {
+                        let x = self.solve_metric_cart(&v_batch[vi * n_aux..(vi + 1) * n_aux]);
+                        dst.copy_from_slice(&x);
+                    });
+                    let mut j_batch = vec![0.0f64; k_vecs * width];
+                    let mut ok_j = false;
+                    if gpu_ready {
+                        ok_j = packed_tensor.view().contract_coulomb_batch(
+                            &x_batch,
+                            &mut j_batch,
+                            k_vecs,
+                            n_aux,
+                            width,
+                        );
+                        if ok_j {
+                            self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
                         }
-                        j
-                    })
-                    .collect();
+                    } else if !packed_tensor.is_device_only() {
+                        let b_tensor = packed_tensor.as_slice();
+                        gemm_nn_into(k_vecs, width, n_aux, &x_batch, b_tensor, &mut j_batch);
+                        ok_j = true;
+                    }
+                    if ok_j {
+                        return j_batch
+                            .par_chunks_exact(width)
+                            .map(|j_data| {
+                                let mut j = Matrix2D::zeros(n_ao, n_ao);
+                                for (&(uv, vu), &value) in self.packed_pairs.iter().zip(j_data) {
+                                    j.data[uv] = value;
+                                    j.data[vu] = value;
+                                }
+                                j
+                            })
+                            .collect();
+                    }
+                }
             }
         }
         densities
@@ -4623,6 +4660,9 @@ impl RiJEngine {
         Ok((grad, gpu_k, gpu_fb))
     }
 }
+
+#[path = "rij_hess.rs"]
+pub mod rij_hess;
 
 #[cfg(test)]
 mod tests {

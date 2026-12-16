@@ -1854,17 +1854,31 @@ pub fn run_scrf_solvated_only_with_grid(
     xc: Option<XcFunctional>,
     grid: Option<&MolecularGrid>,
 ) -> Result<SolvationResult, CalcError> {
+    run_scrf_solvated_only_with_grid_and_engines(mol, basis, scf_opts, opts, xc, grid)
+        .map(|(r, _)| r)
+}
+
+/// Executes closed-shell SCRF in solution without a gas-phase reference SCF and also returns
+/// reusable 2e engines (`Arc<CosxEngine>`, `Arc<RiJEngine>`) for analytical CPKS Hessians.
+pub fn run_scrf_solvated_only_with_grid_and_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    scf_opts: &ScfOptions,
+    opts: &SolvationOptions,
+    xc: Option<XcFunctional>,
+    grid: Option<&MolecularGrid>,
+) -> Result<(SolvationResult, calchem_scf::ScfReusableEngines), CalcError> {
     opts.model.validate_native()?;
     let rf = ReactionFieldSolver::build(mol, basis, opts)?;
     match xc {
-        None => run_scrf_rhf_inner(mol, basis, scf_opts, opts, &rf, false),
+        None => run_scrf_rhf_inner_with_engines(mol, basis, scf_opts, opts, &rf, false),
         Some(func) => {
             func.validate_native()?;
             if let Some(g) = grid {
-                run_scrf_rks_inner(mol, basis, scf_opts, opts, func, g, &rf, false)
+                run_scrf_rks_inner_with_engines(mol, basis, scf_opts, opts, func, g, &rf, false)
             } else {
                 let g = MolecularGrid::build_for_basis(mol, basis, GridLevel::Medium);
-                run_scrf_rks_inner(mol, basis, scf_opts, opts, func, &g, &rf, false)
+                run_scrf_rks_inner_with_engines(mol, basis, scf_opts, opts, func, &g, &rf, false)
             }
         }
     }

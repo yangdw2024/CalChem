@@ -79,7 +79,8 @@ fn fxc_workers_and_b_chunk(
     let workers = max_threads.min((budget_bytes / per_vec_worker).max(1));
     let b_chunk = (budget_bytes / (workers.saturating_mul(per_vec_worker).max(1)))
         .max(1)
-        .min(b_total);
+        .min(b_total)
+        .min(8);
     (workers, b_chunk)
 }
 
@@ -1496,9 +1497,12 @@ impl FxcKernel {
 
         let is_gga = self.func.is_gga();
         if let Some(ref gpu) = self.gpu_grid {
-            let max_vecs_gpu = ((32usize << 20) / (nn.saturating_mul(16).max(1)))
-                .clamp(1, 16)
-                .min(d_sym_list.len());
+            let max_vecs_gpu = if n <= 500 {
+                ((168usize << 20) / (nn.saturating_mul(16).max(1))).clamp(1, 112)
+            } else {
+                ((96usize << 20) / (nn.saturating_mul(16).max(1))).clamp(1, 48)
+            }
+            .min(d_sym_list.len());
             let mut results = Vec::with_capacity(d_sym_list.len());
             let mut d_packed = Vec::<f64>::new();
             let mut v_packed = Vec::<f64>::new();

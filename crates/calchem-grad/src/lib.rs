@@ -1,6 +1,11 @@
 pub mod derivatives;
+pub mod hessian_derivs;
 pub mod tddft_grad;
 
+pub use hessian_derivs::{
+    dipole_deriv_explicit, eri_4c_skeleton_and_hessian, nuclear_repulsion_hessian,
+    one_electron_hessian_and_skeleton, OneElectronHessianResult,
+};
 pub use tddft_grad::{tddft_excited_gradient, TddftGradOptions, TddftGradResult};
 
 use calchem_basis::BasisSet;
@@ -112,7 +117,7 @@ pub(crate) fn to_matrix(flat: &[f64], n: usize) -> Matrix2D {
 
 /// `W = sum_i occ_i eps_i C_{mu i} C_{nu i}` using per-MO occupations when provided,
 /// or uniform `occ` over the first `n_occ` columns when `mo_occupations` is empty.
-fn energy_weighted_density_with_occupations(
+pub fn energy_weighted_density_with_occupations(
     c: &[f64],
     eps: &[f64],
     mo_occupations: &[f64],

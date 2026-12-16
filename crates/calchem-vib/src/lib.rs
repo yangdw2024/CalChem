@@ -11,12 +11,16 @@
 //! - Complete RRHO thermochemical properties: Zero-Point Vibrational Energy (ZPVE), thermal enthalpy $H(T, P)$,
 //!   entropy $S(T, P)$, heat capacities $C_p, C_v$, and Gibbs free energy $G(T, P)$
 
+pub mod analytic_hessian;
+pub mod cpks;
 pub mod hessian;
 pub mod masses;
 pub mod modes;
 pub mod thermo;
 
-pub use hessian::{compute_cartesian_hessian_and_apt, FreqOptions, VibMethod};
+pub use hessian::{
+    compute_cartesian_hessian_and_apt, resolve_hessian_mode, FreqOptions, HessianMode, VibMethod,
+};
 pub use masses::{
     atomic_mass_amu, GAS_CONSTANT_CAL_MOL_K, GAS_CONSTANT_HARTREE_K, GAS_CONSTANT_J_MOL_K,
     HARTREE_TO_EV, HARTREE_TO_KCAL_MOL, HESSIAN_EVAL_TO_INV_CM, IR_INTENSITY_PREFACTOR_KM_MOL,
@@ -38,6 +42,8 @@ pub struct FrequencyResult {
     pub thermochemistry: Thermochemistry,
     pub gpu_kernel_invocations: usize,
     pub gpu_fallback_invocations: usize,
+    pub hessian_mode_used: HessianMode,
+    pub cpks_iterations: Option<usize>,
 }
 
 /// Runs full vibrational frequency analysis and RRHO thermochemistry on a molecule.
@@ -92,17 +98,25 @@ pub fn compute_frequencies_with_correction(
     checkpoint_dir: Option<&std::path::Path>,
     model_fingerprint: Option<&str>,
 ) -> Result<(FrequencyResult, calchem_model::ScfSummary, f64), CalcError> {
-    let (cart_hess, apt, center, correction, gpu_kernel_invocations, gpu_fallback_invocations) =
-        hessian::compute_hessian_with_correction(
-            mol,
-            basis_name,
-            method,
-            opts,
-            correction_model,
-            displacement_jobs,
-            checkpoint_dir,
-            model_fingerprint,
-        )?;
+    let (
+        cart_hess,
+        apt,
+        center,
+        correction,
+        gpu_kernel_invocations,
+        gpu_fallback_invocations,
+        hessian_mode_used,
+        cpks_iterations,
+    ) = hessian::compute_hessian_with_details(
+        mol,
+        basis_name,
+        method,
+        opts,
+        correction_model,
+        displacement_jobs,
+        checkpoint_dir,
+        model_fingerprint,
+    )?;
     let e0 = center.total_energy_hartree + correction;
     let vib = analyze_vibrations(mol, &cart_hess, &apt)?;
     let thermo = compute_thermochemistry_checked(
@@ -121,6 +135,8 @@ pub fn compute_frequencies_with_correction(
         thermochemistry: thermo,
         gpu_kernel_invocations,
         gpu_fallback_invocations,
+        hessian_mode_used,
+        cpks_iterations,
     }, center, correction))
 }
 

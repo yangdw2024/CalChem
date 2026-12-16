@@ -7,13 +7,14 @@
 //! `<= 20 MiB` for 183 atoms) contracted directly on-the-fly in parallel across shell pairs.
 
 use std::f64::consts::PI;
+use std::sync::{Arc, OnceLock};
 
 use calchem_basis::BasisSet;
 use calchem_int::boys::boys_batch;
 use calchem_int::cosx::{eval_md_r0, hermite_tuv_idx, n_hermite_terms};
 use calchem_int::primitive::GaussianPair;
 use calchem_model::{CalcError, Molecule};
-use calchem_tensor::Matrix2D;
+use calchem_tensor::{Matrix2D, gemm_nn_into, gemm_nt_into};
 use rayon::prelude::*;
 
 use crate::cavity::MolecularCavity;
@@ -113,12 +114,31 @@ fn boys0_fast(t: f64) -> f64 {
     }
 }
 
+const MAX_PACKED_V_CACHE_BYTES: usize = 1280 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct PackedPairSpan {
+    sh_a_ao: usize,
+    sh_b_ao: usize,
+    n_a: usize,
+    n_b: usize,
+    same_shell: bool,
+    offset: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PackedTesseraV {
+    n_packed: usize,
+    spans: Vec<PackedPairSpan>,
+    /// Row-major `(n_packed x n_tesserae)` cache storing `V_{k, p}`.
+    v_mat: Vec<f64>,
+}
+
 /// Tensor-free cavity potential operator engine.
 ///
 /// Stores nuclear potentials $V_k^{\text{nuc}}$, tessera coordinates $\mathbf{s}_k$,
-/// and overlap-screened Hermite shell-pair tables ($O(N)$ memory, zero $O(N_{\text{tess}} N_{\text{ao}}^2)$
-/// allocation). Evaluates $V_k^{\text{el}}[P]$ and $V^{\text{RF}}_{\mu\nu}[q]$ on-the-fly
-/// in parallel across shell pairs.
+/// overlap-screened Hermite shell-pair tables, and a lazily-built packed tessera
+/// integral table $V_{k,p}$ (`<= 1.25 GiB`) for BLAS/GEMM-accelerated SCF & CPKS contractions.
 #[derive(Debug, Clone)]
 pub struct CavityPotentialEngine {
     pub n_tesserae: usize,
@@ -129,6 +149,8 @@ pub struct CavityPotentialEngine {
     tessera_coords: Vec<[f64; 3]>,
     /// Overlap-screened shell pairs with precomputed Hermite expansion tables.
     shell_pairs: Vec<ScreenedShellPair>,
+    /// Lazy packed `(n_packed x n_tesserae)` integral table shared across clones.
+    v_cache: Arc<OnceLock<Option<PackedTesseraV>>>,
 }
 
 impl CavityPotentialEngine {
@@ -292,7 +314,134 @@ impl CavityPotentialEngine {
             v_nuc,
             tessera_coords,
             shell_pairs,
+            v_cache: Arc::new(OnceLock::new()),
         })
+    }
+
+    fn build_packed_v_cache(&self) -> Option<PackedTesseraV> {
+        let n_tess = self.n_tesserae;
+        if n_tess == 0 || self.shell_pairs.is_empty() {
+            return None;
+        }
+        let mut spans = Vec::with_capacity(self.shell_pairs.len());
+        let mut n_packed = 0usize;
+        for sp in &self.shell_pairs {
+            spans.push(PackedPairSpan {
+                sh_a_ao: sp.sh_a_ao,
+                sh_b_ao: sp.sh_b_ao,
+                n_a: sp.n_a,
+                n_b: sp.n_b,
+                same_shell: sp.same_shell,
+                offset: n_packed,
+            });
+            n_packed = n_packed.saturating_add(sp.n_a * sp.n_b);
+        }
+        if n_packed == 0 {
+            return None;
+        }
+        let bytes = n_packed
+            .checked_mul(n_tess)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()))?;
+        if bytes > MAX_PACKED_V_CACHE_BYTES {
+            return None;
+        }
+
+        let mut v_mat = vec![0.0f64; n_packed * n_tess];
+        let slices: Vec<&mut [f64]> = {
+            let mut out = Vec::with_capacity(self.shell_pairs.len());
+            let mut rem = v_mat.as_mut_slice();
+            for sp in &self.shell_pairs {
+                let len = sp.n_a * sp.n_b * n_tess;
+                let (head, tail) = rem.split_at_mut(len);
+                out.push(head);
+                rem = tail;
+            }
+            out
+        };
+        let coords = &self.tessera_coords;
+        slices
+            .into_par_iter()
+            .zip(self.shell_pairs.par_iter())
+            .for_each(|(sp_v, sp)| {
+                let mut r_buf = [0.0f64; MAX_HERMITE_TERMS];
+                for pr in &sp.prims {
+                    if pr.entries.is_empty() {
+                        continue;
+                    }
+                    let [px, py, pz] = pr.p_center;
+                    if sp.l_sum == 0 {
+                        let coeff_sum: f64 = pr.entries.iter().map(|e| e.coeff).sum();
+                        let scale = coeff_sum * pr.prefac;
+                        if scale.abs() < 1e-18 {
+                            continue;
+                        }
+                        let g = pr.gamma;
+                        for (k, &s_k) in coords.iter().enumerate() {
+                            let dx = px - s_k[0];
+                            let dy = py - s_k[1];
+                            let dz = pz - s_k[2];
+                            sp_v[k] += scale * boys0_fast(g * (dx * dx + dy * dy + dz * dz));
+                        }
+                    } else {
+                        for (k, &s_k) in coords.iter().enumerate() {
+                            let pc = [px - s_k[0], py - s_k[1], pz - s_k[2]];
+                            eval_md_r0(sp.l_sum, pr.gamma, pr.prefac, pc, None, &mut r_buf);
+                            for e in &pr.entries {
+                                sp_v[(e.comp_idx as usize) * n_tess + k] +=
+                                    e.coeff * r_buf[e.tuv_idx as usize];
+                            }
+                        }
+                    }
+                }
+            });
+
+        Some(PackedTesseraV {
+            n_packed,
+            spans,
+            v_mat,
+        })
+    }
+
+    #[inline]
+    fn get_or_init_v_cache(&self) -> Option<&PackedTesseraV> {
+        self.v_cache
+            .get_or_init(|| self.build_packed_v_cache())
+            .as_ref()
+    }
+
+    fn pack_sym_density(cache: &PackedTesseraV, p_data: &[f64], n_ao: usize, sign: f64, out: &mut [f64]) {
+        for sp in &cache.spans {
+            let sym = if sp.same_shell { sign } else { 2.0 * sign };
+            for ia in 0..sp.n_a {
+                let row = (sp.sh_a_ao + ia) * n_ao + sp.sh_b_ao;
+                let dst = sp.offset + ia * sp.n_b;
+                for ib in 0..sp.n_b {
+                    out[dst + ib] = sym * p_data[row + ib];
+                }
+            }
+        }
+    }
+
+    fn scatter_packed_rf(cache: &PackedTesseraV, blks: &[f64], n_ao: usize) -> Matrix2D {
+        let mut v_rf_data = vec![0.0f64; n_ao * n_ao];
+        for sp in &cache.spans {
+            for ia in 0..sp.n_a {
+                let mu = sp.sh_a_ao + ia;
+                for ib in 0..sp.n_b {
+                    let nu = sp.sh_b_ao + ib;
+                    let val = blks[sp.offset + ia * sp.n_b + ib];
+                    v_rf_data[mu * n_ao + nu] += val;
+                    if !sp.same_shell {
+                        v_rf_data[nu * n_ao + mu] += val;
+                    }
+                }
+            }
+        }
+        Matrix2D {
+            rows: n_ao,
+            cols: n_ao,
+            data: v_rf_data,
+        }
     }
 
     /// Returns the approximate heap memory footprint of this engine in bytes.
@@ -306,15 +455,52 @@ impl CavityPotentialEngine {
                 bytes += pr.entries.len() * std::mem::size_of::<HermiteEntry>();
             }
         }
+        if let Some(Some(cache)) = self.v_cache.get() {
+            bytes += cache.v_mat.len() * std::mem::size_of::<f64>()
+                + cache.spans.len() * std::mem::size_of::<PackedPairSpan>();
+        }
         bytes
     }
 
     /// Evaluates the electronic potential $V_k^{\text{el}}[P] = \sum_{\mu\nu} P_{\mu\nu} V_{k, \mu\nu}$
-    /// at all tesserae from the total density matrix `p` without materializing $V_{k,\mu\nu}$.
+    /// at all tesserae from the total density matrix `p`, using `PackedTesseraV` when within memory budget.
     pub fn compute_electronic_potential(&self, p: &Matrix2D) -> Vec<f64> {
         let n_ao = self.n_ao;
         let n_tess = self.n_tesserae;
         let p_data = &p.data;
+
+        if let Some(cache) = self.get_or_init_v_cache() {
+            let mut p_packed = vec![0.0f64; cache.n_packed];
+            Self::pack_sym_density(cache, p_data, n_ao, 1.0, &mut p_packed);
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_p = (cache.n_packed / (n_threads * 4)).clamp(256, cache.n_packed.max(256));
+            return (0..cache.n_packed)
+                .into_par_iter()
+                .step_by(chunk_p)
+                .map(|p0| {
+                    let p1 = (p0 + chunk_p).min(cache.n_packed);
+                    let mut v_loc = vec![0.0f64; n_tess];
+                    gemm_nn_into(
+                        1,
+                        n_tess,
+                        p1 - p0,
+                        &p_packed[p0..p1],
+                        &cache.v_mat[p0 * n_tess..p1 * n_tess],
+                        &mut v_loc,
+                    );
+                    v_loc
+                })
+                .reduce(
+                    || vec![0.0f64; n_tess],
+                    |mut acc, local| {
+                        for k in 0..n_tess {
+                            acc[k] += local[k];
+                        }
+                        acc
+                    },
+                );
+        }
+
         let coords = &self.tessera_coords;
 
         self.shell_pairs
@@ -409,6 +595,30 @@ impl CavityPotentialEngine {
         let n_ao = self.n_ao;
         let n_tess = self.n_tesserae;
         let q_slice = &q[..n_tess];
+
+        if let Some(cache) = self.get_or_init_v_cache() {
+            if q_slice.iter().all(|&qk| qk.abs() < 1e-18) {
+                return Matrix2D::zeros(n_ao, n_ao);
+            }
+            let neg_q: Vec<f64> = q_slice.iter().map(|&qk| -qk).collect();
+            let mut blks = vec![0.0f64; cache.n_packed];
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_p = (cache.n_packed / (n_threads * 4)).clamp(256, cache.n_packed.max(256));
+            blks.par_chunks_mut(chunk_p).enumerate().for_each(|(ci, blk_chunk)| {
+                let p0 = ci * chunk_p;
+                let p1 = p0 + blk_chunk.len();
+                gemm_nt_into(
+                    1,
+                    p1 - p0,
+                    n_tess,
+                    &neg_q,
+                    &cache.v_mat[p0 * n_tess..p1 * n_tess],
+                    blk_chunk,
+                );
+            });
+            return Self::scatter_packed_rf(cache, &blks, n_ao);
+        }
+
         let coords = &self.tessera_coords;
 
         // Pre-filter active tesserae with non-negligible charges
@@ -511,94 +721,149 @@ impl CavityPotentialEngine {
             return (0..n_vecs).map(|_| Matrix2D::zeros(n_ao, n_ao)).collect();
         }
 
-        let coords = &self.tessera_coords;
+        let dv_pack: Vec<f64> = if let Some(cache) = self.get_or_init_v_cache() {
+            let n_packed = cache.n_packed;
+            let mut d_packed = vec![0.0f64; n_vecs * n_packed];
+            d_packed
+                .par_chunks_exact_mut(n_packed)
+                .zip(d_sym_list.par_iter())
+                .for_each(|(dst, d_sym)| {
+                    Self::pack_sym_density(cache, &d_sym.data, n_ao, -1.0, dst);
+                });
 
-        // Pass 1: delta_V[v][k] = -sum_{mu,nu} D_sym[v][mu,nu] V_{k, mu nu}
-        let dv_pack: Vec<f64> = self
-            .shell_pairs
-            .par_iter()
-            .fold(
-                || vec![0.0f64; n_vecs * n_tess],
-                |mut dv, sp| {
-                    let sym = if sp.same_shell { -1.0 } else { -2.0 };
-                    let n_comps = sp.n_a * sp.n_b;
-                    let mut d_blks = vec![0.0f64; n_vecs * n_comps];
-                    let mut d_max = 0.0f64;
-                    for (v_idx, d_sym) in d_sym_list.iter().enumerate() {
-                        let base_v = v_idx * n_comps;
-                        for ia in 0..sp.n_a {
-                            let row = (sp.sh_a_ao + ia) * n_ao + sp.sh_b_ao;
-                            let dst = base_v + ia * sp.n_b;
-                            for ib in 0..sp.n_b {
-                                let val = sym * d_sym.data[row + ib];
-                                d_blks[dst + ib] = val;
-                                d_max = d_max.max(val.abs());
-                            }
-                        }
-                    }
-                    if d_max < 1e-16 {
-                        return dv;
-                    }
-
-                    let mut m_tuv = vec![0.0f64; n_vecs * sp.n_herm];
-                    let mut r_buf = [0.0f64; MAX_HERMITE_TERMS];
-                    for pr in &sp.prims {
-                        m_tuv.fill(0.0);
+            let n_threads = rayon::current_num_threads().max(1);
+            if n_vecs >= n_threads {
+                let mut dv = vec![0.0f64; n_vecs * n_tess];
+                let v_chunk = n_vecs.div_ceil(n_threads).max(1);
+                dv.par_chunks_mut(v_chunk * n_tess)
+                    .zip(d_packed.par_chunks(v_chunk * n_packed))
+                    .for_each(|(dv_ch, d_ch)| {
+                        let vc = d_ch.len() / n_packed;
+                        gemm_nn_into(vc, n_tess, n_packed, d_ch, &cache.v_mat, dv_ch);
+                    });
+                dv
+            } else {
+                let chunk_p = (n_packed / (n_threads * 2)).clamp(256, n_packed.max(256));
+                (0..n_packed)
+                    .into_par_iter()
+                    .step_by(chunk_p)
+                    .map(|p0| {
+                        let p1 = (p0 + chunk_p).min(n_packed);
+                        let p_len = p1 - p0;
+                        let mut d_sub = vec![0.0f64; n_vecs * p_len];
                         for v_idx in 0..n_vecs {
-                            let d_v = &d_blks[v_idx * n_comps..(v_idx + 1) * n_comps];
-                            let m_v = &mut m_tuv[v_idx * sp.n_herm..(v_idx + 1) * sp.n_herm];
-                            for e in &pr.entries {
-                                m_v[e.tuv_idx as usize] += d_v[e.comp_idx as usize] * e.coeff;
+                            d_sub[v_idx * p_len..(v_idx + 1) * p_len]
+                                .copy_from_slice(&d_packed[v_idx * n_packed + p0..v_idx * n_packed + p1]);
+                        }
+                        let mut dv_loc = vec![0.0f64; n_vecs * n_tess];
+                        gemm_nn_into(
+                            n_vecs,
+                            n_tess,
+                            p_len,
+                            &d_sub,
+                            &cache.v_mat[p0 * n_tess..p1 * n_tess],
+                            &mut dv_loc,
+                        );
+                        dv_loc
+                    })
+                    .reduce(
+                        || vec![0.0f64; n_vecs * n_tess],
+                        |mut acc, local| {
+                            for i in 0..acc.len() {
+                                acc[i] += local[i];
+                            }
+                            acc
+                        },
+                    )
+            }
+        } else {
+            let coords = &self.tessera_coords;
+            // Pass 1: delta_V[v][k] = -sum_{mu,nu} D_sym[v][mu,nu] V_{k, mu nu}
+            self.shell_pairs
+                .par_iter()
+                .fold(
+                    || vec![0.0f64; n_vecs * n_tess],
+                    |mut dv, sp| {
+                        let sym = if sp.same_shell { -1.0 } else { -2.0 };
+                        let n_comps = sp.n_a * sp.n_b;
+                        let mut d_blks = vec![0.0f64; n_vecs * n_comps];
+                        let mut d_max = 0.0f64;
+                        for (v_idx, d_sym) in d_sym_list.iter().enumerate() {
+                            let base_v = v_idx * n_comps;
+                            for ia in 0..sp.n_a {
+                                let row = (sp.sh_a_ao + ia) * n_ao + sp.sh_b_ao;
+                                let dst = base_v + ia * sp.n_b;
+                                for ib in 0..sp.n_b {
+                                    let val = sym * d_sym.data[row + ib];
+                                    d_blks[dst + ib] = val;
+                                    d_max = d_max.max(val.abs());
+                                }
                             }
                         }
-                        let mut m_max = 0.0f64;
-                        for &m in &m_tuv {
-                            m_max = m_max.max(m.abs());
-                        }
-                        if m_max * pr.prefac.abs() < 1e-16 {
-                            continue;
+                        if d_max < 1e-16 {
+                            return dv;
                         }
 
-                        let [px, py, pz] = pr.p_center;
-                        if sp.l_sum == 0 {
-                            let g = pr.gamma;
-                            let pre = pr.prefac;
-                            for (k, &s_k) in coords.iter().enumerate() {
-                                let dx = px - s_k[0];
-                                let dy = py - s_k[1];
-                                let dz = pz - s_k[2];
-                                let f0 = pre * boys0_fast(g * (dx * dx + dy * dy + dz * dz));
-                                for v_idx in 0..n_vecs {
-                                    dv[v_idx * n_tess + k] += m_tuv[v_idx] * f0;
+                        let mut m_tuv = vec![0.0f64; n_vecs * sp.n_herm];
+                        let mut r_buf = [0.0f64; MAX_HERMITE_TERMS];
+                        for pr in &sp.prims {
+                            m_tuv.fill(0.0);
+                            for v_idx in 0..n_vecs {
+                                let d_v = &d_blks[v_idx * n_comps..(v_idx + 1) * n_comps];
+                                let m_v = &mut m_tuv[v_idx * sp.n_herm..(v_idx + 1) * sp.n_herm];
+                                for e in &pr.entries {
+                                    m_v[e.tuv_idx as usize] += d_v[e.comp_idx as usize] * e.coeff;
                                 }
                             }
-                        } else {
-                            for (k, &s_k) in coords.iter().enumerate() {
-                                let pc = [px - s_k[0], py - s_k[1], pz - s_k[2]];
-                                eval_md_r0(sp.l_sum, pr.gamma, pr.prefac, pc, None, &mut r_buf);
-                                for v_idx in 0..n_vecs {
-                                    let m_v = &m_tuv[v_idx * sp.n_herm..(v_idx + 1) * sp.n_herm];
-                                    let mut dot = 0.0;
-                                    for idx in 0..sp.n_herm {
-                                        dot += m_v[idx] * r_buf[idx];
+                            let mut m_max = 0.0f64;
+                            for &m in &m_tuv {
+                                m_max = m_max.max(m.abs());
+                            }
+                            if m_max * pr.prefac.abs() < 1e-16 {
+                                continue;
+                            }
+
+                            let [px, py, pz] = pr.p_center;
+                            if sp.l_sum == 0 {
+                                let g = pr.gamma;
+                                let pre = pr.prefac;
+                                for (k, &s_k) in coords.iter().enumerate() {
+                                    let dx = px - s_k[0];
+                                    let dy = py - s_k[1];
+                                    let dz = pz - s_k[2];
+                                    let f0 = pre * boys0_fast(g * (dx * dx + dy * dy + dz * dz));
+                                    for v_idx in 0..n_vecs {
+                                        dv[v_idx * n_tess + k] += m_tuv[v_idx] * f0;
                                     }
-                                    dv[v_idx * n_tess + k] += dot;
+                                }
+                            } else {
+                                for (k, &s_k) in coords.iter().enumerate() {
+                                    let pc = [px - s_k[0], py - s_k[1], pz - s_k[2]];
+                                    eval_md_r0(sp.l_sum, pr.gamma, pr.prefac, pc, None, &mut r_buf);
+                                    for v_idx in 0..n_vecs {
+                                        let m_v = &m_tuv[v_idx * sp.n_herm..(v_idx + 1) * sp.n_herm];
+                                        let mut dot = 0.0;
+                                        for idx in 0..sp.n_herm {
+                                            dot += m_v[idx] * r_buf[idx];
+                                        }
+                                        dv[v_idx * n_tess + k] += dot;
+                                    }
                                 }
                             }
                         }
-                    }
-                    dv
-                },
-            )
-            .reduce(
-                || vec![0.0f64; n_vecs * n_tess],
-                |mut acc, local| {
-                    for i in 0..acc.len() {
-                        acc[i] += local[i];
-                    }
-                    acc
-                },
-            );
+                        dv
+                    },
+                )
+                .reduce(
+                    || vec![0.0f64; n_vecs * n_tess],
+                    |mut acc, local| {
+                        for i in 0..acc.len() {
+                            acc[i] += local[i];
+                        }
+                        acc
+                    },
+                )
+        };
 
         // Solve boundary equations for each vector in parallel (solute_net_charge = None)
         let q_rows: Vec<Vec<f64>> = (0..n_vecs)
@@ -612,6 +877,95 @@ impl CavityPotentialEngine {
             .collect();
 
         // Pass 2: V_rf[v][mu,nu] = -sum_k q[v][k] V_{k, mu nu}
+        self.build_reaction_field_batch(&q_rows)
+    }
+
+    /// Evaluates batched reaction-field potential matrices $V^{\text{RF}}[q_v]$ for a slice of
+    /// tessera charge vectors `q_rows` (`n_vecs x n_tess`).
+    pub fn build_reaction_field_batch(&self, q_rows: &[Vec<f64>]) -> Vec<Matrix2D> {
+        let n_ao = self.n_ao;
+        let n_vecs = q_rows.len();
+        if n_vecs == 0 || n_ao == 0 {
+            return (0..n_vecs).map(|_| Matrix2D::zeros(n_ao, n_ao)).collect();
+        }
+        let n_tess = self.n_tesserae;
+        if let Some(cache) = self.get_or_init_v_cache() {
+            let n_packed = cache.n_packed;
+            let mut neg_q = vec![0.0f64; n_vecs * n_tess];
+            for (v_idx, q) in q_rows.iter().enumerate() {
+                let dst = &mut neg_q[v_idx * n_tess..(v_idx + 1) * n_tess];
+                for (d, &s) in dst.iter_mut().zip(q[..n_tess].iter()) {
+                    *d = -s;
+                }
+            }
+            let n_threads = rayon::current_num_threads().max(1);
+            if n_vecs >= n_threads {
+                let v_chunk = n_vecs.div_ceil(n_threads).max(1);
+                let parts: Vec<Vec<Matrix2D>> = neg_q
+                    .par_chunks(v_chunk * n_tess)
+                    .map(|q_ch| {
+                        let vc = q_ch.len() / n_tess;
+                        let mut blks = vec![0.0f64; vc * n_packed];
+                        gemm_nt_into(vc, n_packed, n_tess, q_ch, &cache.v_mat, &mut blks);
+                        (0..vc)
+                            .map(|v| {
+                                Self::scatter_packed_rf(
+                                    cache,
+                                    &blks[v * n_packed..(v + 1) * n_packed],
+                                    n_ao,
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect();
+                return parts.into_iter().flatten().collect();
+            } else {
+                let mut blks_pn = vec![0.0f64; n_packed * n_vecs];
+                let chunk_p = (n_packed / (n_threads * 2)).clamp(256, n_packed.max(256));
+                blks_pn
+                    .par_chunks_mut(chunk_p * n_vecs)
+                    .enumerate()
+                    .for_each(|(ci, dst)| {
+                        let p0 = ci * chunk_p;
+                        let p_len = dst.len() / n_vecs;
+                        let p1 = p0 + p_len;
+                        gemm_nt_into(
+                            p_len,
+                            n_vecs,
+                            n_tess,
+                            &cache.v_mat[p0 * n_tess..p1 * n_tess],
+                            &neg_q,
+                            dst,
+                        );
+                    });
+                return (0..n_vecs)
+                    .into_par_iter()
+                    .map(|v| {
+                        let mut v_rf_data = vec![0.0f64; n_ao * n_ao];
+                        for sp in &cache.spans {
+                            for ia in 0..sp.n_a {
+                                let mu = sp.sh_a_ao + ia;
+                                for ib in 0..sp.n_b {
+                                    let nu = sp.sh_b_ao + ib;
+                                    let val = blks_pn[(sp.offset + ia * sp.n_b + ib) * n_vecs + v];
+                                    v_rf_data[mu * n_ao + nu] += val;
+                                    if !sp.same_shell {
+                                        v_rf_data[nu * n_ao + mu] += val;
+                                    }
+                                }
+                            }
+                        }
+                        Matrix2D {
+                            rows: n_ao,
+                            cols: n_ao,
+                            data: v_rf_data,
+                        }
+                    })
+                    .collect();
+            }
+        }
+
+        let coords = &self.tessera_coords;
         let pair_blocks: Vec<(usize, usize, usize, usize, bool, Vec<f64>)> = self
             .shell_pairs
             .par_iter()
@@ -818,5 +1172,54 @@ mod tests {
             "Expected tiny memory footprint, got {} bytes",
             engine.estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn test_packed_cache_matches_uncached_across_small_and_large_batches() {
+        let h2o = Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.1173]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.7572, -0.4692]).unwrap(),
+                Atom::from_angstrom("H", [0.0, -0.7572, -0.4692]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let basis = BasisSet::from_name("6-31g(d,p)", &h2o).unwrap();
+        let cavity = MolecularCavity::build(&h2o, &CavityOptions::uff_default());
+        let engine_cached = CavityPotentialEngine::build(&h2o, &basis, &cavity).unwrap();
+        let mut engine_uncached = engine_cached.clone();
+        engine_uncached.v_cache = Arc::new(OnceLock::from(None));
+
+        let bmat = BoundaryMatrix::build(&cavity).unwrap();
+        let n_ao = basis.n_ao;
+        let d_vecs: Vec<Matrix2D> = (0..10)
+            .map(|k| {
+                let mut d = Matrix2D::zeros(n_ao, n_ao);
+                for i in 0..n_ao {
+                    for j in 0..=i {
+                        let val = (((i * 17 + j * 31 + k * 7) as f64).sin()) * 0.05;
+                        d.data[i * n_ao + j] = val;
+                        d.data[j * n_ao + i] = val;
+                    }
+                }
+                d
+            })
+            .collect();
+
+        for &batch_len in &[2usize, 10usize] {
+            let sub = &d_vecs[..batch_len];
+            let res_c = engine_cached.contract_lr_response_batch(&bmat, 0.95, sub);
+            let res_u = engine_uncached.contract_lr_response_batch(&bmat, 0.95, sub);
+            let max_diff = res_c
+                .iter()
+                .zip(res_u.iter())
+                .flat_map(|(a, b)| a.data.iter().zip(b.data.iter()).map(|(x, y)| (x - y).abs()))
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_diff < 1e-12,
+                "batch_len={batch_len} cached vs uncached diff={max_diff:.3e}"
+            );
+        }
     }
 }

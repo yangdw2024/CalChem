@@ -11,7 +11,7 @@ use calchem_basis::BasisSet;
 use calchem_dft::GridLevel;
 use calchem_model::{CalcError, Molecule, ScfOptions};
 use calchem_tensor::{eigh_sym, Matrix2D};
-use calchem_vib::{compute_cartesian_hessian_and_apt, FreqOptions, VibMethod};
+use calchem_vib::{compute_cartesian_hessian_and_apt, FreqOptions, HessianMode, VibMethod};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -40,6 +40,8 @@ pub struct TsOptions {
     pub reference: Reference,
     #[serde(default)]
     pub grid_level: GridLevel,
+    #[serde(default)]
+    pub hessian_mode: HessianMode,
     pub scf_options: ScfOptions,
 }
 
@@ -58,6 +60,7 @@ impl Default for TsOptions {
             recalc_hessian_interval: 0,
             reference: Reference::Auto,
             grid_level: GridLevel::Medium,
+            hessian_mode: HessianMode::Auto,
             scf_options: scf_opts,
         }
     }
@@ -90,6 +93,7 @@ pub(super) fn compute_initial_hessian(
     basis_name: &str,
     reference: Reference,
     grid_level: GridLevel,
+    hessian_mode: HessianMode,
     scf_options: &ScfOptions,
 ) -> Result<Matrix2D, CalcError> {
     let vib_method = match reference.resolve(mol) {
@@ -106,6 +110,7 @@ pub(super) fn compute_initial_hessian(
         symmetry_number: None,
         scf_options: scf_options.clone(),
         solvation: None,
+        hessian_mode,
     };
     let (hess, _, _) = compute_cartesian_hessian_and_apt(mol, basis_name, vib_method, &freq_opts)?;
     Ok(hess)
@@ -250,6 +255,7 @@ pub fn search_transition_state(
         basis_name,
         opts.reference,
         opts.grid_level,
+        opts.hessian_mode,
         &opts.scf_options,
     )?;
 
@@ -343,6 +349,7 @@ pub fn search_transition_state(
                 basis_name,
                 opts.reference,
                 opts.grid_level,
+                opts.hessian_mode,
                 &opts.scf_options,
             )?;
             let empty_apt = Matrix2D::zeros(3, dim);
@@ -475,6 +482,7 @@ pub fn search_transition_state(
                 basis_name,
                 opts.reference,
                 opts.grid_level,
+                opts.hessian_mode,
                 &opts.scf_options,
             )?;
         } else {

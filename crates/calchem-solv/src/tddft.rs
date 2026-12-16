@@ -136,6 +136,13 @@ pub struct SolvatedTddftResult {
     pub tddft: TddftResult,
 }
 
+impl LrPcmKernel {
+    /// Inherent wrapper around `SingletResponseKernel::contract_batch` for closed-shell CPKS.
+    pub fn contract_batch(&self, d_sym_list: &[Matrix2D]) -> Vec<Matrix2D> {
+        <Self as SingletResponseKernel>::contract_batch(self, d_sym_list)
+    }
+}
+
 /// Builds a standalone linear-response reaction-field kernel (`LrPcmKernel`) for the requested
 /// dielectric response regime (`Equilibrium` uses $\varepsilon_0$; `NonEquilibrium` uses $n^2$).
 pub fn build_lr_pcm_kernel(

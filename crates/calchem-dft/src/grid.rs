@@ -645,6 +645,623 @@ pub fn becke_weight_nuclear_gradient(
     });
 }
 
+/// First and second derivatives of $s(\nu)$ in SSF (1996): returns `(s, ds/dnu, d2s/dnu2)`.
+#[inline]
+pub fn becke_step_val_d1_d2(nu: f64) -> (f64, f64, f64) {
+    if nu <= -SSF_A {
+        return (1.0, 0.0, 0.0);
+    }
+    if nu >= SSF_A {
+        return (0.0, 0.0, 0.0);
+    }
+    let x = nu / SSF_A;
+    let x2 = x * x;
+    let g = (1.0 / 16.0) * x * (35.0 + x2 * (-35.0 + x2 * (21.0 - 5.0 * x2)));
+    let omx2 = 1.0 - x2;
+    let dg_dx = (35.0 / 16.0) * omx2 * omx2 * omx2;
+    let d2g_dx2 = -(105.0 / 8.0) * x * omx2 * omx2;
+    (
+        0.5 * (1.0 - g),
+        -0.5 * dg_dx / SSF_A,
+        -0.5 * d2g_dx2 / (SSF_A * SSF_A),
+    )
+}
+
+/// Compact 6-variable second-order jet (`val`, `grad[6]`, `hess[6][6]`) for pair derivatives
+/// with respect to $(\mathbf{R}_c, \mathbf{R}_d)$.
+#[derive(Debug, Clone, Copy)]
+struct BeckeJet6 {
+    v: f64,
+    g: [f64; 6],
+    h: [[f64; 6]; 6],
+}
+
+impl BeckeJet6 {
+    #[inline]
+    fn constant(v: f64) -> Self {
+        Self {
+            v,
+            g: [0.0; 6],
+            h: [[0.0; 6]; 6],
+        }
+    }
+
+    #[inline]
+    fn var(v: f64, idx: usize) -> Self {
+        let mut g = [0.0; 6];
+        g[idx] = 1.0;
+        Self {
+            v,
+            g,
+            h: [[0.0; 6]; 6],
+        }
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        let mut g = [0.0; 6];
+        let mut h = [[0.0; 6]; 6];
+        for i in 0..6 {
+            g[i] = self.g[i] - rhs.g[i];
+            for j in 0..6 {
+                h[i][j] = self.h[i][j] - rhs.h[i][j];
+            }
+        }
+        Self {
+            v: self.v - rhs.v,
+            g,
+            h,
+        }
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        let mut g = [0.0; 6];
+        let mut h = [[0.0; 6]; 6];
+        for i in 0..6 {
+            g[i] = self.g[i] * rhs.v + self.v * rhs.g[i];
+        }
+        for i in 0..6 {
+            for j in 0..6 {
+                h[i][j] = self.h[i][j] * rhs.v
+                    + self.g[i] * rhs.g[j]
+                    + self.g[j] * rhs.g[i]
+                    + self.v * rhs.h[i][j];
+            }
+        }
+        Self {
+            v: self.v * rhs.v,
+            g,
+            h,
+        }
+    }
+
+    #[inline]
+    fn chain(self, f0: f64, f1: f64, f2: f64) -> Self {
+        let mut g = [0.0; 6];
+        let mut h = [[0.0; 6]; 6];
+        for i in 0..6 {
+            g[i] = f1 * self.g[i];
+        }
+        for i in 0..6 {
+            for j in 0..6 {
+                h[i][j] = f1 * self.h[i][j] + f2 * self.g[i] * self.g[j];
+            }
+        }
+        Self { v: f0, g, h }
+    }
+
+    #[inline]
+    fn sqrt(self) -> Self {
+        let v_safe = self.v.max(1e-30);
+        let f0 = v_safe.sqrt();
+        let f1 = 0.5 / f0;
+        let f2 = -0.5 * f1 / v_safe;
+        self.chain(f0, f1, f2)
+    }
+
+    #[inline]
+    fn recip(self) -> Self {
+        let f0 = 1.0 / self.v;
+        let f1 = -f0 * f0;
+        let f2 = 2.0 * f0 * f0 * f0;
+        self.chain(f0, f1, f2)
+    }
+}
+
+/// Compact representation of Becke partition weight and its nuclear 1st and 2nd derivatives
+/// at a single quadrature point $\mathbf{r} = \mathbf{R}_H + \mathbf{u}_g$.
+///
+/// Only atoms in `active_atoms` can have nonzero 1st or 2nd derivatives.
+#[derive(Debug, Clone, Default)]
+pub struct BeckeWeightDerivs {
+    pub weight: f64,
+    /// Sorted indices of atoms with potentially nonzero derivatives (empty if all derivs are zero).
+    pub active_atoms: Vec<usize>,
+    /// Map from global atom index to compact index in `active_atoms` (`usize::MAX` if inactive).
+    pub atom_to_compact: Vec<usize>,
+    /// First derivatives $\partial w_{\text{total}} / \partial R_{a,q}$ indexed by `[compact_a]`.
+    pub grad_active: Vec<[f64; 3]>,
+    /// Second derivatives $\partial^2 w_{\text{total}} / \partial R_{a,q} \partial R_{b,p}$,
+    /// stored row-major with stride `3 * active_atoms.len()`.
+    pub hess_active: Vec<f64>,
+}
+
+/// Reusable scratch buffers for `becke_weight_first_and_second_derivs_into`.
+#[derive(Debug, Clone, Default)]
+pub struct BeckeDerivScratch {
+    vec_ra: Vec<[f64; 3]>,
+    dist_r: Vec<f64>,
+    alive: Vec<bool>,
+    act_neighbors: Vec<Vec<usize>>,
+    act_s: Vec<Vec<BeckeJet6>>,
+    pair_list: Vec<(usize, usize, BeckeJet6)>,
+    z_grad: Vec<[f64; 3]>,
+    z_hess: Vec<f64>,
+    host_grad: Vec<[f64; 3]>,
+    host_hess: Vec<f64>,
+    atom_flag: Vec<bool>,
+}
+
+/// Computes the total quadrature weight $w_g = w_{\text{raw}} \cdot w_{\text{Becke}}(H, \mathbf{r}; \{\mathbf{R}_A\})$
+/// together with its exact sparse nuclear first and second derivatives into `out`.
+///
+/// Uses translational invariance ($w_g$ depends only on $\mathbf{R}_A - \mathbf{R}_H$) to differentiate
+/// with respect to all non-host coordinates $\mathbf{R}_a$ ($a \neq H$) first and reconstruct host
+/// derivatives by exact row/column sum rules.
+pub fn becke_weight_first_and_second_derivs_into(
+    mol: &Molecule,
+    host: usize,
+    r: [f64; 3],
+    raw_weight: f64,
+    scratch: &mut BeckeDerivScratch,
+    out: &mut BeckeWeightDerivs,
+) {
+    let n_atoms = mol.atoms.len();
+    out.active_atoms.clear();
+    out.grad_active.clear();
+    out.hess_active.clear();
+    if out.atom_to_compact.len() != n_atoms {
+        out.atom_to_compact.resize(n_atoms, usize::MAX);
+    } else {
+        out.atom_to_compact.fill(usize::MAX);
+    }
+
+    if n_atoms <= 1 {
+        out.weight = raw_weight;
+        return;
+    }
+
+    if scratch.vec_ra.len() < n_atoms {
+        scratch.vec_ra.resize(n_atoms, [0.0; 3]);
+        scratch.dist_r.resize(n_atoms, 0.0);
+        scratch.alive.resize(n_atoms, true);
+        scratch.act_neighbors.resize_with(n_atoms, Vec::new);
+        scratch.act_s.resize_with(n_atoms, Vec::new);
+        scratch.atom_flag.resize(n_atoms, false);
+    }
+
+    for c in 0..n_atoms {
+        let pos = mol.atoms[c].position_bohr;
+        let dx = r[0] - pos[0];
+        let dy = r[1] - pos[1];
+        let dz = r[2] - pos[2];
+        scratch.vec_ra[c] = [dx, dy, dz];
+        scratch.dist_r[c] = (dx * dx + dy * dy + dz * dz).sqrt();
+        scratch.alive[c] = true;
+        scratch.act_neighbors[c].clear();
+        scratch.act_s[c].clear();
+        scratch.atom_flag[c] = false;
+    }
+
+    // Fast SSF compact-support check on host pairs.
+    let r_host = scratch.dist_r[host];
+    let pos_host = mol.atoms[host].position_bohr;
+    let mut any_host_boundary = false;
+    for b in 0..n_atoms {
+        if b == host {
+            continue;
+        }
+        let pb = mol.atoms[b].position_bohr;
+        let r_hb = ((pos_host[0] - pb[0]).powi(2)
+            + (pos_host[1] - pb[1]).powi(2)
+            + (pos_host[2] - pb[2]).powi(2))
+        .sqrt();
+        if r_hb < 1e-14 {
+            continue;
+        }
+        let mu = ((r_host - scratch.dist_r[b]) / r_hb).clamp(-1.0, 1.0);
+        let a_hb = becke_asymmetry_param(mol.atoms[host].z, mol.atoms[b].z);
+        let nu = mu + a_hb * (1.0 - mu * mu);
+        if nu >= SSF_A {
+            out.weight = 0.0;
+            return;
+        }
+        if nu > -SSF_A {
+            any_host_boundary = true;
+        }
+    }
+    if !any_host_boundary {
+        out.weight = raw_weight;
+        return;
+    }
+
+    // First pass over pairs (c < d): identify passive zeros (alive[c] = false)
+    // and collect active pairs where |nu_cd| < SSF_A.
+    scratch.pair_list.clear();
+    for c in 0..n_atoms {
+        let pc = mol.atoms[c].position_bohr;
+        for d in (c + 1)..n_atoms {
+            let pd = mol.atoms[d].position_bohr;
+            let dx = pc[0] - pd[0];
+            let dy = pc[1] - pd[1];
+            let dz = pc[2] - pd[2];
+            let r_cd = (dx * dx + dy * dy + dz * dz).sqrt();
+            if r_cd < 1e-14 {
+                continue;
+            }
+            let mu = ((scratch.dist_r[c] - scratch.dist_r[d]) / r_cd).clamp(-1.0, 1.0);
+            let a_cd = becke_asymmetry_param(mol.atoms[c].z, mol.atoms[d].z);
+            let nu = mu + a_cd * (1.0 - mu * mu);
+            if nu <= -SSF_A {
+                // s_cd = 1, s_dc = 0
+                scratch.alive[d] = false;
+                continue;
+            }
+            if nu >= SSF_A {
+                // s_cd = 0, s_dc = 1
+                scratch.alive[c] = false;
+                continue;
+            }
+
+            // Active boundary pair: evaluate Jet6 w.r.t. (R_c if c != host, R_d if d != host),
+            // holding r and R_host fixed.
+            let c_var = c != host;
+            let d_var = d != host;
+            let mut r2_c = BeckeJet6::constant(0.0);
+            let mut r2_d = BeckeJet6::constant(0.0);
+            let mut r2_cd = BeckeJet6::constant(0.0);
+            for q in 0..3 {
+                let cq = if c_var {
+                    BeckeJet6::var(pc[q], q)
+                } else {
+                    BeckeJet6::constant(pc[q])
+                };
+                let dq = if d_var {
+                    BeckeJet6::var(pd[q], 3 + q)
+                } else {
+                    BeckeJet6::constant(pd[q])
+                };
+                let rq = BeckeJet6::constant(r[q]);
+                let rc_q = rq.sub(cq);
+                let rd_q = rq.sub(dq);
+                let rcd_q = cq.sub(dq);
+                r2_c = BeckeJet6::add_val(r2_c, rc_q.mul(rc_q));
+                r2_d = BeckeJet6::add_val(r2_d, rd_q.mul(rd_q));
+                r2_cd = BeckeJet6::add_val(r2_cd, rcd_q.mul(rcd_q));
+            }
+            let rc_j = r2_c.sqrt();
+            let rd_j = r2_d.sqrt();
+            let rcd_j = r2_cd.sqrt();
+            let mu_j = rc_j.sub(rd_j).mul(rcd_j.recip());
+            let mu_v = mu_j.v;
+            let nu_j = mu_j.chain(mu_v + a_cd * (1.0 - mu_v * mu_v), 1.0 - 2.0 * a_cd * mu_v, -2.0 * a_cd);
+            let (s0, s1, s2) = becke_step_val_d1_d2(nu_j.v);
+            let s_cd_j = nu_j.chain(s0, s1, s2);
+            scratch.pair_list.push((c, d, s_cd_j));
+        }
+    }
+
+    if !scratch.alive[host] {
+        out.weight = 0.0;
+        return;
+    }
+
+    // Collect compact list of active atoms: host first, then any atom appearing in an active pair
+    // belonging to at least one alive cell.
+    scratch.atom_flag[host] = true;
+    for &(c, d, _) in &scratch.pair_list {
+        if scratch.alive[c] || scratch.alive[d] {
+            scratch.atom_flag[c] = true;
+            scratch.atom_flag[d] = true;
+        }
+    }
+    for a in 0..n_atoms {
+        if scratch.atom_flag[a] {
+            let idx = out.active_atoms.len();
+            out.active_atoms.push(a);
+            out.atom_to_compact[a] = idx;
+        }
+    }
+    let k_act = out.active_atoms.len();
+    let dim_act = 3 * k_act;
+    let host_c = out.atom_to_compact[host];
+
+    for &(c, d, s_cd_j) in &scratch.pair_list {
+        if scratch.alive[c] {
+            scratch.act_neighbors[c].push(d);
+            scratch.act_s[c].push(s_cd_j);
+        }
+        if scratch.alive[d] {
+            // s_dc = 1 - s_cd, with same variable slots (0..3 for c, 3..6 for d)
+            let mut s_dc_j = BeckeJet6::constant(1.0).sub(s_cd_j);
+            // Adjust constant sign cleanly: 1 - s_cd
+            s_dc_j.v = 1.0 - s_cd_j.v;
+            scratch.act_neighbors[d].push(c);
+            scratch.act_s[d].push(s_dc_j);
+        }
+    }
+
+    scratch.z_grad.clear();
+    scratch.z_grad.resize(k_act, [0.0; 3]);
+    scratch.z_hess.clear();
+    scratch.z_hess.resize(dim_act * dim_act, 0.0);
+    scratch.host_grad.clear();
+    scratch.host_grad.resize(k_act, [0.0; 3]);
+    scratch.host_hess.clear();
+    scratch.host_hess.resize(dim_act * dim_act, 0.0);
+
+    let mut z_sum = 0.0f64;
+    let mut p_host = 0.0f64;
+
+    for &c in &out.active_atoms {
+        if !scratch.alive[c] {
+            continue;
+        }
+        let m_c = scratch.act_neighbors[c].len();
+        let mut p_c_val = 1.0f64;
+        for s_j in &scratch.act_s[c] {
+            p_c_val *= s_j.v;
+        }
+        z_sum += p_c_val;
+        if c == host {
+            p_host = p_c_val;
+        }
+        if m_c == 0 {
+            continue;
+        }
+
+        // Accumulate dP_c and d2P_c over active neighbors of c (fixing r and R_host).
+        for i in 0..m_c {
+            let d = scratch.act_neighbors[c][i];
+            let si = &scratch.act_s[c][i];
+            let mut prod_no_i = 1.0f64;
+            for k in 0..m_c {
+                if k != i {
+                    prod_no_i *= scratch.act_s[c][k].v;
+                }
+            }
+            if prod_no_i == 0.0 {
+                continue;
+            }
+            // Note: si variables are c (0..3) and d (3..6) if c < d, else d (0..3) and c (3..6).
+            let (slot_c, slot_d) = if c < d { (0usize, 3usize) } else { (3usize, 0usize) };
+            let cc = out.atom_to_compact[c];
+            let dc = out.atom_to_compact[d];
+            let pair_slots: [(usize, usize, bool); 2] = [
+                (slot_c, cc, c != host),
+                (slot_d, dc, d != host),
+            ];
+            for &(s_off, a_c, active_v) in &pair_slots {
+                if !active_v {
+                    continue;
+                }
+                for q in 0..3 {
+                    let g = prod_no_i * si.g[s_off + q];
+                    scratch.z_grad[a_c][q] += g;
+                    if c == host {
+                        scratch.host_grad[a_c][q] += g;
+                    }
+                }
+            }
+            for &(s1, a1, act1) in &pair_slots {
+                if !act1 {
+                    continue;
+                }
+                for &(s2, a2, act2) in &pair_slots {
+                    if !act2 {
+                        continue;
+                    }
+                    for q1 in 0..3 {
+                        let r_idx = a1 * 3 + q1;
+                        for q2 in 0..3 {
+                            let c_idx = a2 * 3 + q2;
+                            let h = prod_no_i * si.h[s1 + q1][s2 + q2];
+                            scratch.z_hess[r_idx * dim_act + c_idx] += h;
+                            if c == host {
+                                scratch.host_hess[r_idx * dim_act + c_idx] += h;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Cross second-derivative terms: prod_{k != i,j} s_k * grad(s_i) * grad(s_j)^T
+            for j in (i + 1)..m_c {
+                let d2 = scratch.act_neighbors[c][j];
+                let sj = &scratch.act_s[c][j];
+                let mut prod_no_ij = 1.0f64;
+                for k in 0..m_c {
+                    if k != i && k != j {
+                        prod_no_ij *= scratch.act_s[c][k].v;
+                    }
+                }
+                if prod_no_ij == 0.0 {
+                    continue;
+                }
+                let (si_c, si_d) = if c < d { (0usize, 3usize) } else { (3usize, 0usize) };
+                let (sj_c, sj_d) = if c < d2 { (0usize, 3usize) } else { (3usize, 0usize) };
+                let cc = out.atom_to_compact[c];
+                let dc1 = out.atom_to_compact[d];
+                let dc2 = out.atom_to_compact[d2];
+                let i_slots = [(si_c, cc, c != host), (si_d, dc1, d != host)];
+                let j_slots = [(sj_c, cc, c != host), (sj_d, dc2, d2 != host)];
+                for &(si_off, ai, acti) in &i_slots {
+                    if !acti {
+                        continue;
+                    }
+                    for &(sj_off, aj, actj) in &j_slots {
+                        if !actj {
+                            continue;
+                        }
+                        for q1 in 0..3 {
+                            let gi = si.g[si_off + q1];
+                            if gi == 0.0 {
+                                continue;
+                            }
+                            let idx1 = ai * 3 + q1;
+                            for q2 in 0..3 {
+                                let gj = sj.g[sj_off + q2];
+                                let term = prod_no_ij * gi * gj;
+                                let idx2 = aj * 3 + q2;
+                                scratch.z_hess[idx1 * dim_act + idx2] += term;
+                                scratch.z_hess[idx2 * dim_act + idx1] += term;
+                                if c == host {
+                                    scratch.host_hess[idx1 * dim_act + idx2] += term;
+                                    scratch.host_hess[idx2 * dim_act + idx1] += term;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also include remaining alive cells that had m_c == 0? No, wait: if c was NOT in out.active_atoms
+    // (no active pair involving c), its P_c = 1 if alive! Let's sum all alive non-active cells into z_sum!
+    for c in 0..n_atoms {
+        if scratch.alive[c] && !scratch.atom_flag[c] {
+            z_sum += 1.0;
+        }
+    }
+
+    if z_sum <= 1e-30 {
+        out.active_atoms.clear();
+        out.weight = 0.0;
+        return;
+    }
+
+    let w_norm = p_host / z_sum;
+    let inv_z = 1.0 / z_sum;
+    out.weight = raw_weight * w_norm;
+    out.grad_active.resize(k_act, [0.0; 3]);
+    out.hess_active.resize(dim_act * dim_act, 0.0);
+
+    // Quotient rule for non-host compact coordinates:
+    // w^(x) = (P_H^(x) - w Z^(x)) / Z
+    for a_c in 0..k_act {
+        if a_c == host_c {
+            continue;
+        }
+        for q in 0..3 {
+            out.grad_active[a_c][q] =
+                (scratch.host_grad[a_c][q] - w_norm * scratch.z_grad[a_c][q]) * inv_z;
+        }
+    }
+    // w^(xy) = (P_H^(xy) - w Z^(xy) - w^(x) Z^(y) - w^(y) Z^(x)) / Z
+    for a1 in 0..k_act {
+        if a1 == host_c {
+            continue;
+        }
+        for a2 in 0..k_act {
+            if a2 == host_c {
+                continue;
+            }
+            for q1 in 0..3 {
+                let x = a1 * 3 + q1;
+                let wx = out.grad_active[a1][q1];
+                let zx = scratch.z_grad[a1][q1];
+                for q2 in 0..3 {
+                    let y = a2 * 3 + q2;
+                    let wy = out.grad_active[a2][q2];
+                    let zy = scratch.z_grad[a2][q2];
+                    out.hess_active[x * dim_act + y] = (scratch.host_hess[x * dim_act + y]
+                        - w_norm * scratch.z_hess[x * dim_act + y]
+                        - wx * zy
+                        - wy * zx)
+                        * inv_z;
+                }
+            }
+        }
+    }
+
+    // Reconstruct host row/col via translational invariance sum rules:
+    // grad[host] = -sum_{a != host} grad[a]
+    // hess[host, b] = hess[b, host] = -sum_{a != host} hess[a, b]
+    // hess[host, host] = -sum_{a != host} hess[a, host]
+    for q in 0..3 {
+        let mut hg = 0.0;
+        for a_c in 0..k_act {
+            if a_c != host_c {
+                hg -= out.grad_active[a_c][q];
+            }
+        }
+        out.grad_active[host_c][q] = hg;
+    }
+    for b_c in 0..k_act {
+        if b_c == host_c {
+            continue;
+        }
+        for q_h in 0..3 {
+            let h_idx = host_c * 3 + q_h;
+            for q_b in 0..3 {
+                let b_idx = b_c * 3 + q_b;
+                let mut sum_hb = 0.0;
+                for a_c in 0..k_act {
+                    if a_c != host_c {
+                        sum_hb -= out.hess_active[(a_c * 3 + q_h) * dim_act + b_idx];
+                    }
+                }
+                out.hess_active[h_idx * dim_act + b_idx] = sum_hb;
+                out.hess_active[b_idx * dim_act + h_idx] = sum_hb;
+            }
+        }
+    }
+    for q1 in 0..3 {
+        let h1 = host_c * 3 + q1;
+        for q2 in 0..3 {
+            let h2 = host_c * 3 + q2;
+            let mut sum_hh = 0.0;
+            for a_c in 0..k_act {
+                if a_c != host_c {
+                    sum_hh -= out.hess_active[(a_c * 3 + q1) * dim_act + h2];
+                }
+            }
+            out.hess_active[h1 * dim_act + h2] = sum_hh;
+        }
+    }
+
+    // Scale derivatives by raw_weight
+    for a_c in 0..k_act {
+        for q in 0..3 {
+            out.grad_active[a_c][q] *= raw_weight;
+        }
+    }
+    for v in &mut out.hess_active {
+        *v *= raw_weight;
+    }
+}
+
+impl BeckeJet6 {
+    #[inline]
+    fn add_val(self, rhs: Self) -> Self {
+        let mut g = [0.0; 6];
+        let mut h = [[0.0; 6]; 6];
+        for i in 0..6 {
+            g[i] = self.g[i] + rhs.g[i];
+            for j in 0..6 {
+                h[i][j] = self.h[i][j] + rhs.h[i][j];
+            }
+        }
+        Self {
+            v: self.v + rhs.v,
+            g,
+            h,
+        }
+    }
+}
+
 impl MolecularGrid {
     fn should_stream(mol: &Molecule, level: GridLevel, radial_min: usize) -> bool {
         let force_stream = std::env::var("CALCHEM_STREAM_GRID")
@@ -1138,6 +1755,61 @@ mod tests {
                         ana[a][q],
                         fd
                     );
+                }
+            }
+
+            // Also verify 1st and 2nd derivatives of Becke weight against 4-pt central FD.
+            let mut scratch = BeckeDerivScratch::default();
+            let mut derivs = BeckeWeightDerivs::default();
+            becke_weight_first_and_second_derivs_into(&mol, test_host, r0, raw_w, &mut scratch, &mut derivs);
+            assert!((derivs.weight - raw_w * becke_partition_weight(&mol, test_host, r0)).abs() < 1e-14);
+            let k_act = derivs.active_atoms.len();
+            let dim_act = 3 * k_act;
+            for a in 0..mol.atoms.len() {
+                let ca = derivs.atom_to_compact[a];
+                for q in 0..3 {
+                    let g_ana = (if ca == usize::MAX { 0.0 } else { derivs.grad_active[ca][q] }) * f_val;
+                    let wp2 = eval_shifted(a, q, 2.0 * h);
+                    let wp1 = eval_shifted(a, q, h);
+                    let wm1 = eval_shifted(a, q, -h);
+                    let wm2 = eval_shifted(a, q, -2.0 * h);
+                    let g_fd = (-wp2 + 8.0 * wp1 - 8.0 * wm1 + wm2) / (12.0 * h);
+                    assert!(
+                        (g_ana - g_fd).abs() < 1e-11,
+                        "1st deriv host={test_host} atom={a} q={q}: ana={g_ana} vs fd={g_fd}"
+                    );
+                }
+                for b in 0..mol.atoms.len() {
+                    let cb = derivs.atom_to_compact[b];
+                    for q1 in 0..3 {
+                        for q2 in 0..3 {
+                            let h_ana = if ca == usize::MAX || cb == usize::MAX {
+                                0.0
+                            } else {
+                                derivs.hess_active[(ca * 3 + q1) * dim_act + (cb * 3 + q2)] * f_val
+                            };
+                            let eval_g = |s: f64| -> f64 {
+                                let mut m_s = mol.clone();
+                                m_s.atoms[b].position_bohr[q2] += s;
+                                let r_s = [
+                                    m_s.atoms[test_host].position_bohr[0] + u[0],
+                                    m_s.atoms[test_host].position_bohr[1] + u[1],
+                                    m_s.atoms[test_host].position_bohr[2] + u[2],
+                                ];
+                                let mut g_tmp = vec![[0.0; 3]; m_s.atoms.len()];
+                                becke_weight_nuclear_gradient(&m_s, test_host, r_s, raw_w, &mut g_tmp, f_val);
+                                g_tmp[a][q1]
+                            };
+                            let hh = 2e-4;
+                            let h_fd = (-eval_g(2.0 * hh) + 8.0 * eval_g(hh) - 8.0 * eval_g(-hh)
+                                + eval_g(-2.0 * hh))
+                                / (12.0 * hh);
+                            assert!(
+                                (h_ana - h_fd).abs() < 1e-10,
+                                "2nd deriv host={test_host} ({a},{q1})({b},{q2}): ana={h_ana} vs fd={h_fd}"
+                            );
+                        }
+                    }
                 }
             }
         }

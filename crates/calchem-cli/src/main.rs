@@ -14,6 +14,7 @@ enum Task {
     Energy,
     Gradient,
     Opt,
+    Ts,
     Freq,
     TdDft,
 }
@@ -64,6 +65,7 @@ struct CliArgs {
     threads: Option<usize>,
     freq_step: f64,
     freq_jobs: usize,
+    hessian_mode: calchem_vib::HessianMode,
     checkpoint: Option<String>,
     resume: Option<String>,
     optimizer: OptOptions,
@@ -79,7 +81,7 @@ fn print_usage() {
         "CalChem Native Quantum Chemistry Engine\n\
          Usage: calchem [options] <input.gjf|input.xyz>\n\n\
          Task Selection:\n\
-         \t--task <energy|grad|opt|freq|tddft>   (default: energy)\n\n\
+         \t--task <energy|grad|opt|ts|freq|tddft> (default: energy)\n\n\
          Electronic Structure Options:\n\
          \t--method <rks|uks|rhf|uhf>           (default: rks)\n\
          \t--xc <functional>                    (default: b3lyp; supports r2scan, m06-2x, tpss, tpssh, r2scan-3c)\n\
@@ -115,6 +117,7 @@ fn print_usage() {
          --aux-basis <auto-jfit|def2-jfit-f|def2-mtzvpp-j> (RI-J auxiliary basis)\n\
          --threads N  --td-mode <tda|lr>  --spin <singlet|triplet|both>\n\
          --freq-step BOHR  --freq-jobs N (concurrent displacement SCFs, default 1)\n\
+         --hessian <auto|analytic|numerical> (Hessian mode for --task freq/ts, default: auto)\n\
          --max-force F  --rms-force F  --max-displacement BOHR  --max-step-bohr BOHR\n\
          --max-line-searches N  --checkpoint FILE  --resume FILE\n\
          Output Formats:\n\
@@ -173,6 +176,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut grid_set = false;
     let mut td_set = false;
     let mut freq_set = false;
+    let mut hessian_set = false;
     let mut opt_set = false;
     let mut gpu = false;
     let mut charge_override = None;
@@ -197,6 +201,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut threads = None;
     let mut freq_step = 0.001;
     let mut freq_jobs = 1;
+    let mut hessian_mode = calchem_vib::HessianMode::Auto;
     let mut checkpoint = None;
     let mut resume = None;
     let mut optimizer = OptOptions::default();
@@ -223,6 +228,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     "energy" | "sp" => Task::Energy,
                     "grad" | "gradient" | "force" => Task::Gradient,
                     "opt" | "optimize" | "optgeom" => Task::Opt,
+                    "ts" | "transition_state" | "transition-state" => Task::Ts,
                     "freq" | "frequency" | "thermo" => Task::Freq,
                     "tddft" | "uvvis" | "excited" => Task::TdDft,
                     _ => return Err(format!("Unsupported task '{v}'")),
@@ -410,6 +416,16 @@ fn parse_args() -> Result<CliArgs, String> {
                 freq_set = true;
                 freq_step = positive_float(&next_val(&mut i, arg)?, arg)?;
             }
+            "--hessian" => {
+                hessian_set = true;
+                let v = next_val(&mut i, arg)?.to_ascii_lowercase();
+                hessian_mode = match v.as_str() {
+                    "auto" => calchem_vib::HessianMode::Auto,
+                    "analytic" | "analytical" | "cpks" | "cphf" => calchem_vib::HessianMode::Analytic,
+                    "numerical" | "numeric" | "fd" => calchem_vib::HessianMode::Numerical,
+                    _ => return Err(format!("Unsupported --hessian mode '{v}'; expected auto, analytic, or numerical")),
+                };
+            }
             "--max-force" => {
                 opt_set = true;
                 optimizer.max_force = positive_float(&next_val(&mut i, arg)?, arg)?;
@@ -466,8 +482,11 @@ fn parse_args() -> Result<CliArgs, String> {
     if cosx && stored_flag {
         return Err("--cosx cannot be combined with --stored; use --rij --cosx or --direct --cosx".into());
     }
-    if cosx && task == Task::Freq {
-        return Err("--cosx is not supported for --task freq".into());
+    if hessian_mode == calchem_vib::HessianMode::Analytic
+        && matches!(task, Task::Freq | Task::Ts)
+        && matches!(method, Method::Uhf | Method::Uks)
+    {
+        return Err("--hessian analytic currently supports closed-shell RHF/RKS only".into());
     }
     if solv_eq && solv_model.is_none() {
         return Err("--solv-eq requires --solv".into());
@@ -532,8 +551,17 @@ fn parse_args() -> Result<CliArgs, String> {
     if task != Task::Freq && freq_set {
         return Err("--freq-step/--freq-jobs require --task freq".into());
     }
-    if task != Task::Opt && opt_set {
-        return Err("Optimization flags (--opt-max-cycles, --max-force, ...) require --task opt".into());
+    if !matches!(task, Task::Freq | Task::Ts) && hessian_set {
+        return Err("--hessian requires --task freq or --task ts".into());
+    }
+    if !matches!(task, Task::Opt | Task::Ts) && opt_set {
+        return Err("Optimization flags (--opt-max-cycles, --max-force, ...) require --task opt or --task ts".into());
+    }
+    if task == Task::Ts && solv_model.is_some() {
+        return Err("--task ts currently supports gas-phase P-RFO only; verify solvated frequencies via --task freq --solv ...".into());
+    }
+    if task == Task::Ts && (disp_set || xc.trim().eq_ignore_ascii_case("r2scan-3c")) {
+        return Err("--task ts does not currently wire empirical dispersion/gCP terms into P-RFO; do not silently drop them".into());
     }
     let norm_xc = xc.trim().to_ascii_lowercase().replace(['-', '_'], "");
     let is_r2scan3c = norm_xc == "r2scan3c";
@@ -604,7 +632,7 @@ fn parse_args() -> Result<CliArgs, String> {
         solv_eq,
         solv_neq,
         dispersion,
-        tda, spin, root, threads, freq_step, freq_jobs, optimizer, checkpoint, resume,
+        tda, spin, root, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume,
         nstates,
         opt_max_cycles,
         json,
@@ -807,6 +835,8 @@ struct JsonReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     frequencies_cm1: Option<Vec<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ir_intensities_km_mol: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     zero_point_energy_hartree: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gibbs_free_energy_hartree: Option<f64>,
@@ -916,7 +946,11 @@ fn emit_output(report: &JsonReport, as_json: bool, out_file: Option<&str>) -> Re
             s.push_str("                     HARMONIC VIBRATIONAL FREQUENCIES                 \n");
             s.push_str("----------------------------------------------------------------------\n");
             for (i, f) in freqs.iter().enumerate() {
-                s.push_str(&format!(" Mode {:03}: {:10.2} cm^-1\n", i + 1, f));
+                if let Some(ir) = report.ir_intensities_km_mol.as_ref().and_then(|v| v.get(i)) {
+                    s.push_str(&format!(" Mode {:03}: {:10.2} cm^-1  (IR: {:8.3} km/mol)\n", i + 1, f, ir));
+                } else {
+                    s.push_str(&format!(" Mode {:03}: {:10.2} cm^-1\n", i + 1, f));
+                }
             }
             if let Some(zpe) = report.zero_point_energy_hartree {
                 s.push_str(&format!("\nZero-Point Energy (ZPE)    : {:.6} Hartree\n", zpe));
@@ -1170,6 +1204,7 @@ fn run() -> Result<(), String> {
     let mut opt_atoms_out = None;
     let mut solv_energy_out = None;
     let mut freqs_out = None;
+    let mut ir_out = None;
     let mut zpe_out = None;
     let mut gibbs_out = None;
     let mut excited_states_out = None;
@@ -1892,6 +1927,74 @@ fn run() -> Result<(), String> {
                 fchk_payload = Some((opt_mol, opt_basis, owned));
             }
         }
+        Task::Ts => {
+            if (cli.cosx || cli.hessian_mode == calchem_vib::HessianMode::Analytic)
+                && (mol.multiplicity != 1 || mol.nelectron().map(|ne| ne % 2 != 0).unwrap_or(true))
+            {
+                return Err(format!(
+                    "--task ts analytical Hessian/--cosx requires closed-shell singlet (mult=1, even electrons; got mult={})",
+                    mol.multiplicity
+                ));
+            }
+            let mut ts_scf_opts = opts.clone();
+            if !cli.conv_energy_set {
+                ts_scf_opts.conv_energy = ts_scf_opts.conv_energy.min(1e-11);
+            }
+            if !cli.conv_density_set {
+                ts_scf_opts.conv_density = ts_scf_opts.conv_density.min(1e-10);
+            }
+            let ts_opts = calchem_opt::TsOptions {
+                max_steps: cli.opt_max_cycles,
+                max_force: cli.optimizer.max_force,
+                rms_force: cli.optimizer.rms_force,
+                max_displacement: cli.optimizer.max_displacement,
+                reference,
+                grid_level,
+                hessian_mode: cli.hessian_mode,
+                scf_options: ts_scf_opts.clone(),
+                ..calchem_opt::TsOptions::default()
+            };
+            let ts_res = calchem_opt::search_transition_state(&mol, &cli.basis, &ts_opts)
+                .map_err(|e| e.to_string())?;
+            task_converged = ts_res.converged;
+            final_geom_hash = checkpoint::geometry_sha256(&ts_res.molecule);
+            let ts_basis = BasisSet::from_name(&cli.basis, &ts_res.molecule).map_err(|e| e.to_string())?;
+            let point = GasPoint::solve(&ts_res.molecule, &ts_basis, reference, grid_level, &ts_scf_opts)
+                .map_err(|e| e.to_string())?;
+            scf = point.summary();
+            e_disp = None;
+            e_gcp = None;
+            final_energy = ts_res.energy_hartree;
+            grad_out = Some(ts_res.gradient.clone());
+            if let Some(last) = ts_res.history.last() {
+                max_g_val = Some(last.max_force);
+                rms_g_val = Some(last.rms_force);
+            }
+            let mut atoms_list = Vec::new();
+            for a in &ts_res.molecule.atoms {
+                atoms_list.push(OptimizedAtomJson {
+                    symbol: a.symbol.clone(),
+                    x_angstrom: a.position_bohr[0] * calchem_model::BOHR_TO_ANGSTROM,
+                    y_angstrom: a.position_bohr[1] * calchem_model::BOHR_TO_ANGSTROM,
+                    z_angstrom: a.position_bohr[2] * calchem_model::BOHR_TO_ANGSTROM,
+                });
+            }
+            opt_atoms_out = Some(atoms_list);
+            if cli.write_fchk.is_some() && ts_res.converged {
+                let owned = match &point {
+                    GasPoint::Restricted(w, _, _) => OwnedFchkWfn::Restricted(w.clone()),
+                    GasPoint::Unrestricted(w, _, _) => OwnedFchkWfn::Unrestricted(w.clone()),
+                };
+                fchk_payload = Some((ts_res.molecule.clone(), ts_basis, owned));
+            }
+            settings = serde_json::json!({
+                "options": ts_opts,
+                "steps": ts_res.steps,
+                "imaginary_frequency_cm": ts_res.imaginary_frequency_cm,
+                "hessian_mode_requested": cli.hessian_mode,
+                "history": ts_res.history,
+            });
+        }
         Task::Freq => {
             let solv_opts_opt = match (solv, resolved_solvent.as_ref()) {
                 (Some(model), Some((_, solvent))) => {
@@ -1913,6 +2016,7 @@ fn run() -> Result<(), String> {
                 symmetry_number: None,
                 scf_options: opts.clone(),
                 solvation: solv_opts_opt,
+                hessian_mode: cli.hessian_mode,
             };
             let vib_method = match cli.method {
                 Method::Rks => calchem_vib::VibMethod::Rks(xc),
@@ -1920,6 +2024,8 @@ fn run() -> Result<(), String> {
                 Method::Uks => calchem_vib::VibMethod::Uks(xc),
                 Method::Uhf => calchem_vib::VibMethod::Uhf,
             };
+            let _planned_mode = calchem_vib::resolve_hessian_mode(&mol, vib_method, &freq_opts)
+                .map_err(|e| e.to_string())?;
             let freq_cp_dir = cli.checkpoint.as_deref().map(Path::new);
             let freq_fp = if freq_cp_dir.is_some() {
                 Some(checkpoint::freq_fingerprint(&cli, &mol, &freq_opts)?)
@@ -1945,18 +2051,27 @@ fn run() -> Result<(), String> {
             e_disp = d_val;
             e_gcp = g_val;
             settings = serde_json::json!({
+                "hessian_mode": f_res.hessian_mode_used,
+                "hessian_mode_requested": cli.hessian_mode,
+                "cpks_iterations": f_res.cpks_iterations,
                 "step_bohr": cli.freq_step,
                 "displacement_jobs": cli.freq_jobs,
-                "displaced_gradients": 6 * mol.atoms.len(),
+                "displaced_gradients": if f_res.hessian_mode_used == calchem_vib::HessianMode::Analytic { 0 } else { 6 * mol.atoms.len() },
                 "checkpoint_dir": cli.checkpoint,
                 "solvation": solv.map(|_| "scrf"),
                 "model": solv,
                 "solvent": resolved_solvent.as_ref().map(|(n, _)| n.as_str()),
                 "cav_radii": resolved_cav_radii,
                 "freq_gpu_kernel_invocations": f_res.gpu_kernel_invocations,
-                "freq_gpu_fallback_invocations": f_res.gpu_fallback_invocations
+                "freq_gpu_fallback_invocations": f_res.gpu_fallback_invocations,
+                "cartesian_hessian": if std::env::var_os("CALCHEM_EMIT_HESSIAN").is_some() {
+                    Some(&f_res.cartesian_hessian.data)
+                } else {
+                    None
+                }
             });
             freqs_out = Some(f_res.vibrational_analysis.modes.iter().map(|m| m.frequency_cm).collect());
+            ir_out = Some(f_res.vibrational_analysis.modes.iter().map(|m| m.ir_intensity_km_mol).collect());
             zpe_out = Some(f_res.thermochemistry.zpve_hartree);
             gibbs_out = Some(f_res.thermochemistry.gibbs_free_energy_hartree);
         }
@@ -1974,6 +2089,7 @@ fn run() -> Result<(), String> {
             Task::Energy => "SP",
             Task::Gradient => "Force",
             Task::Opt => "FOpt",
+            Task::Ts => "TS",
             Task::TdDft => "TD",
             Task::Freq => "Freq",
         };
@@ -2077,6 +2193,7 @@ fn run() -> Result<(), String> {
         optimized_atoms: opt_atoms_out,
         solvation_energy_kcal_mol: solv_energy_out,
         frequencies_cm1: freqs_out,
+        ir_intensities_km_mol: ir_out,
         zero_point_energy_hartree: zpe_out,
         gibbs_free_energy_hartree: gibbs_out,
         excited_states: excited_states_out,

@@ -94,6 +94,26 @@ fn pow_d0_d1_d2(x: f64, l: u8) -> (f64, f64, f64) {
     }
 }
 
+#[inline]
+fn pow_d0_d1_d2_d3(x: f64, l: u8) -> (f64, f64, f64, f64) {
+    match l {
+        0 => (1.0, 0.0, 0.0, 0.0),
+        1 => (x, 1.0, 0.0, 0.0),
+        2 => (x * x, 2.0 * x, 2.0, 0.0),
+        3 => (x * x * x, 3.0 * x * x, 6.0 * x, 6.0),
+        _ => {
+            let lf = l as f64;
+            let li = l as i32;
+            (
+                x.powi(li),
+                lf * x.powi(li - 1),
+                lf * (lf - 1.0) * x.powi(li - 2),
+                lf * (lf - 1.0) * (lf - 2.0) * x.powi(li - 3),
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AoGradVal {
     pub mu: usize,
@@ -920,6 +940,215 @@ pub fn eval_shells_hess_batch_into(
     }
 }
 
+/// Evaluates batched AO values & gradients in packed `ao_4b` (`m x (4 * g_len)`),
+/// Hessians `(hxx, hxy, hxz, hyy, hyz, hzz)` (`m x g_len` each), and optionally all 10
+/// 3rd spatial derivatives `[xxx, xxy, xxz, xyy, xyz, xzz, yyy, yyz, yzz, zzz]` (`m x g_len` each).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_shells_deriv3_batch_into(
+    shells: &[&PrecomputedAoShell],
+    coords: &[[f64; 3]],
+    ao_4b: &mut [f64],
+    hxx: &mut [f64],
+    hxy: &mut [f64],
+    hxz: &mut [f64],
+    hyy: &mut [f64],
+    hyz: &mut [f64],
+    hzz: &mut [f64],
+    mut d3: Option<&mut [&mut [f64]; 10]>,
+) {
+    let g_len = coords.len();
+    let m: usize = shells.iter().map(|s| s.n_functions()).sum();
+    let total = m * g_len;
+    ao_4b[..m * 4 * g_len].fill(0.0);
+    hxx[..total].fill(0.0);
+    hxy[..total].fill(0.0);
+    hxz[..total].fill(0.0);
+    hyy[..total].fill(0.0);
+    hyz[..total].fill(0.0);
+    hzz[..total].fill(0.0);
+    if let Some(ref mut arr) = d3 {
+        for slot in arr.iter_mut() {
+            slot[..total].fill(0.0);
+        }
+    }
+    if g_len == 0 || m == 0 {
+        return;
+    }
+
+    let need_d3 = d3.is_some();
+    let stride4 = 4 * g_len;
+    let mut local_row = 0usize;
+    let mut dx = [0.0f64; 16];
+    let mut dy = [0.0f64; 16];
+    let mut dz = [0.0f64; 16];
+    let mut r2 = [0.0f64; 16];
+    let mut r0 = [0.0f64; 16];
+    let mut r1 = [0.0f64; 16];
+    let mut r2_rad = [0.0f64; 16];
+    let mut r3_rad = [0.0f64; 16];
+
+    for sh in shells {
+        let nf = sh.n_functions();
+        let cutoff2 = sh.r2_cutoff;
+        let cx = sh.center[0];
+        let cy = sh.center[1];
+        let cz = sh.center[2];
+
+        for blk_start in (0..g_len).step_by(16) {
+            let blk_end = (blk_start + 16).min(g_len);
+            let chunk = blk_end - blk_start;
+            let mut any_in_cut = false;
+            for c in 0..chunk {
+                let pt = coords[blk_start + c];
+                let x = pt[0] - cx;
+                let y = pt[1] - cy;
+                let z = pt[2] - cz;
+                let d2 = x * x + y * y + z * z;
+                dx[c] = x;
+                dy[c] = y;
+                dz[c] = z;
+                r2[c] = d2;
+                if d2 <= cutoff2 {
+                    any_in_cut = true;
+                }
+            }
+            if !any_in_cut {
+                continue;
+            }
+
+            r0[..chunk].fill(0.0);
+            r1[..chunk].fill(0.0);
+            r2_rad[..chunk].fill(0.0);
+            if need_d3 {
+                r3_rad[..chunk].fill(0.0);
+            }
+            for p in &sh.prims {
+                let alpha = p.exponent;
+                let wn = p.weighted_norm;
+                let two_a = -2.0 * alpha;
+                let four_a2 = 4.0 * alpha * alpha;
+                let neg_eight_a3 = -8.0 * alpha * alpha * alpha;
+                for c in 0..chunk {
+                    if r2[c] <= cutoff2 {
+                        let e = wn * (-alpha * r2[c]).exp();
+                        r0[c] += e;
+                        r1[c] += two_a * e;
+                        r2_rad[c] += four_a2 * e;
+                        if need_d3 {
+                            r3_rad[c] += neg_eight_a3 * e;
+                        }
+                    }
+                }
+            }
+
+            let mut any_rad = false;
+            for c in 0..chunk {
+                if r0[c].abs() >= 1e-18
+                    || r1[c].abs() >= 1e-18
+                    || r2_rad[c].abs() >= 1e-18
+                    || (need_d3 && r3_rad[c].abs() >= 1e-18)
+                {
+                    any_rad = true;
+                    break;
+                }
+            }
+            if !any_rad {
+                continue;
+            }
+
+            for (ic, &comp) in sh.comps.iter().enumerate() {
+                let row = local_row + ic;
+                let scale = sh.comp_scales[ic];
+                let row4_off = row * stride4 + blk_start;
+                let row1_off = row * g_len + blk_start;
+                for c in 0..chunk {
+                    let x = dx[c];
+                    let y = dy[c];
+                    let z = dz[c];
+                    let rad0 = r0[c];
+                    let rad1 = r1[c];
+                    let rad2 = r2_rad[c];
+                    let (px, dpx, d2px, d3px) = pow_d0_d1_d2_d3(x, comp[0]);
+                    let (py, dpy, d2py, d3py) = pow_d0_d1_d2_d3(y, comp[1]);
+                    let (pz, dpz, d2pz, d3pz) = pow_d0_d1_d2_d3(z, comp[2]);
+
+                    let m_v = px * py * pz;
+                    let dmx = dpx * py * pz;
+                    let dmy = px * dpy * pz;
+                    let dmz = px * py * dpz;
+
+                    let mxx = d2px * py * pz;
+                    let mxy = dpx * dpy * pz;
+                    let mxz = dpx * py * dpz;
+                    let myy = px * d2py * pz;
+                    let myz = px * dpy * dpz;
+                    let mzz = px * py * d2pz;
+
+                    ao_4b[row4_off + c] = scale * m_v * rad0;
+                    ao_4b[row4_off + g_len + c] = scale * (dmx * rad0 + m_v * x * rad1);
+                    ao_4b[row4_off + 2 * g_len + c] = scale * (dmy * rad0 + m_v * y * rad1);
+                    ao_4b[row4_off + 3 * g_len + c] = scale * (dmz * rad0 + m_v * z * rad1);
+
+                    let rx = x * rad1;
+                    let ry = y * rad1;
+                    let rz = z * rad1;
+                    let rxx = rad1 + x * x * rad2;
+                    let rxy = x * y * rad2;
+                    let rxz = x * z * rad2;
+                    let ryy = rad1 + y * y * rad2;
+                    let ryz = y * z * rad2;
+                    let rzz = rad1 + z * z * rad2;
+
+                    let idx1 = row1_off + c;
+                    hxx[idx1] = scale * (mxx * rad0 + 2.0 * dmx * rx + m_v * rxx);
+                    hxy[idx1] = scale * (mxy * rad0 + dmx * ry + dmy * rx + m_v * rxy);
+                    hxz[idx1] = scale * (mxz * rad0 + dmx * rz + dmz * rx + m_v * rxz);
+                    hyy[idx1] = scale * (myy * rad0 + 2.0 * dmy * ry + m_v * ryy);
+                    hyz[idx1] = scale * (myz * rad0 + dmy * rz + dmz * ry + m_v * ryz);
+                    hzz[idx1] = scale * (mzz * rad0 + 2.0 * dmz * rz + m_v * rzz);
+
+                    if let Some(ref mut d3_arr) = d3 {
+                        let rad3 = r3_rad[c];
+                        let rxxx = 3.0 * x * rad2 + x * x * x * rad3;
+                        let rxxy = y * rad2 + x * x * y * rad3;
+                        let rxxz = z * rad2 + x * x * z * rad3;
+                        let rxyy = x * rad2 + x * y * y * rad3;
+                        let rxyz = x * y * z * rad3;
+                        let rxzz = x * rad2 + x * z * z * rad3;
+                        let ryyy = 3.0 * y * rad2 + y * y * y * rad3;
+                        let ryyz = z * rad2 + y * y * z * rad3;
+                        let ryzz = y * rad2 + y * z * z * rad3;
+                        let rzzz = 3.0 * z * rad2 + z * z * z * rad3;
+
+                        let mxxx = d3px * py * pz;
+                        let mxxy = d2px * dpy * pz;
+                        let mxxz = d2px * py * dpz;
+                        let mxyy = dpx * d2py * pz;
+                        let mxyz = dpx * dpy * dpz;
+                        let mxzz = dpx * py * d2pz;
+                        let myyy = px * d3py * pz;
+                        let myyz = px * d2py * dpz;
+                        let myzz = px * dpy * d2pz;
+                        let mzzz = px * py * d3pz;
+
+                        d3_arr[0][idx1] = scale * (mxxx * rad0 + 3.0 * mxx * rx + 3.0 * dmx * rxx + m_v * rxxx);
+                        d3_arr[1][idx1] = scale * (mxxy * rad0 + 2.0 * mxy * rx + mxx * ry + 2.0 * dmx * rxy + dmy * rxx + m_v * rxxy);
+                        d3_arr[2][idx1] = scale * (mxxz * rad0 + 2.0 * mxz * rx + mxx * rz + 2.0 * dmx * rxz + dmz * rxx + m_v * rxxz);
+                        d3_arr[3][idx1] = scale * (mxyy * rad0 + 2.0 * mxy * ry + myy * rx + 2.0 * dmy * rxy + dmx * ryy + m_v * rxyy);
+                        d3_arr[4][idx1] = scale * (mxyz * rad0 + mxy * rz + mxz * ry + myz * rx + dmx * ryz + dmy * rxz + dmz * rxy + m_v * rxyz);
+                        d3_arr[5][idx1] = scale * (mxzz * rad0 + 2.0 * mxz * rz + mzz * rx + 2.0 * dmz * rxz + dmx * rzz + m_v * rxzz);
+                        d3_arr[6][idx1] = scale * (myyy * rad0 + 3.0 * myy * ry + 3.0 * dmy * ryy + m_v * ryyy);
+                        d3_arr[7][idx1] = scale * (myyz * rad0 + 2.0 * myz * ry + myy * rz + 2.0 * dmy * ryz + dmz * ryy + m_v * ryyz);
+                        d3_arr[8][idx1] = scale * (myzz * rad0 + 2.0 * myz * rz + mzz * ry + 2.0 * dmz * ryz + dmy * rzz + m_v * ryzz);
+                        d3_arr[9][idx1] = scale * (mzzz * rad0 + 3.0 * mzz * rz + 3.0 * dmz * rzz + m_v * rzzz);
+                    }
+                }
+            }
+        }
+        local_row += nf;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,6 +1225,85 @@ mod tests {
                         fd_hess
                     );
                 }
+            }
+        }
+
+        // Verify all 10 3rd derivatives against central FD of eval_shells_hess_batch_into
+        let sh_refs: Vec<&PrecomputedAoShell> = shells.iter().collect();
+        let m: usize = sh_refs.iter().map(|s| s.n_functions()).sum();
+        let mut ao_4b = vec![0.0f64; m * 4];
+        let mut hxx = vec![0.0f64; m];
+        let mut hxy = vec![0.0f64; m];
+        let mut hxz = vec![0.0f64; m];
+        let mut hyy = vec![0.0f64; m];
+        let mut hyz = vec![0.0f64; m];
+        let mut hzz = vec![0.0f64; m];
+        let mut d3_0 = vec![0.0f64; m];
+        let mut d3_1 = vec![0.0f64; m];
+        let mut d3_2 = vec![0.0f64; m];
+        let mut d3_3 = vec![0.0f64; m];
+        let mut d3_4 = vec![0.0f64; m];
+        let mut d3_5 = vec![0.0f64; m];
+        let mut d3_6 = vec![0.0f64; m];
+        let mut d3_7 = vec![0.0f64; m];
+        let mut d3_8 = vec![0.0f64; m];
+        let mut d3_9 = vec![0.0f64; m];
+        let mut d3_ptrs: [&mut [f64]; 10] = [
+            &mut d3_0, &mut d3_1, &mut d3_2, &mut d3_3, &mut d3_4,
+            &mut d3_5, &mut d3_6, &mut d3_7, &mut d3_8, &mut d3_9,
+        ];
+        eval_shells_deriv3_batch_into(
+            &sh_refs,
+            &[r0],
+            &mut ao_4b,
+            &mut hxx,
+            &mut hxy,
+            &mut hxz,
+            &mut hyy,
+            &mut hyz,
+            &mut hzz,
+            Some(&mut d3_ptrs),
+        );
+
+        let eval_hess_at = |pt: [f64; 3]| -> [Vec<f64>; 6] {
+            let mut a4 = vec![0.0f64; m * 4];
+            let mut o0 = vec![0.0f64; m];
+            let mut o1 = vec![0.0f64; m];
+            let mut o2 = vec![0.0f64; m];
+            let mut o3 = vec![0.0f64; m];
+            let mut o4 = vec![0.0f64; m];
+            let mut o5 = vec![0.0f64; m];
+            eval_shells_hess_batch_into(&sh_refs, &[pt], &mut a4, &mut o0, &mut o1, &mut o2, &mut o3, &mut o4, &mut o5);
+            [o0, o1, o2, o3, o4, o5]
+        };
+        let mut r_xp = r0; r_xp[0] += h;
+        let mut r_xm = r0; r_xm[0] -= h;
+        let mut r_yp = r0; r_yp[1] += h;
+        let mut r_ym = r0; r_ym[1] -= h;
+        let mut r_zp = r0; r_zp[2] += h;
+        let mut r_zm = r0; r_zm[2] -= h;
+        let h_xp = eval_hess_at(r_xp); let h_xm = eval_hess_at(r_xm);
+        let h_yp = eval_hess_at(r_yp); let h_ym = eval_hess_at(r_ym);
+        let h_zp = eval_hess_at(r_zp); let h_zm = eval_hess_at(r_zm);
+        let fd = |hp: &[f64], hm: &[f64], mu: usize| (hp[mu] - hm[mu]) / (2.0 * h);
+        for mu in 0..m {
+            let checks = [
+                (d3_0[mu], fd(&h_xp[0], &h_xm[0], mu)), // xxx = d/dx(hxx)
+                (d3_1[mu], fd(&h_yp[0], &h_ym[0], mu)), // xxy = d/dy(hxx)
+                (d3_2[mu], fd(&h_zp[0], &h_zm[0], mu)), // xxz = d/dz(hxx)
+                (d3_3[mu], fd(&h_xp[3], &h_xm[3], mu)), // xyy = d/dx(hyy)
+                (d3_4[mu], fd(&h_zp[1], &h_zm[1], mu)), // xyz = d/dz(hxy)
+                (d3_5[mu], fd(&h_xp[5], &h_xm[5], mu)), // xzz = d/dx(hzz)
+                (d3_6[mu], fd(&h_yp[3], &h_ym[3], mu)), // yyy = d/dy(hyy)
+                (d3_7[mu], fd(&h_zp[3], &h_zm[3], mu)), // yyz = d/dz(hyy)
+                (d3_8[mu], fd(&h_yp[5], &h_ym[5], mu)), // yzz = d/dy(hzz)
+                (d3_9[mu], fd(&h_zp[5], &h_zm[5], mu)), // zzz = d/dz(hzz)
+            ];
+            for (k, &(ana_v, fd_v)) in checks.iter().enumerate() {
+                assert!(
+                    (ana_v - fd_v).abs() < 1e-7,
+                    "mu={mu} d3[{k}]: ana={ana_v} vs fd={fd_v}"
+                );
             }
         }
     }

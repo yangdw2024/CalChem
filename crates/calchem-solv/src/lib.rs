@@ -9,6 +9,7 @@
 
 pub mod cavity;
 pub mod gradient;
+pub mod hessian;
 pub mod matrix;
 pub mod potential;
 pub mod scrf;
@@ -24,11 +25,13 @@ pub use gradient::{
     compute_pcm_electronic_quadratic_gradient, compute_pcm_gradient_analytic,
     compute_pcm_gradient_fd, pcm_energy_for_density, run_pcm_gradient,
 };
+pub use hessian::{compute_pcm_skeleton_and_hessian, PcmHessianResult};
 pub use matrix::BoundaryMatrix;
 pub use potential::CavityPotentialEngine;
 pub use scrf::{
     compute_pcm_solvation, run_scrf, run_scrf_rhf, run_scrf_rks, run_scrf_rks_with_grid,
-    run_scrf_solvated_only_with_grid, run_scrf_unrestricted, run_scrf_unrestricted_with_grid,
+    run_scrf_solvated_only_with_grid, run_scrf_solvated_only_with_grid_and_engines,
+    run_scrf_unrestricted, run_scrf_unrestricted_with_grid,
     run_scrf_with_grid, SolvationOptions, SolvationResult, HARTREE_TO_KCAL_MOL,
 };
 pub use smd::compute_smd_cds_energy;

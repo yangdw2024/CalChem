@@ -177,6 +177,38 @@ pub struct CosxGradPrimGpu {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct CosxHessPairGpu {
+    pub pair_bound: f64,
+    pub p_center: [f64; 3],
+    pub p_radius: f64,
+    pub q_multipole: [f64; 7],
+    pub atom_a: i32,
+    pub atom_b: i32,
+    pub ao_off_a: i32,
+    pub ao_off_b: i32,
+    pub na: i32,
+    pub nb: i32,
+    pub l_sum: i32,
+    pub prim_start: i32,
+    pub n_prims: i32,
+    pub n_herm: i32,
+    pub n_herm_d1: i32,
+    pub n_herm_d2: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CosxHessPrimGpu {
+    pub gamma: f64,
+    pub p: [f64; 3],
+    pub prefac: f64,
+    pub h_offset: u64,
+    pub da_offset: u64,
+    pub daa_offset: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct Grad3cShellPairGpu {
     pub q_ij: f64,
     pub ab_vec: [f64; 3],
@@ -281,6 +313,27 @@ pub struct DirectStatsGpu {
     pub fp32_quartets: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XcHessMetaGpu {
+    pub pt_count: i32,
+    pub m_ao: i32,
+    pub ao_offset: i32,
+    pub n_act: i32,
+    pub coord_offset: i32,
+    pub _pad: i32,
+    pub mat_offset: u64,
+    pub cw_offset: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XcHessTileGpu {
+    pub cb: i32,
+    pub i0: i32,
+    pub j0: i32,
+}
+
 #[cfg(not(no_cuda))]
 extern "C" {
     fn calchem_cuda_is_available() -> i32;
@@ -299,6 +352,26 @@ extern "C" {
         h_b_block: *const f64,
         h_p_block: *const f64,
         h_v: *mut f64,
+        n_p: i32,
+        n_ao_sq: i32,
+        memory_limit_bytes: usize,
+        tensor_id: u64,
+    ) -> i32;
+    fn calchem_cuda_rij_contract_v_batch_tagged(
+        h_b_block: *const f64,
+        h_p_batch: *const f64,
+        h_v_batch: *mut f64,
+        k_vecs: i32,
+        n_p: i32,
+        n_ao_sq: i32,
+        memory_limit_bytes: usize,
+        tensor_id: u64,
+    ) -> i32;
+    fn calchem_cuda_rij_contract_coulomb_batch_tagged(
+        h_b_block: *const f64,
+        h_x_batch: *const f64,
+        h_j_batch: *mut f64,
+        k_vecs: i32,
         n_p: i32,
         n_ao_sq: i32,
         memory_limit_bytes: usize,
@@ -451,6 +524,32 @@ extern "C" {
         n_ao: i32,
     ) -> i32;
     fn calchem_cuda_vxc_release(grid_id: u64) -> i32;
+    fn calchem_cuda_xc_hess_part_a_f32(
+        h_metas: *const XcHessMetaGpu,
+        n_cb: i32,
+        h_tiles: *const XcHessTileGpu,
+        n_tiles: i32,
+        h_ao_mu: *const i32,
+        n_ao_mu: i32,
+        h_phi: *const f32,
+        h_gx: *const f32,
+        h_gy: *const f32,
+        h_gz: *const f32,
+        n_mat_elems: usize,
+        h_cw_coords: *const i32,
+        n_cw_coords: i32,
+        h_cw_hw: *const f32,
+        h_cw_wx: *const f32,
+        h_cw_wy: *const f32,
+        h_cw_wz: *const f32,
+        h_cw_tau: *const f32,
+        n_cw_elems: usize,
+        h_v_skel_out: *mut f32,
+        dim: i32,
+        n_ao: i32,
+        has_tau: i32,
+        memory_limit_bytes: usize,
+    ) -> i32;
     fn calchem_cuda_direct_recommended_cache_bytes(
         memory_limit_bytes: usize,
         max_cache_cap: usize,
@@ -632,6 +731,19 @@ extern "C" {
         has_omega: i32,
         thresh: f64,
     ) -> i32;
+    fn calchem_cuda_cosx_contract_batch_f32_io(
+        cosx_id: u64,
+        h_coords: *const f64,
+        h_f_in_f32: *const f32,
+        h_ao_max: *const f64,
+        h_g_out_f32: *mut f32,
+        n_pts: i32,
+        n_ao: i32,
+        n_vecs: i32,
+        omega: f64,
+        has_omega: i32,
+        thresh: f64,
+    ) -> i32;
     fn calchem_cuda_cosx_upload_grid_x(
         cosx_id: u64,
         h_coords: *const f64,
@@ -674,6 +786,54 @@ extern "C" {
         has_omega: i32,
         thresh: f64,
         h_grad_out: *mut f64,
+    ) -> i32;
+    fn calchem_cuda_cosx_hess_term3c_create_mode(
+        h_pairs: *const CosxHessPairGpu,
+        n_pairs: i32,
+        h_prims: *const CosxHessPrimGpu,
+        n_prims: i32,
+        h_hcoeff: *const f64,
+        n_hcoeff: usize,
+        h_da: *const f64,
+        n_da: usize,
+        h_daa: *const f64,
+        n_daa: usize,
+        n_ao: i32,
+        memory_limit_bytes: usize,
+        upload_f64: i32,
+    ) -> u64;
+    fn calchem_cuda_cosx_hess_term3c_free(id: u64);
+    fn calchem_cuda_cosx_hess_term3c_run(
+        id: u64,
+        h_coords: *const f64,
+        h_host_atoms: *const i32,
+        h_f0: *const f64,
+        h_f0_max: *const f64,
+        eta: f64,
+        n_pts: i32,
+        n_atoms: i32,
+        omega: f64,
+        has_omega: i32,
+        thresh: f64,
+        h_ga_out: *mut f64,
+        h_ha2_out: *mut f64,
+        memory_limit_bytes: usize,
+    ) -> i32;
+    fn calchem_cuda_cosx_hess_term3c_run_f32ga(
+        id: u64,
+        h_coords: *const f64,
+        h_host_atoms: *const i32,
+        h_f0: *const f64,
+        h_f0_max: *const f64,
+        eta: f64,
+        n_pts: i32,
+        n_atoms: i32,
+        omega: f64,
+        has_omega: i32,
+        thresh: f64,
+        h_ga_out_f32: *mut f32,
+        h_ha2_out: *mut f64,
+        memory_limit_bytes: usize,
     ) -> i32;
     fn calchem_cuda_cosx_build_k_batch(
         cosx_id: u64,
@@ -1074,6 +1234,50 @@ impl RijTensorView<'_> {
             false
         }
     }
+
+    pub fn contract_coulomb_batch(
+        self,
+        x_batch: &[f64],
+        j_batch: &mut [f64],
+        k_vecs: usize,
+        n_p: usize,
+        n_ao_sq: usize,
+    ) -> bool {
+        let b_block = self.data;
+        if k_vecs == 0
+            || n_p == 0
+            || n_ao_sq == 0
+            || (!self.device_only && b_block.len() < n_p.saturating_mul(n_ao_sq))
+            || x_batch.len() < k_vecs.saturating_mul(n_p)
+            || j_batch.len() < k_vecs.saturating_mul(n_ao_sq)
+        {
+            return false;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            let b_ptr = if self.device_only {
+                std::ptr::null()
+            } else {
+                b_block.as_ptr()
+            };
+            let ret = calchem_cuda_rij_contract_coulomb_batch_tagged(
+                b_ptr,
+                x_batch.as_ptr(),
+                j_batch.as_mut_ptr(),
+                k_vecs as i32,
+                n_p as i32,
+                n_ao_sq as i32,
+                resolve_gpu_memory_limit(),
+                self.id,
+            );
+            ret == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (b_block, x_batch, j_batch, k_vecs, n_p, n_ao_sq);
+            false
+        }
+    }
 }
 
 /// Contracts auxiliary 3-center tensor `B[p, mu, nu]` with density matrix `P[mu, nu]`
@@ -1129,6 +1333,50 @@ impl RijTensorView<'_> {
         #[cfg(no_cuda)]
         {
             let _ = (b_block, p_matrix, v_vec, n_p, n_ao_sq);
+            false
+        }
+    }
+
+    pub fn contract_v_batch(
+        self,
+        p_batch: &[f64],
+        v_batch: &mut [f64],
+        k_vecs: usize,
+        n_p: usize,
+        n_ao_sq: usize,
+    ) -> bool {
+        let b_block = self.data;
+        if k_vecs == 0
+            || n_p == 0
+            || n_ao_sq == 0
+            || (!self.device_only && b_block.len() < n_p.saturating_mul(n_ao_sq))
+            || p_batch.len() < k_vecs.saturating_mul(n_ao_sq)
+            || v_batch.len() < k_vecs.saturating_mul(n_p)
+        {
+            return false;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            let b_ptr = if self.device_only {
+                std::ptr::null()
+            } else {
+                b_block.as_ptr()
+            };
+            let ret = calchem_cuda_rij_contract_v_batch_tagged(
+                b_ptr,
+                p_batch.as_ptr(),
+                v_batch.as_mut_ptr(),
+                k_vecs as i32,
+                n_p as i32,
+                n_ao_sq as i32,
+                resolve_gpu_memory_limit(),
+                self.id,
+            );
+            ret == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (b_block, p_batch, v_batch, k_vecs, n_p, n_ao_sq);
             false
         }
     }
@@ -1756,7 +2004,7 @@ impl GpuVxcGrid {
         }
         #[cfg(not(no_cuda))]
         unsafe {
-            calchem_cuda_fxc_contract_batch(
+            let ret = calchem_cuda_fxc_contract_batch(
                 self.grid_id,
                 n_vecs as i32,
                 d_sym_packed.as_ptr(),
@@ -1765,7 +2013,11 @@ impl GpuVxcGrid {
                 v_out_packed.as_mut_ptr(),
                 self.n_pts as i32,
                 self.n_ao as i32,
-            ) == 0
+            );
+            if ret != 0 && std::env::var_os("CALCHEM_PROFILE").is_some() {
+                eprintln!("[cuda_fxc_err] ret={ret} grid={} vecs={n_vecs} pts={}", self.grid_id, self.n_pts);
+            }
+            ret == 0
         }
         #[cfg(no_cuda)]
         {
@@ -1864,6 +2116,80 @@ impl GpuVxcGrid {
             let _ = n_atoms;
             false
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cuda_xc_hess_part_a_f32(
+    metas: &[XcHessMetaGpu],
+    tiles: &[XcHessTileGpu],
+    ao_mu: &[i32],
+    phi: &[f32],
+    gx: &[f32],
+    gy: &[f32],
+    gz: &[f32],
+    cw_coords: &[i32],
+    cw_hw: &[f32],
+    cw_wx: &[f32],
+    cw_wy: &[f32],
+    cw_wz: &[f32],
+    cw_tau: Option<&[f32]>,
+    v_skel_out: &mut [f32],
+    dim: usize,
+    n_ao: usize,
+) -> bool {
+    if !is_cuda_available()
+        || metas.is_empty()
+        || tiles.is_empty()
+        || ao_mu.is_empty()
+        || phi.is_empty()
+        || gx.len() != phi.len()
+        || gy.len() != phi.len()
+        || gz.len() != phi.len()
+        || cw_coords.is_empty()
+        || cw_hw.is_empty()
+        || cw_wx.len() != cw_hw.len()
+        || cw_wy.len() != cw_hw.len()
+        || cw_wz.len() != cw_hw.len()
+        || cw_tau.is_some_and(|t| t.len() != cw_hw.len())
+        || dim == 0
+        || n_ao == 0
+        || v_skel_out.len() != dim * n_ao * n_ao
+    {
+        return false;
+    }
+    #[cfg(not(no_cuda))]
+    unsafe {
+        calchem_cuda_xc_hess_part_a_f32(
+            metas.as_ptr(),
+            metas.len() as i32,
+            tiles.as_ptr(),
+            tiles.len() as i32,
+            ao_mu.as_ptr(),
+            ao_mu.len() as i32,
+            phi.as_ptr(),
+            gx.as_ptr(),
+            gy.as_ptr(),
+            gz.as_ptr(),
+            phi.len(),
+            cw_coords.as_ptr(),
+            cw_coords.len() as i32,
+            cw_hw.as_ptr(),
+            cw_wx.as_ptr(),
+            cw_wy.as_ptr(),
+            cw_wz.as_ptr(),
+            cw_tau.map_or(std::ptr::null(), |t| t.as_ptr()),
+            cw_hw.len(),
+            v_skel_out.as_mut_ptr(),
+            dim as i32,
+            n_ao as i32,
+            if cw_tau.is_some() { 1 } else { 0 },
+            resolve_gpu_memory_limit(),
+        ) == 0
+    }
+    #[cfg(no_cuda)]
+    {
+        false
     }
 }
 
@@ -2214,6 +2540,69 @@ impl GpuCosxContext {
                 f_in.as_ptr(),
                 ao_max.as_ptr(),
                 g_out.as_mut_ptr(),
+                n_pts as i32,
+                self.n_ao as i32,
+                n_vecs as i32,
+                omega_val,
+                has_omega,
+                thresh,
+            ) == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (omega_val, has_omega, thresh);
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn contract_chunk_batch_f32_io(
+        &self,
+        coords: &[f64],
+        f_in_f32: &[f32],
+        ao_max: &[f64],
+        g_out_f32: &mut [f32],
+        n_pts: usize,
+        n_vecs: usize,
+        omega: Option<f64>,
+        thresh: f64,
+    ) -> bool {
+        if n_pts == 0
+            || n_vecs == 0
+            || n_pts > i32::MAX as usize
+            || n_vecs > i32::MAX as usize
+        {
+            return false;
+        }
+        let Some(fg_len) = self
+            .n_ao
+            .checked_mul(n_pts)
+            .and_then(|v| v.checked_mul(n_vecs))
+        else {
+            return false;
+        };
+        let Some(coords_len) = n_pts.checked_mul(3) else {
+            return false;
+        };
+        if coords.len() != coords_len
+            || f_in_f32.len() != fg_len
+            || ao_max.len() != self.n_ao
+            || g_out_f32.len() != fg_len
+        {
+            return false;
+        }
+        let (has_omega, omega_val) = match omega {
+            Some(w) if w.abs() > 1e-12 => (1i32, w),
+            _ => (0i32, 0.0f64),
+        };
+        #[cfg(not(no_cuda))]
+        unsafe {
+            calchem_cuda_cosx_contract_batch_f32_io(
+                self.cosx_id,
+                coords.as_ptr(),
+                f_in_f32.as_ptr(),
+                ao_max.as_ptr(),
+                g_out_f32.as_mut_ptr(),
                 n_pts as i32,
                 self.n_ao as i32,
                 n_vecs as i32,
@@ -3112,6 +3501,204 @@ impl Drop for GpuCosxGradTermACtx {
         unsafe {
             if self.id != 0 {
                 calchem_cuda_cosx_grad_term_a_free(self.id);
+            }
+        }
+    }
+}
+
+/// Transient GPU context holding shell-pair 1st/2nd derivative Hermite tables for COSX Hessian Term 3c.
+pub struct GpuCosxHessTerm3cCtx {
+    id: u64,
+    n_ao: usize,
+}
+
+impl GpuCosxHessTerm3cCtx {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload(
+        pairs: &[CosxHessPairGpu],
+        prims: &[CosxHessPrimGpu],
+        h_coeff: &[f64],
+        da_flat: &[f64],
+        daa_flat: &[f64],
+        n_ao: usize,
+    ) -> Option<Self> {
+        Self::upload_with_mode(pairs, prims, h_coeff, da_flat, daa_flat, n_ao, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_with_mode(
+        pairs: &[CosxHessPairGpu],
+        prims: &[CosxHessPrimGpu],
+        h_coeff: &[f64],
+        da_flat: &[f64],
+        daa_flat: &[f64],
+        n_ao: usize,
+        upload_f64: bool,
+    ) -> Option<Self> {
+        if pairs.is_empty() || prims.is_empty() || h_coeff.is_empty() || n_ao == 0 {
+            return None;
+        }
+        #[cfg(not(no_cuda))]
+        unsafe {
+            let n_da = da_flat.len();
+            let n_daa = daa_flat.len();
+            let id = calchem_cuda_cosx_hess_term3c_create_mode(
+                pairs.as_ptr(),
+                pairs.len() as i32,
+                prims.as_ptr(),
+                prims.len() as i32,
+                h_coeff.as_ptr(),
+                h_coeff.len(),
+                if n_da > 0 { da_flat.as_ptr() } else { std::ptr::null() },
+                n_da,
+                if n_daa > 0 { daa_flat.as_ptr() } else { std::ptr::null() },
+                n_daa,
+                n_ao as i32,
+                resolve_gpu_memory_limit(),
+                if upload_f64 { 1 } else { 0 },
+            );
+            if id != 0 {
+                Some(Self { id, n_ao })
+            } else {
+                None
+            }
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (pairs, prims, h_coeff, da_flat, daa_flat, n_ao, upload_f64);
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chunk(
+        &self,
+        coords: &[f64],
+        host_atoms: &[i32],
+        f0_flat: &[f64],
+        f0_max: &[f64],
+        eta: f64,
+        n_pts: usize,
+        n_atoms: usize,
+        omega: Option<f64>,
+        thresh: f64,
+        ga_out: &mut [f64],
+        ha2_out: &mut [f64],
+    ) -> bool {
+        let dim = n_atoms * 3;
+        if n_pts == 0
+            || n_atoms == 0
+            || coords.len() != n_pts * 3
+            || host_atoms.len() != n_pts
+            || f0_flat.len() != self.n_ao * n_pts
+            || f0_max.len() != self.n_ao
+            || ga_out.len() != dim * self.n_ao * n_pts
+            || ha2_out.len() != dim * dim
+        {
+            return false;
+        }
+        let (has_omega, omega_val) = match omega {
+            Some(w) if w.abs() > 1e-12 => (1i32, w),
+            _ => (0i32, 0.0f64),
+        };
+        #[cfg(not(no_cuda))]
+        unsafe {
+            let ret = calchem_cuda_cosx_hess_term3c_run(
+                self.id,
+                coords.as_ptr(),
+                host_atoms.as_ptr(),
+                f0_flat.as_ptr(),
+                f0_max.as_ptr(),
+                eta,
+                n_pts as i32,
+                n_atoms as i32,
+                omega_val,
+                has_omega,
+                thresh,
+                ga_out.as_mut_ptr(),
+                ha2_out.as_mut_ptr(),
+                resolve_gpu_memory_limit(),
+            );
+            if ret != 0 && std::env::var_os("CALCHEM_PROFILE").is_some() {
+                eprintln!("[cuda_3c_run_err] f32ga=false ret={ret} n_pts={n_pts} dim={dim}");
+            }
+            ret == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (coords, host_atoms, f0_flat, f0_max, eta, n_pts, n_atoms, omega_val, has_omega, thresh, ga_out, ha2_out);
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chunk_f32ga(
+        &self,
+        coords: &[f64],
+        host_atoms: &[i32],
+        f0_flat: &[f64],
+        f0_max: &[f64],
+        eta: f64,
+        n_pts: usize,
+        n_atoms: usize,
+        omega: Option<f64>,
+        thresh: f64,
+        ga_out_f32: &mut [f32],
+        ha2_out: &mut [f64],
+    ) -> bool {
+        let dim = n_atoms * 3;
+        if n_pts == 0
+            || n_atoms == 0
+            || coords.len() != n_pts * 3
+            || host_atoms.len() != n_pts
+            || f0_flat.len() != self.n_ao * n_pts
+            || f0_max.len() != self.n_ao
+            || ga_out_f32.len() != dim * self.n_ao * n_pts
+            || ha2_out.len() != dim * dim
+        {
+            return false;
+        }
+        let (has_omega, omega_val) = match omega {
+            Some(w) if w.abs() > 1e-12 => (1i32, w),
+            _ => (0i32, 0.0f64),
+        };
+        #[cfg(not(no_cuda))]
+        unsafe {
+            let ret = calchem_cuda_cosx_hess_term3c_run_f32ga(
+                self.id,
+                coords.as_ptr(),
+                host_atoms.as_ptr(),
+                f0_flat.as_ptr(),
+                f0_max.as_ptr(),
+                eta,
+                n_pts as i32,
+                n_atoms as i32,
+                omega_val,
+                has_omega,
+                thresh,
+                ga_out_f32.as_mut_ptr(),
+                ha2_out.as_mut_ptr(),
+                resolve_gpu_memory_limit(),
+            );
+            if ret != 0 && std::env::var_os("CALCHEM_PROFILE").is_some() {
+                eprintln!("[cuda_3c_run_err] f32ga=true ret={ret} n_pts={n_pts} dim={dim}");
+            }
+            ret == 0
+        }
+        #[cfg(no_cuda)]
+        {
+            let _ = (coords, host_atoms, f0_flat, f0_max, eta, n_pts, n_atoms, omega_val, has_omega, thresh, ga_out_f32, ha2_out);
+            false
+        }
+    }
+}
+
+impl Drop for GpuCosxHessTerm3cCtx {
+    fn drop(&mut self) {
+        #[cfg(not(no_cuda))]
+        unsafe {
+            if self.id != 0 {
+                calchem_cuda_cosx_hess_term3c_free(self.id);
             }
         }
     }

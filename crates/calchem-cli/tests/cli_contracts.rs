@@ -142,7 +142,9 @@ fn p0_02_invalid_arguments_and_combinations_fail_cleanly() {
         ("zero_max_iter", &["--task", "energy", "--max-iter", "0"]),
         ("zero_nstates", &["--task", "tddft", "--nstates", "0"]),
         ("resume_on_energy", &["--task", "energy", "--resume", "dummy.json"]),
-        ("cosx_on_freq", &["--task", "freq", "--cosx"]),
+        ("analytic_on_uhf_freq", &["--task", "freq", "--method", "uhf", "--hessian", "analytic"]),
+        ("analytic_on_uks_freq", &["--task", "freq", "--method", "uks", "--hessian", "analytic"]),
+        ("hessian_on_energy", &["--task", "energy", "--hessian", "analytic"]),
         ("rijcosx_and_stored", &["--task", "tddft", "--rijcosx", "--stored"]),
     ];
 
@@ -274,7 +276,7 @@ fn p0_03_and_p1_03_direct_tddft_lr_and_freq_checkpoint_resume() {
     let st = Command::new(cli_bin())
         .args([
             xyz.to_str().unwrap(),
-            "--task", "freq", "--method", "rks", "--xc", "b3lyp",
+            "--task", "freq", "--method", "rks", "--xc", "b3lyp", "--hessian", "numerical",
             "--basis", "sto-3g", "--grid", "coarse", "--disp", "d3bj",
             "--checkpoint", freq_cp.to_str().unwrap(), "--freq-jobs", "1",
             "--threads", "2", "--json", "--out", out_f1.to_str().unwrap(),
@@ -289,7 +291,7 @@ fn p0_03_and_p1_03_direct_tddft_lr_and_freq_checkpoint_resume() {
     let out2 = Command::new(cli_bin())
         .args([
             xyz.to_str().unwrap(),
-            "--task", "freq", "--method", "rks", "--xc", "b3lyp",
+            "--task", "freq", "--method", "rks", "--xc", "b3lyp", "--hessian", "numerical",
             "--basis", "sto-3g", "--grid", "coarse", "--disp", "d3bj",
             "--checkpoint", freq_cp.to_str().unwrap(), "--freq-jobs", "1",
             "--threads", "2", "--json", "--out", out_f2.to_str().unwrap(),
@@ -792,6 +794,56 @@ fn v070_m1_r2scan3c_h2o_orca_parity_and_conflicts() {
             "Conflicting r2scan-3c case '{name}' unexpectedly succeeded"
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_cli_analytic_freq_and_ts_contracts() {
+    let dir = temp_dir("m2_analytic_freq_ts");
+    let xyz = write_water_xyz(&dir, "h2o.xyz", 0.96);
+
+    // 1. Default --task freq --rijcosx uses analytic CPKS Hessian and reports IR intensities
+    let out_freq = dir.join("h2o_freq_rijcosx.json");
+    let st = Command::new(cli_bin())
+        .args([
+            xyz.to_str().unwrap(),
+            "--task", "freq", "--method", "rks", "--xc", "b3lyp",
+            "--basis", "6-31g(d)", "--grid", "medium", "--rijcosx",
+            "--threads", "2", "--json", "--out", out_freq.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "CLI analytic freq --rijcosx failed");
+    let jf: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out_freq).unwrap()).unwrap();
+    assert_eq!(jf["status"], "converged");
+    assert_eq!(jf["task_settings"]["hessian_mode"], "analytic");
+    assert_eq!(jf["task_settings"]["displaced_gradients"], 0);
+    assert!(jf["task_settings"]["cpks_iterations"].as_u64().unwrap() >= 1);
+    assert_eq!(jf["frequencies_cm1"].as_array().unwrap().len(), 3);
+    assert_eq!(jf["ir_intensities_km_mol"].as_array().unwrap().len(), 3);
+
+    // 2. --task ts on HCN <-> HNC approximate saddle converges cleanly using analytic initial Hessian
+    let ts_xyz = dir.join("hcn_ts.xyz");
+    fs::write(
+        &ts_xyz,
+        "3\nHCN <-> HNC TS guess\nC 0.0 0.0 -0.60\nN 0.0 0.0 0.59\nH 1.15 0.0 -0.05\n",
+    )
+    .unwrap();
+    let out_ts = dir.join("hcn_ts.json");
+    let st_ts = Command::new(cli_bin())
+        .args([
+            ts_xyz.to_str().unwrap(),
+            "--task", "ts", "--method", "rhf", "--basis", "sto-3g",
+            "--opt-max-cycles", "40", "--threads", "2", "--json", "--out", out_ts.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_ts.success(), "CLI --task ts failed");
+    let jts: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out_ts).unwrap()).unwrap();
+    assert_eq!(jts["status"], "converged");
+    let imag = jts["task_settings"]["imaginary_frequency_cm"].as_f64().unwrap();
+    assert!(imag < -100.0, "Expected clear imaginary frequency for HCN TS, got {imag}");
 
     let _ = fs::remove_dir_all(&dir);
 }

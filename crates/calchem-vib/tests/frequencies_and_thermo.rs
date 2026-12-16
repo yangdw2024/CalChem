@@ -30,6 +30,7 @@ fn test_water_b3lyp_vibrational_frequencies_and_thermo() {
             ..Default::default()
         },
         solvation: None,
+        ..Default::default()
     };
 
     let res =
@@ -141,6 +142,7 @@ fn test_diatomic_linear_hbr_ecp_frequencies() {
             ..Default::default()
         },
         solvation: None,
+        ..Default::default()
     };
 
     let res =
@@ -196,4 +198,160 @@ fn test_monoatomic_he_freq_and_invalid_thermo_params() {
         None,
     )
     .is_err());
+}
+
+#[test]
+fn test_analytic_vs_numerical_hessian_and_apt_water_suite() {
+    use calchem_dft::D3Model;
+    use calchem_model::CosxGridLevel;
+    use calchem_solv::{SolvationOptions, Solvent, SolventModel};
+    use calchem_vib::HessianMode;
+
+    let mol = water_mol();
+    let base_scf = ScfOptions {
+        conv_energy: 1e-12,
+        conv_density: 1e-10,
+        max_iter: 150,
+        ..Default::default()
+    };
+
+    let mut cases: Vec<(&str, VibMethod, &str, ScfOptions, Option<SolvationOptions>, f64)> = vec![
+        ("rhf_exact", VibMethod::Rhf, "6-31G(d)", base_scf.clone(), None, 1e-5),
+        ("pbe_exact", VibMethod::Rks(XcFunctional::Pbe), "6-31G(d)", base_scf.clone(), None, 1.5e-5),
+        ("b3lyp_exact", VibMethod::Rks(XcFunctional::B3lyp), "6-31G(d)", base_scf.clone(), None, 1.5e-5),
+        ("wb97xd_exact", VibMethod::Rks(XcFunctional::Wb97xd), "6-31G(d)", base_scf.clone(), None, 2e-5),
+        ("r2scan_rij", VibMethod::Rks(XcFunctional::R2scan), "6-31G(d)", ScfOptions { density_fitting: true, ..base_scf.clone() }, None, 2e-5),
+        ("m062x_exact", VibMethod::Rks(XcFunctional::M062x), "6-31G(d)", base_scf.clone(), None, 3e-5),
+        (
+            "b3lyp_rijcosx",
+            VibMethod::Rks(XcFunctional::B3lyp),
+            "6-31G(d)",
+            ScfOptions {
+                density_fitting: true,
+                use_cosx: true,
+                cosx_grid: CosxGridLevel::Medium,
+                ..base_scf.clone()
+            },
+            None,
+            2.5e-5,
+        ),
+        (
+            "b3lyp_smd_water",
+            VibMethod::Rks(XcFunctional::B3lyp),
+            "6-31G(d)",
+            base_scf.clone(),
+            Some(SolvationOptions {
+                solvent: Solvent::water(),
+                model: SolventModel::Smd,
+                ..Default::default()
+            }),
+            3e-5,
+        ),
+    ];
+
+    if calchem_cuda::is_cuda_available() {
+        cases.push((
+            "b3lyp_rijcosx_smd_gpu",
+            VibMethod::Rks(XcFunctional::B3lyp),
+            "6-31G(d)",
+            ScfOptions {
+                density_fitting: true,
+                use_cosx: true,
+                cosx_grid: CosxGridLevel::Medium,
+                use_gpu: true,
+                ..base_scf.clone()
+            },
+            Some(SolvationOptions {
+                solvent: Solvent::water(),
+                model: SolventModel::Smd,
+                ..Default::default()
+            }),
+            4e-5,
+        ));
+    }
+
+    for (label, method, basis, scf_opts, solv, hess_tol) in cases {
+        let grid_level = if matches!(method, VibMethod::Rks(XcFunctional::M062x | XcFunctional::R2scan)) {
+            GridLevel::Fine
+        } else {
+            GridLevel::Medium
+        };
+        let opts_ana = FreqOptions {
+            grid_level,
+            scf_options: scf_opts.clone(),
+            solvation: solv.clone(),
+            hessian_mode: HessianMode::Analytic,
+            ..Default::default()
+        };
+        let opts_num = FreqOptions {
+            step_bohr: 0.001,
+            grid_level,
+            scf_options: scf_opts,
+            solvation: solv,
+            hessian_mode: HessianMode::Numerical,
+            ..Default::default()
+        };
+        let d3 = if label == "pbe_exact" {
+            Some(D3Model::d3bj("pbe").unwrap())
+        } else {
+            None
+        };
+        let (res_ana, _, _) =
+            calchem_vib::compute_frequencies_with_model(&mol, basis, method, &opts_ana, d3.as_ref(), 1)
+                .unwrap_or_else(|e| panic!("{label} analytic failed: {e:?}"));
+        let (res_num, _, _) =
+            calchem_vib::compute_frequencies_with_model(&mol, basis, method, &opts_num, d3.as_ref(), 1)
+                .unwrap_or_else(|e| panic!("{label} numerical failed: {e:?}"));
+
+        assert_eq!(res_ana.hessian_mode_used, HessianMode::Analytic);
+        assert_eq!(res_num.hessian_mode_used, HessianMode::Numerical);
+        assert!(res_ana.cpks_iterations.is_some());
+
+        let max_h_err = res_ana
+            .cartesian_hessian
+            .data
+            .iter()
+            .zip(&res_num.cartesian_hessian.data)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        let max_nu_err = res_ana
+            .vibrational_analysis
+            .modes
+            .iter()
+            .zip(&res_num.vibrational_analysis.modes)
+            .map(|(a, b)| (a.frequency_cm - b.frequency_cm).abs())
+            .fold(0.0f64, f64::max);
+        let max_ir_err = res_ana
+            .vibrational_analysis
+            .modes
+            .iter()
+            .zip(&res_num.vibrational_analysis.modes)
+            .map(|(a, b)| (a.ir_intensity_km_mol - b.ir_intensity_km_mol).abs())
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "[{label}] max|H_ana-H_num|={max_h_err:.3e} max|d_nu|={max_nu_err:.4} cm-1 max|d_IR|={max_ir_err:.4} km/mol cpks_iters={:?} gpu_k={} gpu_fb={}",
+            res_ana.cpks_iterations, res_ana.gpu_kernel_invocations, res_ana.gpu_fallback_invocations
+        );
+        assert!(
+            max_h_err <= hess_tol,
+            "{label}: max|H_ana - H_num| = {max_h_err:.3e} > {hess_tol:.3e}"
+        );
+        assert!(
+            max_nu_err <= 1.0,
+            "{label}: max|Δν| = {max_nu_err:.4} cm^-1 > 1.0"
+        );
+        assert!(
+            max_ir_err <= 0.5,
+            "{label}: max|ΔIR| = {max_ir_err:.4} km/mol > 0.5"
+        );
+        if opts_ana.scf_options.use_gpu {
+            assert!(res_ana.gpu_kernel_invocations > 0);
+            assert_eq!(res_ana.gpu_fallback_invocations, 0);
+        }
+    }
+
+    // Also verify unsupported UHF with HessianMode::Analytic fails pre-SCF cleanly.
+    let mut bad_uhf = FreqOptions::default();
+    bad_uhf.hessian_mode = HessianMode::Analytic;
+    assert!(compute_frequencies_and_thermo(&mol, "sto-3g", VibMethod::Uhf, &bad_uhf).is_err());
 }

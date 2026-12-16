@@ -22,6 +22,8 @@ const COSX_BATCH_SIZE: usize = 96;
 const COSX_PAIR_SCREEN: f64 = 1e-13;
 const COSX_AO_VAL_SCREEN: f64 = 1e-16;
 const COSX_CHOLESKY_MIN_DIAG: f64 = 1e-14;
+#[path = "cosx_hess.rs"]
+pub mod cosx_hess;
 
 /// A single COSX spatial quadrature point passed into [`CosxEngine::new`].
 #[derive(Debug, Clone, Copy)]
@@ -192,7 +194,7 @@ pub const fn n_hermite_terms(l: usize) -> usize {
 
 /// Builds 1D McMurchie-Davidson expansion coefficients $E_t^{i, j}$ for $0 \le i \le l_a$,
 /// $0 \le j \le l_b$, $0 \le t \le i + j$, returning `e[(i * (lb + 1) + j) * (max_t + 1) + t]`.
-pub(crate) fn hermite_1d_table(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> Vec<f64> {
+pub fn hermite_1d_table(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> Vec<f64> {
     let max_t = la + lb;
     let stride_t = max_t + 1;
     let stride_j = lb + 1;
@@ -416,7 +418,7 @@ fn md_downward_16_const<const L: usize>(
 }
 
 #[inline(always)]
-fn md_downward_16(
+pub(super) fn md_downward_16(
     l_sum: usize,
     dx: &[f64; 16],
     dy: &[f64; 16],
@@ -663,7 +665,7 @@ fn md_downward_16(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
 #[inline]
-unsafe fn inv_sqrt_16_avx512(d2: &[f64; 16], inv_r: &mut [f64; 16]) {
+pub(super) unsafe fn inv_sqrt_16_avx512(d2: &[f64; 16], inv_r: &mut [f64; 16]) {
     use std::arch::x86_64::*;
     let half = _mm512_set1_pd(0.5);
     let three = _mm512_set1_pd(3.0);

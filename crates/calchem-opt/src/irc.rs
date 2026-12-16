@@ -380,6 +380,7 @@ pub fn run_irc(
         basis_name,
         opts.reference,
         opts.grid_level,
+        calchem_vib::HessianMode::Auto,
         &opts.scf_options,
     )?;
     let apt = calchem_tensor::Matrix2D::zeros(3, dim);

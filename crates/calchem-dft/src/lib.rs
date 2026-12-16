@@ -18,10 +18,11 @@ pub mod mgga;
 pub mod vxc;
 pub mod xc;
 pub mod xc_ad;
+pub mod xc_hess;
 
 pub use d3::{
-    covalent_radius_bohr, vdw_radius_bohr, wb97xd_chg_d2_energy_and_gradient, D3Model,
-    DampingScheme,
+    covalent_radius_bohr, vdw_radius_bohr, wb97xd_chg_d2_energy_and_gradient,
+    wb97xd_chg_d2_hessian, D3Model, DampingScheme,
 };
 pub use d4::{D4Breakdown, D4Damping, D4Model};
 pub use fxc::{FxcKernel, UksFxcKernel};
@@ -41,6 +42,7 @@ pub use xc_ad::{
     eval_xc_uks_derivs2, tddft_xc_nuclear_gradient, HyperDual3, Jet2D3, Jet5D2, XcRksDerivs3,
     XcUksDerivs2,
 };
+pub use xc_hess::{xc_skeleton_fock_and_hessian, xc_skeleton_fock_and_hessian_with_gpu};
 
 use calchem_model::{Atom, CalcError};
 use serde::{Deserialize, Serialize};
@@ -227,7 +229,89 @@ impl EmpiricalCorrection {
         }
         Ok(total_e)
     }
+
+    /// Nuclear Hessian (Eh/Bohr^2) of D3/D4/gCP empirical corrections via central finite difference
+    /// of the analytical nuclear gradient (`h = 1e-5` Bohr; < 1e-10 Eh/Bohr^2 accuracy).
+    pub fn hessian(&self, atoms: &[Atom], charge: f64) -> Result<calchem_tensor::Matrix2D, CalcError> {
+        let n = atoms.len();
+        let dim = 3 * n;
+        let mut hess = calchem_tensor::Matrix2D::zeros(dim, dim);
+        if n == 0 || !self.is_active() {
+            return Ok(hess);
+        }
+        let h = 1e-5;
+        let inv_2h = 0.5 / h;
+        let mut displaced = atoms.to_vec();
+        for a in 0..n {
+            for q in 0..3 {
+                let col = a * 3 + q;
+                let orig = displaced[a].position_bohr[q];
+                displaced[a].position_bohr[q] = orig + h;
+                let (_, gp) = self.energy_and_gradient(&displaced, charge, true)?;
+                displaced[a].position_bohr[q] = orig - h;
+                let (_, gm) = self.energy_and_gradient(&displaced, charge, true)?;
+                displaced[a].position_bohr[q] = orig;
+                for b in 0..n {
+                    for p in 0..3 {
+                        let row = b * 3 + p;
+                        hess.set(row, col, (gp[b][p] - gm[b][p]) * inv_2h);
+                    }
+                }
+            }
+        }
+        for i in 0..dim {
+            for j in (i + 1)..dim {
+                let v = 0.5 * (hess.get(i, j) + hess.get(j, i));
+                hess.set(i, j, v);
+                hess.set(j, i, v);
+            }
+        }
+        Ok(hess)
+    }
 }
 
 #[cfg(test)]
 pub(crate) static GPU_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod empirical_hessian_tests {
+    use super::*;
+
+    #[test]
+    fn d3_d4_gcp_wb97xd2_hessians_match_fd() {
+        let mol = calchem_model::Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.1173]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.7572, -0.4692]).unwrap(),
+                Atom::from_angstrom("H", [0.0, -0.7572, -0.4692]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let emp = EmpiricalCorrection::from_options(None, "r2SCAN-3c", true).unwrap();
+        let h_emp = emp.hessian(&mol.atoms, 0.0).unwrap();
+        let h_wb = wb97xd_chg_d2_hessian(&mol.atoms).unwrap();
+
+        let h = 1e-4;
+        for col in 0..9 {
+            let a = col / 3;
+            let q = col % 3;
+            let mut mp = mol.atoms.clone();
+            let mut mm = mol.atoms.clone();
+            mp[a].position_bohr[q] += h;
+            mm[a].position_bohr[q] -= h;
+            let (_, gp) = emp.energy_and_gradient(&mp, 0.0, true).unwrap();
+            let (_, gm) = emp.energy_and_gradient(&mm, 0.0, true).unwrap();
+            let (_, wgp) = wb97xd_chg_d2_energy_and_gradient(&mp).unwrap();
+            let (_, wgm) = wb97xd_chg_d2_energy_and_gradient(&mm).unwrap();
+            for row in 0..9 {
+                let b = row / 3;
+                let p = row % 3;
+                let fd_e = (gp[b][p] - gm[b][p]) / (2.0 * h);
+                let fd_w = (wgp[b][p] - wgm[b][p]) / (2.0 * h);
+                assert!((h_emp.get(row, col) - fd_e).abs() < 1e-9);
+                assert!((h_wb.get(row, col) - fd_w).abs() < 1e-9);
+            }
+        }
+    }
+}

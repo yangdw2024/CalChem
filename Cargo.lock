@@ -226,6 +226,7 @@ name = "calchem-vib"
 version = "0.6.0"
 dependencies = [
  "calchem-basis",
+ "calchem-cuda",
  "calchem-dft",
  "calchem-grad",
  "calchem-int",
@@ -234,6 +235,7 @@ dependencies = [
  "calchem-scf",
  "calchem-solv",
  "calchem-tensor",
+ "faer",
  "rayon",
  "serde",
  "serde_json",

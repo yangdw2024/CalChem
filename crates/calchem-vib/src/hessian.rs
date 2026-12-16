@@ -41,6 +41,44 @@ impl VibMethod {
     }
 }
 
+/// Selection strategy for second nuclear derivative (Cartesian Hessian) evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HessianMode {
+    /// Use analytical CPKS/CPHF Hessian when supported (closed-shell RHF/RKS, gas & boundary PCM/SMD);
+    /// otherwise fall back to finite differences of analytical gradients.
+    #[default]
+    Auto,
+    /// Require analytical CPKS/CPHF Hessian; returns an error prior to SCF if unsupported.
+    Analytic,
+    /// Compute Hessian by central finite differences of analytical nuclear gradients.
+    Numerical,
+}
+
+/// Resolves the concrete `HessianMode` (`Analytic` or `Numerical`) for a requested calculation,
+/// returning `Err` prior to SCF if `HessianMode::Analytic` is explicitly requested on an
+/// unsupported combination (e.g. UHF/UKS, open-shell multiplicity, or Onsager/renormalized PCM).
+pub fn resolve_hessian_mode(
+    mol: &Molecule,
+    method: VibMethod,
+    opts: &FreqOptions,
+) -> Result<HessianMode, CalcError> {
+    match opts.hessian_mode {
+        HessianMode::Numerical => Ok(HessianMode::Numerical),
+        HessianMode::Analytic => {
+            crate::analytic_hessian::ensure_analytic_supported(mol, method, opts)?;
+            Ok(HessianMode::Analytic)
+        }
+        HessianMode::Auto => {
+            if crate::analytic_hessian::ensure_analytic_supported(mol, method, opts).is_ok() {
+                Ok(HessianMode::Analytic)
+            } else {
+                Ok(HessianMode::Numerical)
+            }
+        }
+    }
+}
+
 /// Options controlling vibrational frequency and Hessian calculations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FreqOptions {
@@ -60,6 +98,9 @@ pub struct FreqOptions {
     /// Optional continuum solvation (SCRF: IEF-PCM / C-PCM / SMD) environment for liquid-phase frequencies.
     #[serde(default)]
     pub solvation: Option<calchem_solv::SolvationOptions>,
+    /// Hessian evaluation mode (`Auto` -> analytical for closed-shell RHF/RKS, `Analytic`, or `Numerical`).
+    #[serde(default)]
+    pub hessian_mode: HessianMode,
 }
 
 impl Default for FreqOptions {
@@ -76,6 +117,7 @@ impl Default for FreqOptions {
                 ..Default::default()
             },
             solvation: None,
+            hessian_mode: HessianMode::Auto,
         }
     }
 }
@@ -405,7 +447,7 @@ pub fn compute_hessian_with_checkpoint_and_telemetry(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn compute_hessian_with_correction(
     mol: &Molecule,
     basis_name: &str,
@@ -416,14 +458,64 @@ pub fn compute_hessian_with_correction(
     checkpoint_dir: Option<&Path>,
     model_fingerprint: Option<&str>,
 ) -> Result<(Matrix2D, Matrix2D, ScfSummary, f64, usize, usize), CalcError> {
+    let (h, a, s, c, k, fb, _, _) = compute_hessian_with_details(
+        mol,
+        basis_name,
+        method,
+        opts,
+        correction_model,
+        displacement_jobs,
+        checkpoint_dir,
+        model_fingerprint,
+    )?;
+    Ok((h, a, s, c, k, fb))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn compute_hessian_with_details(
+    mol: &Molecule,
+    basis_name: &str,
+    method: VibMethod,
+    opts: &FreqOptions,
+    correction_model: Option<&EmpiricalCorrection>,
+    displacement_jobs: usize,
+    checkpoint_dir: Option<&Path>,
+    model_fingerprint: Option<&str>,
+) -> Result<(Matrix2D, Matrix2D, ScfSummary, f64, usize, usize, HessianMode, Option<usize>), CalcError> {
     if displacement_jobs == 0 { return Err(CalcError::InvalidMolecule("displacement_jobs must be positive".into())); }
     crate::thermo::validate_thermochemistry_params(
         opts.temperature_k,
         opts.pressure_pa,
         opts.symmetry_number,
     )?;
-    // A density error is amplified by 1/(2h) in both the Hessian and APT.
-    // Energy convergence alone does not control IR intensity accuracy.
+    let resolved_mode = resolve_hessian_mode(mol, method, opts)?;
+    let n_atoms = mol.atoms.len();
+    let dim = 3 * n_atoms;
+    if dim == 0 {
+        return Err(CalcError::InvalidMolecule(
+            "Cannot compute Hessian for empty molecule".into(),
+        ));
+    }
+    if resolved_mode == HessianMode::Analytic {
+        let (h, a, summary, corr, cpks_iters, gpu_k, gpu_fb) =
+            crate::analytic_hessian::compute_analytic_hessian_with_telemetry(
+                mol,
+                basis_name,
+                method,
+                opts,
+                correction_model,
+            )?;
+        return Ok((
+            h,
+            a,
+            summary,
+            corr,
+            gpu_k,
+            gpu_fb,
+            HessianMode::Analytic,
+            Some(cpks_iters),
+        ));
+    }
     let mut response_options = opts.clone();
     response_options.scf_options.conv_energy = response_options.scf_options.conv_energy.min(1e-11);
     response_options.scf_options.conv_density =
@@ -432,13 +524,6 @@ pub fn compute_hessian_with_correction(
         response_options.scf_options.max_iter = 150;
     }
     let opts = &response_options;
-    let n_atoms = mol.atoms.len();
-    let dim = 3 * n_atoms;
-    if dim == 0 {
-        return Err(CalcError::InvalidMolecule(
-            "Cannot compute Hessian for empty molecule".into(),
-        ));
-    }
     let delta = opts.step_bohr;
     if !delta.is_finite() || delta <= 0.0 {
         return Err(CalcError::InvalidMolecule(format!(
@@ -630,5 +715,14 @@ pub fn compute_hessian_with_correction(
         }
     }
 
-    Ok((hess, apt, center, correction, total_k, total_fb))
+    Ok((
+        hess,
+        apt,
+        center,
+        correction,
+        total_k,
+        total_fb,
+        HessianMode::Numerical,
+        None,
+    ))
 }

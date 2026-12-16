@@ -18,6 +18,8 @@ calchem-scf = { path = "../calchem-scf", version = "0.6.0" }
 calchem-grad = { path = "../calchem-grad", version = "0.6.0" }
 calchem-prop = { path = "../calchem-prop", version = "0.6.0" }
 calchem-solv = { path = "../calchem-solv", version = "0.6.0" }
+calchem-cuda = { path = "../calchem-cuda", version = "0.6.0" }
+faer = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }

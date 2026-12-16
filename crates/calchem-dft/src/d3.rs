@@ -500,3 +500,42 @@ pub fn wb97xd_chg_d2_energy_and_gradient(atoms: &[Atom]) -> Result<(f64, Vec<[f6
     }
     Ok((energy, grad))
 }
+
+/// Numerical Hessian (Eh/Bohr^2) of Chai-Head-Gordon wB97X-D empirical D2 dispersion
+/// via central finite difference of the exact analytical gradient (`h = 1e-5` Bohr).
+pub fn wb97xd_chg_d2_hessian(atoms: &[Atom]) -> Result<calchem_tensor::Matrix2D, CalcError> {
+    let n = atoms.len();
+    let dim = 3 * n;
+    let mut hess = calchem_tensor::Matrix2D::zeros(dim, dim);
+    if n == 0 {
+        return Ok(hess);
+    }
+    let h = 1e-5;
+    let inv_2h = 0.5 / h;
+    let mut displaced = atoms.to_vec();
+    for a in 0..n {
+        for q in 0..3 {
+            let col = a * 3 + q;
+            let orig = displaced[a].position_bohr[q];
+            displaced[a].position_bohr[q] = orig + h;
+            let (_, gp) = wb97xd_chg_d2_energy_and_gradient(&displaced)?;
+            displaced[a].position_bohr[q] = orig - h;
+            let (_, gm) = wb97xd_chg_d2_energy_and_gradient(&displaced)?;
+            displaced[a].position_bohr[q] = orig;
+            for b in 0..n {
+                for p in 0..3 {
+                    let row = b * 3 + p;
+                    hess.set(row, col, (gp[b][p] - gm[b][p]) * inv_2h);
+                }
+            }
+        }
+    }
+    for i in 0..dim {
+        for j in (i + 1)..dim {
+            let v = 0.5 * (hess.get(i, j) + hess.get(j, i));
+            hess.set(i, j, v);
+            hess.set(j, i, v);
+        }
+    }
+    Ok(hess)
+}

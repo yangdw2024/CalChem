@@ -31,7 +31,7 @@ use calchem_solv::{
     build_lr_pcm_kernel, compute_pcm_electronic_quadratic_gradient, compute_pcm_gradient_analytic,
     LrPcmKernel, SolvationOptions, SolvationResponseMode,
 };
-use calchem_tddft::{SingletResponseKernel, TddftResult};
+use calchem_tddft::TddftResult;
 use calchem_tensor::{matmul, transpose, Matrix2D};
 use rayon::prelude::*;
 
