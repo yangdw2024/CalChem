@@ -783,6 +783,77 @@ pub fn eri_4c_skeleton_and_hessian(
     (g_skel, h_2e)
 }
 
+/// Evaluates Exact 4-center ERI spin-resolved skeleton Fock derivatives
+/// $G_{4c,\sigma}^{[x]}[P_\alpha, P_\beta] = J_{4c}^{[x]}[P_{\text{tot}}] - c_{\text{HF}} K_{4c}^{[x]}[P_\sigma] - \beta_{\text{LR}} K_{\text{LR}, 4c}^{[x]}[P_\sigma]$
+/// and explicit 2nd derivatives $E_{4c}^{(xy)}[P_\alpha, P_\beta]$.
+pub fn eri_4c_skeleton_and_hessian_uhf(
+    mol: &Molecule,
+    basis: &BasisSet,
+    p_alpha: &Matrix2D,
+    p_beta: &Matrix2D,
+    c_hf: f64,
+    omega: Option<f64>,
+    lr_beta: f64,
+) -> (Vec<Matrix2D>, Vec<Matrix2D>, Matrix2D) {
+    let n = basis.n_ao;
+    let n_atoms = mol.atoms.len();
+    let dim = 3 * n_atoms;
+    let mut g_alpha = (0..dim).map(|_| Matrix2D::zeros(n, n)).collect::<Vec<_>>();
+    let mut g_beta = (0..dim).map(|_| Matrix2D::zeros(n, n)).collect::<Vec<_>>();
+    let mut h_2e = Matrix2D::zeros(dim, dim);
+    if n == 0 || n_atoms <= 1 {
+        return (g_alpha, g_beta, h_2e);
+    }
+
+    let mut p_tot = Matrix2D::zeros(n, n);
+    for (dst, (&a, &b)) in p_tot
+        .data
+        .iter_mut()
+        .zip(p_alpha.data.iter().zip(p_beta.data.iter()))
+    {
+        *dst = a + b;
+    }
+
+    accumulate_4c_pass_impl(
+        mol,
+        basis,
+        &p_tot,
+        Some((p_alpha, p_beta)),
+        1.0,
+        c_hf,
+        None,
+        &mut g_alpha,
+        Some(&mut g_beta),
+        &mut h_2e,
+    );
+
+    if let Some(om) = omega {
+        if lr_beta.abs() > 1e-15 {
+            accumulate_4c_pass_impl(
+                mol,
+                basis,
+                &p_tot,
+                Some((p_alpha, p_beta)),
+                0.0,
+                lr_beta,
+                Some(om),
+                &mut g_alpha,
+                Some(&mut g_beta),
+                &mut h_2e,
+            );
+        }
+    }
+
+    for m in &mut g_alpha {
+        symmetrize_mat(m);
+    }
+    for m in &mut g_beta {
+        symmetrize_mat(m);
+    }
+    symmetrize_mat(&mut h_2e);
+    (g_alpha, g_beta, h_2e)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accumulate_4c_pass(
     mol: &Molecule,
@@ -792,6 +863,22 @@ fn accumulate_4c_pass(
     c_k: f64,
     omega: Option<f64>,
     g_skel: &mut [Matrix2D],
+    h_2e: &mut Matrix2D,
+) {
+    accumulate_4c_pass_impl(mol, basis, p_tot, None, c_j, c_k, omega, g_skel, None, h_2e);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_4c_pass_impl(
+    mol: &Molecule,
+    basis: &BasisSet,
+    p_tot: &Matrix2D,
+    spin_p: Option<(&Matrix2D, &Matrix2D)>,
+    c_j: f64,
+    c_k: f64,
+    omega: Option<f64>,
+    g_skel: &mut [Matrix2D],
+    g_skel_b: Option<&mut [Matrix2D]>,
     h_2e: &mut Matrix2D,
 ) {
     if c_j.abs() < 1e-15 && c_k.abs() < 1e-15 {
@@ -804,6 +891,11 @@ fn accumulate_4c_pass(
     let screening = SchwarzScreening::new(basis, 1e-12);
 
     let g_locks: Vec<Mutex<Matrix2D>> = (0..dim).map(|_| Mutex::new(Matrix2D::zeros(n, n))).collect();
+    let g_b_locks: Option<Vec<Mutex<Matrix2D>>> = if g_skel_b.is_some() {
+        Some((0..dim).map(|_| Mutex::new(Matrix2D::zeros(n, n))).collect())
+    } else {
+        None
+    };
     let h_lock = Mutex::new(Matrix2D::zeros(dim, dim));
 
     let mut quartets: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -877,7 +969,13 @@ fn accumulate_4c_pass(
                                     any_p = true;
                                 }
                                 let p01 = p_tot.get(m0, m1);
-                                w_sum += 0.5 * (c_j * p01 * p23 - 0.5 * c_k * p_tot.get(m0, m2) * p13);
+                                let k_term = if let Some((pa, pb)) = spin_p {
+                                    c_k * (pa.get(m0, m2) * pa.get(m1, m3)
+                                        + pb.get(m0, m2) * pb.get(m1, m3))
+                                } else {
+                                    0.5 * c_k * p_tot.get(m0, m2) * p13
+                                };
+                                w_sum += 0.5 * (c_j * p01 * p23 - k_term);
                             }
                             weights_2e[((ia * nb + ib) * nc + ic) * nd + id] = w_sum;
                             max_w_2e = max_w_2e.max(w_sum.abs());
@@ -1125,6 +1223,9 @@ fn accumulate_4c_pass(
                 for q in 0..3 {
                     let coord = atom * 3 + q;
                     let mut m_lock = g_locks[coord].lock().expect("g_skel lock");
+                    let mut mb_lock = g_b_locks
+                        .as_ref()
+                        .map(|v| v[coord].lock().expect("g_skel_b lock"));
                     for ia in 0..na {
                         for ib in 0..nb {
                             for ic in 0..nc {
@@ -1152,18 +1253,33 @@ fn accumulate_4c_pass(
                                         let m2 = ao_of[p[2]];
                                         let m3 = ao_of[p[3]];
                                         if c_j != 0.0 {
-                                            m_lock.add_assign_at(
-                                                m0,
-                                                m1,
-                                                c_j * d1_val * p_tot.get(m2, m3),
-                                            );
+                                            let jv = c_j * d1_val * p_tot.get(m2, m3);
+                                            m_lock.add_assign_at(m0, m1, jv);
+                                            if let Some(ref mut mb) = mb_lock {
+                                                mb.add_assign_at(m0, m1, jv);
+                                            }
                                         }
                                         if c_k != 0.0 {
-                                            m_lock.add_assign_at(
-                                                m0,
-                                                m2,
-                                                -0.5 * c_k * d1_val * p_tot.get(m1, m3),
-                                            );
+                                            if let Some((pa, pb)) = spin_p {
+                                                m_lock.add_assign_at(
+                                                    m0,
+                                                    m2,
+                                                    -c_k * d1_val * pa.get(m1, m3),
+                                                );
+                                                if let Some(ref mut mb) = mb_lock {
+                                                    mb.add_assign_at(
+                                                        m0,
+                                                        m2,
+                                                        -c_k * d1_val * pb.get(m1, m3),
+                                                    );
+                                                }
+                                            } else {
+                                                m_lock.add_assign_at(
+                                                    m0,
+                                                    m2,
+                                                    -0.5 * c_k * d1_val * p_tot.get(m1, m3),
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1186,6 +1302,14 @@ fn accumulate_4c_pass(
         let m = lk.into_inner().expect("g_skel inner");
         for (d, s) in dst.data.iter_mut().zip(m.data.iter()) {
             *d += *s;
+        }
+    }
+    if let (Some(dst_b), Some(b_locks)) = (g_skel_b, g_b_locks) {
+        for (dst, lk) in dst_b.iter_mut().zip(b_locks.into_iter()) {
+            let m = lk.into_inner().expect("g_skel_b inner");
+            for (d, s) in dst.data.iter_mut().zip(m.data.iter()) {
+                *d += *s;
+            }
         }
     }
     let h_pass = h_lock.into_inner().expect("h2e inner");

@@ -1356,7 +1356,13 @@ fn camb3lyp_attenuation_ad<T: AdScalar>(a: T) -> T {
 }
 
 #[inline]
-fn camb3lyp_x_one_spin_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
+fn ityh_b88_x_one_spin_ad<T: AdScalar>(
+    rho_s: T,
+    gamma_ss: T,
+    alpha: f64,
+    beta: f64,
+    mu: f64,
+) -> T {
     if rho_s.val() < RHO_CUTOFF {
         return T::constant(0.0);
     }
@@ -1365,10 +1371,15 @@ fn camb3lyp_x_one_spin_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
     let r43 = rho_s * r13;
     let k_b88 = (-fx_tot) / r43;
     let k_f = (k_b88.recip().scale(4.5 * PI)).sqrt() * r13;
-    let a = k_f.recip().scale(0.165); // mu / 2 = 0.33 / 2
+    let a = k_f.recip().scale(0.5 * mu);
     let f_atten = camb3lyp_attenuation_ad(a);
-    let w = f_atten.scale(0.46).add_const(0.35);
+    let w = f_atten.scale(beta).add_const(1.0 - (alpha + beta));
     w * fx_tot
+}
+
+#[inline]
+fn camb3lyp_x_one_spin_ad<T: AdScalar>(rho_s: T, gamma_ss: T) -> T {
+    ityh_b88_x_one_spin_ad(rho_s, gamma_ss, 0.19, 0.46, 0.33)
 }
 
 struct Wb97Parameters {
@@ -1538,8 +1549,13 @@ pub(crate) fn eval_xc_closed_shell_ad<T: AdScalar>(func: XcFunctional, rs: T, gs
                 + vwn_c_closed_shell_ad(rs, &VWN5_PARAMS).scale(0.19)
                 + lyp_c_ad(rs, rs, gs, gs, gs).scale(0.81)
         }
-        XcFunctional::B2plyp | XcFunctional::Wb2plyp => {
-            panic!("Double-hybrid XC AD derivatives are not supported (single-point energy only)")
+        XcFunctional::B2plyp => {
+            (slater_x_one_spin_ad(rs) + b88_delta_one_spin_ad(rs, gs)).scale(0.94)
+                + lyp_c_ad(rs, rs, gs, gs, gs).scale(0.73)
+        }
+        XcFunctional::Wb2plyp => {
+            ityh_b88_x_one_spin_ad(rs, gs, 0.53, 0.47, 0.30).scale(2.0)
+                + lyp_c_ad(rs, rs, gs, gs, gs).scale(0.73)
         }
         XcFunctional::Wb97x => wb97_xc_closed_shell_ad(rs, gs, &WB97X),
         XcFunctional::Wb97xd => wb97_xc_closed_shell_ad(rs, gs, &WB97XD),
@@ -1601,8 +1617,18 @@ fn eval_xc_spin_ad<T: AdScalar>(
                 + vwn_c_spin_ad(ra, rb, &VWN5_PARAMS).scale(0.19)
                 + lyp_c_ad(ra, rb, gaa, gab, gbb).scale(0.81)
         }
-        XcFunctional::B2plyp | XcFunctional::Wb2plyp => {
-            panic!("Double-hybrid XC AD derivatives are not supported (single-point energy only)")
+        XcFunctional::B2plyp => {
+            (slater_x_one_spin_ad(ra)
+                + slater_x_one_spin_ad(rb)
+                + b88_delta_one_spin_ad(ra, gaa)
+                + b88_delta_one_spin_ad(rb, gbb))
+            .scale(0.47)
+                + lyp_c_ad(ra, rb, gaa, gab, gbb).scale(0.73)
+        }
+        XcFunctional::Wb2plyp => {
+            ityh_b88_x_one_spin_ad(ra, gaa, 0.53, 0.47, 0.30)
+                + ityh_b88_x_one_spin_ad(rb, gbb, 0.53, 0.47, 0.30)
+                + lyp_c_ad(ra, rb, gaa, gab, gbb).scale(0.73)
         }
         XcFunctional::Wb97x => wb97_xc_spin_ad(ra, rb, gaa, gbb, &WB97X),
         XcFunctional::Wb97xd => wb97_xc_spin_ad(ra, rb, gaa, gbb, &WB97XD),

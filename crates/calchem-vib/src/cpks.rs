@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use calchem_basis::BasisSet;
-use calchem_dft::{FxcKernel, GridLevel, MolecularGrid, XcFunctional};
+use calchem_dft::{FxcKernel, GridLevel, MolecularGrid, UksFxcKernel, XcFunctional};
 use calchem_int::{CosxEngine, DirectFockEngine, RiJEngine};
-use calchem_model::{CalcError, Molecule, ScfOptions, ScfWavefunction};
+use calchem_model::{CalcError, Molecule, ScfOptions, ScfWavefunction, UhfWavefunction};
 use calchem_scf::ScfReusableEngines;
 use calchem_solv::LrPcmKernel;
 use calchem_tensor::Matrix2D;
@@ -977,6 +977,846 @@ pub(crate) fn solve_closed_shell_cpks(input: CpksInput<'_>) -> Result<CpksResult
         c_virt,
         u_vecs,
         s_oo,
+        hess_cpks_and_overlap,
+        iterations: iters_used,
+        max_residual_inf: final_max_r_inf,
+        gpu_kernel_invocations,
+        gpu_fallback_invocations,
+    })
+}
+
+/// Inputs for solving the open-shell (UHF/UKS) CPKS linear system in joint $(\alpha\text{-}ov \oplus \beta\text{-}ov)$ space.
+pub(crate) struct UksCpksInput<'a> {
+    pub mol: &'a Molecule,
+    pub basis: &'a BasisSet,
+    pub wf: &'a UhfWavefunction,
+    pub scf_opts: &'a ScfOptions,
+    pub xc: Option<XcFunctional>,
+    pub grid: Option<&'a MolecularGrid>,
+    pub engines: &'a ScfReusableEngines,
+    pub lr_kernel: Option<&'a LrPcmKernel>,
+    pub ds: Vec<Matrix2D>,
+    pub fa_skel: Vec<Matrix2D>,
+    pub fb_skel: Vec<Matrix2D>,
+    pub tol: f64,
+    pub max_iter: usize,
+}
+
+/// Converged open-shell CPKS orbital response vectors and overlap/CPKS contributions to the Hessian.
+pub(crate) struct UksCpksResult {
+    pub n_alpha: usize,
+    pub n_beta: usize,
+    pub n_virt_alpha: usize,
+    pub n_virt_beta: usize,
+    pub c_occ_a: Vec<f64>,
+    pub c_virt_a: Vec<f64>,
+    pub c_occ_b: Vec<f64>,
+    pub c_virt_b: Vec<f64>,
+    pub ua_vecs: Vec<Vec<f64>>,
+    pub ub_vecs: Vec<Vec<f64>>,
+    pub s_oo_a: Vec<Vec<f64>>,
+    pub s_oo_b: Vec<Vec<f64>>,
+    pub hess_cpks_and_overlap: Matrix2D,
+    pub iterations: usize,
+    #[allow(dead_code)]
+    pub max_residual_inf: f64,
+    pub gpu_kernel_invocations: usize,
+    pub gpu_fallback_invocations: usize,
+}
+
+/// Spin-resolved linear response operator:
+/// $H_\sigma[\delta P_\alpha, \delta P_\beta] = J[\delta P_\alpha + \delta P_\beta]
+/// - c_{\text{HF}} K[\delta P_\sigma] - \beta_{\text{LR}} K_{\text{LR}}[\delta P_\sigma]
+/// + V_{\text{xc},\sigma}[\delta P_\alpha, \delta P_\beta] + V_{\text{RF}}^{\text{eq}}[\delta P_\alpha + \delta P_\beta]$.
+struct UksHessResponseOp<'a> {
+    basis: &'a BasisSet,
+    use_df: bool,
+    use_cosx: bool,
+    c_hf: f64,
+    omega: Option<f64>,
+    lr_beta: f64,
+    tight_thresh: f64,
+    direct_k_thresh: f64,
+    rij: Option<Arc<RiJEngine>>,
+    cosx: Option<Arc<CosxEngine>>,
+    direct_fock: Option<DirectFockEngine>,
+    fxc: Option<UksFxcKernel>,
+    lr_kernel: Option<&'a LrPcmKernel>,
+}
+
+impl<'a> UksHessResponseOp<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        mol: &Molecule,
+        basis: &'a BasisSet,
+        p_alpha: &Matrix2D,
+        p_beta: &Matrix2D,
+        scf_opts: &ScfOptions,
+        xc: Option<XcFunctional>,
+        grid: Option<&MolecularGrid>,
+        engines: &ScfReusableEngines,
+        lr_kernel: Option<&'a LrPcmKernel>,
+    ) -> Result<Self, CalcError> {
+        let (c_hf, omega, lr_beta) = match xc {
+            None => (1.0, None, 0.0),
+            Some(func) => {
+                if let Some((alpha, beta, w)) = func.range_separated_params() {
+                    (alpha, Some(w), beta)
+                } else {
+                    (func.exact_exchange_fraction(), None, 0.0)
+                }
+            }
+        };
+        let need_exx = c_hf.abs() >= 1e-15 || (omega.is_some() && lr_beta.abs() >= 1e-15);
+        let tight_thresh = calchem_scf::fock_builder::resolve_tight_base(scf_opts.conv_density);
+        let k_scale = c_hf.abs().max(lr_beta.abs()).max(0.05);
+        let direct_k_thresh = (tight_thresh / k_scale).max(5e-10);
+
+        let rij = if scf_opts.density_fitting {
+            if let Some(ref existing) = engines.rij {
+                Some(Arc::clone(existing))
+            } else {
+                Some(Arc::new(RiJEngine::with_basis(
+                    mol,
+                    basis,
+                    scf_opts.use_gpu,
+                    scf_opts.jfit_basis,
+                )?))
+            }
+        } else {
+            None
+        };
+
+        let cosx = if need_exx && scf_opts.use_cosx {
+            if let Some(ref existing) = engines.cosx {
+                Some(Arc::clone(existing))
+            } else {
+                return Err(CalcError::UnsupportedMethod(
+                    "Open-shell COSX Hessian requested without initialized target CosxEngine".into(),
+                ));
+            }
+        } else {
+            None
+        };
+
+        let direct_fock = if !scf_opts.density_fitting || (need_exx && !scf_opts.use_cosx) {
+            Some(DirectFockEngine::new_with_gpu(
+                basis,
+                tight_thresh.min(direct_k_thresh),
+                scf_opts.use_gpu,
+            ))
+        } else {
+            None
+        };
+
+        let fxc = match xc {
+            Some(func) => {
+                let g = grid.ok_or_else(|| {
+                    CalcError::InvalidMolecule("UKS CPKS requires initialized MolecularGrid".into())
+                })?;
+                Some(UksFxcKernel::new_with_gpu(
+                    basis,
+                    g,
+                    func,
+                    p_alpha,
+                    p_beta,
+                    scf_opts.use_gpu,
+                ))
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            basis,
+            use_df: scf_opts.density_fitting,
+            use_cosx: scf_opts.use_cosx,
+            c_hf,
+            omega,
+            lr_beta,
+            tight_thresh,
+            direct_k_thresh,
+            rij,
+            cosx,
+            direct_fock,
+            fxc,
+            lr_kernel,
+        })
+    }
+
+    fn apply_batch(&self, da_list: &[Matrix2D], db_list: &[Matrix2D]) -> (Vec<Matrix2D>, Vec<Matrix2D>) {
+        let b_len = da_list.len();
+        let n = self.basis.n_ao;
+        let nn = n * n;
+        if b_len == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut out_a: Vec<Matrix2D> = (0..b_len).map(|_| Matrix2D::zeros(n, n)).collect();
+        let mut out_b: Vec<Matrix2D> = (0..b_len).map(|_| Matrix2D::zeros(n, n)).collect();
+        let d_tot_list: Vec<Matrix2D> = (0..b_len)
+            .map(|b| {
+                let mut data = vec![0.0f64; nn];
+                for i in 0..nn {
+                    data[i] = da_list[b].data[i] + db_list[b].data[i];
+                }
+                Matrix2D {
+                    rows: n,
+                    cols: n,
+                    data,
+                }
+            })
+            .collect();
+
+        let need_exx =
+            self.c_hf.abs() >= 1e-15 || (self.omega.is_some() && self.lr_beta.abs() >= 1e-15);
+
+        if self.use_df {
+            if let Some(ref rij) = self.rij {
+                let j_list = rij.build_coulomb_batch(self.basis, &d_tot_list);
+                for b in 0..b_len {
+                    for idx in 0..nn {
+                        let jv = j_list[b].data[idx];
+                        out_a[b].data[idx] += jv;
+                        out_b[b].data[idx] += jv;
+                    }
+                }
+            }
+            if need_exx {
+                if self.use_cosx {
+                    if let Some(ref cosx) = self.cosx {
+                        let mut refs: Vec<&[f64]> = Vec::with_capacity(2 * b_len);
+                        for m in da_list {
+                            refs.push(m.data.as_slice());
+                        }
+                        for m in db_list {
+                            refs.push(m.data.as_slice());
+                        }
+                        let is_anti = vec![false; 2 * b_len];
+                        let k_list = cosx.build_k_batch_general_rsh(
+                            &refs,
+                            &is_anti,
+                            self.c_hf,
+                            self.lr_beta,
+                            self.omega.unwrap_or(0.0),
+                            self.direct_k_thresh,
+                        );
+                        for b in 0..b_len {
+                            for idx in 0..nn {
+                                out_a[b].data[idx] -= k_list[b][idx];
+                                out_b[b].data[idx] -= k_list[b_len + b][idx];
+                            }
+                        }
+                    }
+                } else if let Some(ref df) = self.direct_fock {
+                    self.accum_exact_exchange_spin(df, da_list, db_list, &mut out_a, &mut out_b);
+                }
+            }
+        } else if let Some(ref df) = self.direct_fock {
+            let (j_list, _, _) = df.build_tddft_response_batch(
+                self.basis,
+                &d_tot_list,
+                &[],
+                true,
+                false,
+                None,
+                self.tight_thresh.min(self.direct_k_thresh),
+            );
+            for b in 0..b_len {
+                for idx in 0..nn {
+                    let jv = j_list[b].data[idx];
+                    out_a[b].data[idx] += jv;
+                    out_b[b].data[idx] += jv;
+                }
+            }
+            if need_exx {
+                self.accum_exact_exchange_spin(df, da_list, db_list, &mut out_a, &mut out_b);
+            }
+        }
+
+        if let Some(ref fxc) = self.fxc {
+            let pairs: Vec<(Matrix2D, Matrix2D)> = da_list
+                .iter()
+                .cloned()
+                .zip(db_list.iter().cloned())
+                .collect();
+            let vxc_list = fxc.contract_batch(&pairs);
+            for b in 0..b_len {
+                for idx in 0..nn {
+                    out_a[b].data[idx] += vxc_list[b].0.data[idx];
+                    out_b[b].data[idx] += vxc_list[b].1.data[idx];
+                }
+            }
+        }
+
+        if let Some(lr) = self.lr_kernel {
+            let vpcm_list = lr.contract_batch(&d_tot_list);
+            for b in 0..b_len {
+                for idx in 0..nn {
+                    let v = vpcm_list[b].data[idx];
+                    out_a[b].data[idx] += v;
+                    out_b[b].data[idx] += v;
+                }
+            }
+        }
+
+        (out_a, out_b)
+    }
+
+    fn accum_exact_exchange_spin(
+        &self,
+        df: &DirectFockEngine,
+        da_list: &[Matrix2D],
+        db_list: &[Matrix2D],
+        out_a: &mut [Matrix2D],
+        out_b: &mut [Matrix2D],
+    ) {
+        let b_len = da_list.len();
+        let nn = self.basis.n_ao * self.basis.n_ao;
+        let mut combined: Vec<Matrix2D> = Vec::with_capacity(2 * b_len);
+        combined.extend(da_list.iter().cloned());
+        combined.extend(db_list.iter().cloned());
+        if self.c_hf.abs() >= 1e-15 {
+            let (_, k_std, _) = df.build_tddft_response_batch(
+                self.basis,
+                &combined,
+                &[],
+                false,
+                true,
+                None,
+                self.tight_thresh / self.c_hf.abs().max(0.05),
+            );
+            let s = -self.c_hf;
+            for b in 0..b_len {
+                for idx in 0..nn {
+                    out_a[b].data[idx] += s * k_std[b].data[idx];
+                    out_b[b].data[idx] += s * k_std[b_len + b].data[idx];
+                }
+            }
+        }
+        if let Some(om) = self.omega {
+            if self.lr_beta.abs() >= 1e-15 {
+                let (_, k_lr, _) = df.build_tddft_response_batch(
+                    self.basis,
+                    &combined,
+                    &[],
+                    false,
+                    true,
+                    Some(om),
+                    self.tight_thresh / self.lr_beta.abs().max(0.05),
+                );
+                let s = -self.lr_beta;
+                for b in 0..b_len {
+                    for idx in 0..nn {
+                        out_a[b].data[idx] += s * k_lr[b].data[idx];
+                        out_b[b].data[idx] += s * k_lr[b_len + b].data[idx];
+                    }
+                }
+            }
+        }
+    }
+
+    fn non_engine_telemetry(&self) -> (usize, usize) {
+        let mut k = 0usize;
+        let mut fb = 0usize;
+        if let Some(ref df) = self.direct_fock {
+            let (dk, dfb) = df.gpu_telemetry();
+            k += dk;
+            fb += dfb;
+        }
+        if let Some(ref fxc) = self.fxc {
+            k += fxc.gpu_kernel_invocations();
+            fb += fxc.gpu_fallback_invocations();
+        }
+        (k, fb)
+    }
+}
+
+/// Solves all $3N$ open-shell (UHF/UKS) CPKS linear systems in joint $(\alpha\text{-}ov \oplus \beta\text{-}ov)$ space.
+pub(crate) fn solve_unrestricted_cpks(input: UksCpksInput<'_>) -> Result<UksCpksResult, CalcError> {
+    let wf = input.wf;
+    let mol = input.mol;
+    let basis = input.basis;
+    let n_atoms = mol.atoms.len();
+    let dim = 3 * n_atoms;
+    let n_ao = basis.n_ao;
+    let n_mo = wf.n_mo();
+    let stride = wf.mo_row_stride().ok_or_else(|| {
+        CalcError::InvalidMolecule("UHF/UKS wavefunction MO buffer has inconsistent stride".into())
+    })?;
+
+    let n_alpha = wf.n_alpha;
+    let n_beta = wf.n_beta;
+    if n_mo < n_alpha || n_mo < n_beta {
+        return Err(CalcError::UnsupportedMethod(
+            "Open-shell CPKS requires n_mo >= max(n_alpha, n_beta)".into(),
+        ));
+    }
+    let n_virt_a = n_mo - n_alpha;
+    let n_virt_b = n_mo - n_beta;
+    if input.ds.len() != dim || input.fa_skel.len() != dim || input.fb_skel.len() != dim {
+        return Err(CalcError::InvalidMolecule(format!(
+            "UKS CPKS derivative slice mismatch: expected {dim}, got ds={}, fa={}, fb={}",
+            input.ds.len(),
+            input.fa_skel.len(),
+            input.fb_skel.len()
+        )));
+    }
+
+    let extract_mo = |coeffs: &[f64], n_occ: usize, n_virt: usize| -> (Vec<f64>, Vec<f64>) {
+        let mut c_occ = vec![0.0f64; n_ao * n_occ];
+        let mut c_virt = vec![0.0f64; n_ao * n_virt];
+        for mu in 0..n_ao {
+            let src = &coeffs[mu * stride..(mu + 1) * stride];
+            if n_occ > 0 {
+                c_occ[mu * n_occ..(mu + 1) * n_occ].copy_from_slice(&src[..n_occ]);
+            }
+            if n_virt > 0 {
+                c_virt[mu * n_virt..(mu + 1) * n_virt]
+                    .copy_from_slice(&src[n_occ..n_occ + n_virt]);
+            }
+        }
+        (c_occ, c_virt)
+    };
+    let (c_occ_a, c_virt_a) = extract_mo(&wf.mo_coefficients_alpha, n_alpha, n_virt_a);
+    let (c_occ_b, c_virt_b) = extract_mo(&wf.mo_coefficients_beta, n_beta, n_virt_b);
+    let eps_occ_a = &wf.mo_energies_alpha[..n_alpha];
+    let eps_virt_a = &wf.mo_energies_alpha[n_alpha..n_mo];
+    let eps_occ_b = &wf.mo_energies_beta[..n_beta];
+    let eps_virt_b = &wf.mo_energies_beta[n_beta..n_mo];
+
+    let p_alpha = Matrix2D {
+        rows: n_ao,
+        cols: n_ao,
+        data: wf.density_alpha.clone(),
+    };
+    let p_beta = Matrix2D {
+        rows: n_ao,
+        cols: n_ao,
+        data: wf.density_beta.clone(),
+    };
+
+    let proj_oo = |mats: &[Matrix2D], c_occ: &[f64], n_occ: usize| -> Vec<Vec<f64>> {
+        if n_occ == 0 {
+            return vec![Vec::new(); mats.len()];
+        }
+        mats.par_iter()
+            .map(|m| {
+                let mc = gemm_nn(n_ao, n_occ, n_ao, &m.data, c_occ);
+                gemm_tn(n_ao, n_occ, n_occ, c_occ, &mc)
+            })
+            .collect()
+    };
+    let s_oo_a = proj_oo(&input.ds, &c_occ_a, n_alpha);
+    let s_oo_b = proj_oo(&input.ds, &c_occ_b, n_beta);
+    let f_oo_a = proj_oo(&input.fa_skel, &c_occ_a, n_alpha);
+    let f_oo_b = proj_oo(&input.fb_skel, &c_occ_b, n_beta);
+
+    let proj_q = |ds: &[Matrix2D],
+                  f_skel: &[Matrix2D],
+                  c_occ: &[f64],
+                  c_virt: &[f64],
+                  eps_occ: &[f64],
+                  n_occ: usize,
+                  n_virt: usize|
+     -> Vec<Vec<f64>> {
+        if n_occ == 0 || n_virt == 0 {
+            return vec![Vec::new(); dim];
+        }
+        (0..dim)
+            .into_par_iter()
+            .map(|x| {
+                let s_cv = gemm_nn(n_ao, n_virt, n_ao, &ds[x].data, c_virt);
+                let s_ov = gemm_tn(n_ao, n_occ, n_virt, c_occ, &s_cv);
+                let f_cv = gemm_nn(n_ao, n_virt, n_ao, &f_skel[x].data, c_virt);
+                let mut q = gemm_tn(n_ao, n_occ, n_virt, c_occ, &f_cv);
+                for i in 0..n_occ {
+                    let ei = eps_occ[i];
+                    let off = i * n_virt;
+                    for a in 0..n_virt {
+                        q[off + a] -= ei * s_ov[off + a];
+                    }
+                }
+                q
+            })
+            .collect()
+    };
+    let mut qa_rhs = proj_q(&input.ds, &input.fa_skel, &c_occ_a, &c_virt_a, eps_occ_a, n_alpha, n_virt_a);
+    let mut qb_rhs = proj_q(&input.ds, &input.fb_skel, &c_occ_b, &c_virt_b, eps_occ_b, n_beta, n_virt_b);
+
+    drop(input.ds);
+    drop(input.fa_skel);
+    drop(input.fb_skel);
+
+    let op = UksHessResponseOp::build(
+        mol,
+        basis,
+        &p_alpha,
+        &p_beta,
+        input.scf_opts,
+        input.xc,
+        input.grid,
+        input.engines,
+        input.lr_kernel,
+    )?;
+
+    let bytes_per_mat = (2 * n_ao * n_ao * 8).max(8);
+    let chunk_size = if n_ao <= 500 {
+        (168 * 1024 * 1024 / bytes_per_mat).clamp(2, 56)
+    } else {
+        (96 * 1024 * 1024 / bytes_per_mat).clamp(2, 24)
+    };
+
+    // Evaluate H_sigma[P_ovl,alpha^(x), P_ovl,beta^(x)] where P_ovl,sigma^(x) = -C_{o,sigma} S_{oo,sigma}^(x) C_{o,sigma}^T.
+    let mut hp_ovl_oo_a: Vec<Vec<f64>> = vec![vec![0.0f64; n_alpha * n_alpha]; dim];
+    let mut hp_ovl_oo_b: Vec<Vec<f64>> = vec![vec![0.0f64; n_beta * n_beta]; dim];
+    if (n_alpha > 0 || n_beta > 0) && dim > 0 {
+        let make_p_ovl = |c_occ: &[f64], s_oo: &[f64], n_occ: usize| -> Matrix2D {
+            if n_occ == 0 {
+                return Matrix2D::zeros(n_ao, n_ao);
+            }
+            let mut tmp = gemm_nn(n_ao, n_occ, n_occ, c_occ, s_oo);
+            for v in &mut tmp {
+                *v *= -1.0;
+            }
+            let mut mat = gemm_nt(n_ao, n_occ, n_ao, &tmp, c_occ);
+            for r in 0..n_ao {
+                for c in (r + 1)..n_ao {
+                    let sym = 0.5 * (mat[r * n_ao + c] + mat[c * n_ao + r]);
+                    mat[r * n_ao + c] = sym;
+                    mat[c * n_ao + r] = sym;
+                }
+            }
+            Matrix2D {
+                rows: n_ao,
+                cols: n_ao,
+                data: mat,
+            }
+        };
+        for start in (0..dim).step_by(chunk_size) {
+            let end = (start + chunk_size).min(dim);
+            let pa_chunk: Vec<Matrix2D> = (start..end)
+                .into_par_iter()
+                .map(|x| make_p_ovl(&c_occ_a, &s_oo_a[x], n_alpha))
+                .collect();
+            let pb_chunk: Vec<Matrix2D> = (start..end)
+                .into_par_iter()
+                .map(|x| make_p_ovl(&c_occ_b, &s_oo_b[x], n_beta))
+                .collect();
+            let (ha_chunk, hb_chunk) = op.apply_batch(&pa_chunk, &pb_chunk);
+
+            if n_alpha > 0 {
+                let oo_a = proj_oo(&ha_chunk, &c_occ_a, n_alpha);
+                for (loc, x) in (start..end).enumerate() {
+                    hp_ovl_oo_a[x] = oo_a[loc].clone();
+                }
+                if n_virt_a > 0 {
+                    let ov_a: Vec<Vec<f64>> = ha_chunk
+                        .par_iter()
+                        .map(|hp| {
+                            let hpcv = gemm_nn(n_ao, n_virt_a, n_ao, &hp.data, &c_virt_a);
+                            gemm_tn(n_ao, n_alpha, n_virt_a, &c_occ_a, &hpcv)
+                        })
+                        .collect();
+                    for (loc, x) in (start..end).enumerate() {
+                        for (dst, &src) in qa_rhs[x].iter_mut().zip(ov_a[loc].iter()) {
+                            *dst += src;
+                        }
+                    }
+                }
+            }
+            if n_beta > 0 {
+                let oo_b = proj_oo(&hb_chunk, &c_occ_b, n_beta);
+                for (loc, x) in (start..end).enumerate() {
+                    hp_ovl_oo_b[x] = oo_b[loc].clone();
+                }
+                if n_virt_b > 0 {
+                    let ov_b: Vec<Vec<f64>> = hb_chunk
+                        .par_iter()
+                        .map(|hp| {
+                            let hpcv = gemm_nn(n_ao, n_virt_b, n_ao, &hp.data, &c_virt_b);
+                            gemm_tn(n_ao, n_beta, n_virt_b, &c_occ_b, &hpcv)
+                        })
+                        .collect();
+                    for (loc, x) in (start..end).enumerate() {
+                        for (dst, &src) in qb_rhs[x].iter_mut().zip(ov_b[loc].iter()) {
+                            *dst += src;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Overlap-only Hessian block summed over alpha + beta spins.
+    let mut hess_cpks_and_overlap = Matrix2D::zeros(dim, dim);
+    let spin_ovl_hess = |x: usize,
+                         y: usize,
+                         s_oo: &[Vec<f64>],
+                         f_oo: &[Vec<f64>],
+                         hp_oo: &[Vec<f64>],
+                         eps_occ: &[f64],
+                         n_occ: usize|
+     -> f64 {
+        if n_occ == 0 {
+            return 0.0;
+        }
+        let tr_sy_fx = dot_slice(&s_oo[y], &f_oo[x]);
+        let tr_sx_fy = dot_slice(&s_oo[x], &f_oo[y]);
+        let tr_sx_hpovly = dot_slice(&s_oo[x], &hp_oo[y]);
+        let tr_sy_hpovlx = dot_slice(&s_oo[y], &hp_oo[x]);
+        let mut eps_sum = 0.0f64;
+        for i in 0..n_occ {
+            let ei = eps_occ[i];
+            let off = i * n_occ;
+            for j in 0..n_occ {
+                eps_sum += (ei + eps_occ[j]) * s_oo[x][off + j] * s_oo[y][off + j];
+            }
+        }
+        -tr_sy_fx - tr_sx_fy - 0.5 * (tr_sx_hpovly + tr_sy_hpovlx) + eps_sum
+    };
+    for x in 0..dim {
+        for y in x..dim {
+            let val = spin_ovl_hess(x, y, &s_oo_a, &f_oo_a, &hp_ovl_oo_a, eps_occ_a, n_alpha)
+                + spin_ovl_hess(x, y, &s_oo_b, &f_oo_b, &hp_ovl_oo_b, eps_occ_b, n_beta);
+            hess_cpks_and_overlap.set(x, y, val);
+            hess_cpks_and_overlap.set(y, x, val);
+        }
+    }
+    drop(f_oo_a);
+    drop(f_oo_b);
+    drop(hp_ovl_oo_a);
+    drop(hp_ovl_oo_b);
+
+    let n_ov_a = n_alpha * n_virt_a;
+    let n_ov_b = n_beta * n_virt_b;
+    let n_tot = n_ov_a + n_ov_b;
+
+    let mut q_joint: Vec<Vec<f64>> = vec![vec![0.0f64; n_tot]; dim];
+    for x in 0..dim {
+        if n_ov_a > 0 {
+            q_joint[x][..n_ov_a].copy_from_slice(&qa_rhs[x]);
+        }
+        if n_ov_b > 0 {
+            q_joint[x][n_ov_a..n_tot].copy_from_slice(&qb_rhs[x]);
+        }
+    }
+    let mut u_vecs: Vec<Vec<f64>> = vec![vec![0.0f64; n_tot]; dim];
+    let mut iters_used = 0usize;
+    let mut final_max_r_inf = 0.0f64;
+
+    if n_tot > 0 && dim > 0 {
+        let mut delta_eps = vec![0.0f64; n_tot];
+        let mut inv_diag = vec![0.0f64; n_tot];
+        for i in 0..n_alpha {
+            let ei = eps_occ_a[i];
+            let off = i * n_virt_a;
+            for a in 0..n_virt_a {
+                let de = eps_virt_a[a] - ei;
+                delta_eps[off + a] = de;
+                inv_diag[off + a] = if de.abs() < 1e-8 { 0.0 } else { 1.0 / de };
+            }
+        }
+        for i in 0..n_beta {
+            let ei = eps_occ_b[i];
+            let off = n_ov_a + i * n_virt_b;
+            for a in 0..n_virt_b {
+                let de = eps_virt_b[a] - ei;
+                delta_eps[off + a] = de;
+                inv_diag[off + a] = if de.abs() < 1e-8 { 0.0 } else { 1.0 / de };
+            }
+        }
+
+        let inf_norm = |v: &[f64]| -> f64 { v.iter().fold(0.0f64, |m, &x| m.max(x.abs())) };
+        let build_d_sym = |u_slice: &[f64], c_occ: &[f64], c_virt: &[f64], n_occ: usize, n_virt: usize| -> Matrix2D {
+            if n_occ == 0 || n_virt == 0 {
+                return Matrix2D::zeros(n_ao, n_ao);
+            }
+            let co_u = gemm_nn(n_ao, n_virt, n_occ, c_occ, u_slice);
+            let mut asym = gemm_nt(n_ao, n_virt, n_ao, &co_u, c_virt);
+            for mu in 0..n_ao {
+                for nu in (mu + 1)..n_ao {
+                    let s = 0.5 * (asym[mu * n_ao + nu] + asym[nu * n_ao + mu]);
+                    asym[mu * n_ao + nu] = s;
+                    asym[nu * n_ao + mu] = s;
+                }
+            }
+            Matrix2D {
+                rows: n_ao,
+                cols: n_ao,
+                data: asym,
+            }
+        };
+
+        let apply_ov = |resp_op: &UksHessResponseOp<'_>, cols: &[usize], vecs: &[Vec<f64>]| -> Vec<Vec<f64>> {
+            let mut out = Vec::with_capacity(cols.len());
+            for act_chunk in cols.chunks(chunk_size) {
+                let da_chunk: Vec<Matrix2D> = act_chunk
+                    .par_iter()
+                    .map(|&col| build_d_sym(&vecs[col][..n_ov_a], &c_occ_a, &c_virt_a, n_alpha, n_virt_a))
+                    .collect();
+                let db_chunk: Vec<Matrix2D> = act_chunk
+                    .par_iter()
+                    .map(|&col| build_d_sym(&vecs[col][n_ov_a..n_tot], &c_occ_b, &c_virt_b, n_beta, n_virt_b))
+                    .collect();
+                let (ha_chunk, hb_chunk) = resp_op.apply_batch(&da_chunk, &db_chunk);
+                let mut ap_chunk: Vec<Vec<f64>> = act_chunk
+                    .par_iter()
+                    .zip(ha_chunk.par_iter().zip(hb_chunk.par_iter()))
+                    .map(|(&col, (ha, hb))| {
+                        let v = &vecs[col];
+                        let mut ap = vec![0.0f64; n_tot];
+                        if n_ov_a > 0 {
+                            let hcv = gemm_nn(n_ao, n_virt_a, n_ao, &ha.data, &c_virt_a);
+                            let ov = gemm_tn(n_ao, n_alpha, n_virt_a, &c_occ_a, &hcv);
+                            for idx in 0..n_ov_a {
+                                ap[idx] = delta_eps[idx] * v[idx] + 2.0 * ov[idx];
+                            }
+                        }
+                        if n_ov_b > 0 {
+                            let hcv = gemm_nn(n_ao, n_virt_b, n_ao, &hb.data, &c_virt_b);
+                            let ov = gemm_tn(n_ao, n_beta, n_virt_b, &c_occ_b, &hcv);
+                            for idx in 0..n_ov_b {
+                                let g = n_ov_a + idx;
+                                ap[g] = delta_eps[g] * v[g] + 2.0 * ov[idx];
+                            }
+                        }
+                        ap
+                    })
+                    .collect();
+                out.append(&mut ap_chunk);
+            }
+            out
+        };
+
+        let mut r_vecs: Vec<Vec<f64>> = q_joint
+            .iter()
+            .map(|q| q.iter().map(|&v| -v).collect())
+            .collect();
+        let mut z_vecs: Vec<Vec<f64>> = r_vecs
+            .par_iter()
+            .map(|r| r.iter().zip(&inv_diag).map(|(&rv, &id)| rv * id).collect())
+            .collect();
+        let mut p_vecs = z_vecs.clone();
+        let mut rz_old: Vec<f64> = r_vecs
+            .par_iter()
+            .zip(&z_vecs)
+            .map(|(r, z)| dot_slice(r, z))
+            .collect();
+        let mut r_inf: Vec<f64> = r_vecs.par_iter().map(|r| inf_norm(r)).collect();
+        let mut best_r_inf = r_inf.clone();
+        let mut best_u = u_vecs.clone();
+        let mut plateau = vec![0usize; dim];
+        let mut active: Vec<usize> = (0..dim).filter(|&x| r_inf[x] > input.tol).collect();
+        let plateau_tol = input.tol.max(if input.scf_opts.use_gpu { 1e-7 } else { 1e-8 });
+
+        for iter in 1..=input.max_iter {
+            if active.is_empty() {
+                break;
+            }
+            iters_used = iter;
+            let ap_all = apply_ov(&op, &active, &p_vecs);
+            for (&col, ap) in active.iter().zip(&ap_all) {
+                let p_ap = dot_slice(&p_vecs[col], ap);
+                if !p_ap.is_finite() || p_ap.abs() < 1e-30 {
+                    plateau[col] = 999;
+                    continue;
+                }
+                let alpha = rz_old[col] / p_ap;
+                if !alpha.is_finite() {
+                    plateau[col] = 999;
+                    continue;
+                }
+                for idx in 0..n_tot {
+                    u_vecs[col][idx] += alpha * p_vecs[col][idx];
+                    r_vecs[col][idx] -= alpha * ap[idx];
+                    z_vecs[col][idx] = inv_diag[idx] * r_vecs[col][idx];
+                }
+                let cur_inf = inf_norm(&r_vecs[col]);
+                r_inf[col] = cur_inf;
+                if cur_inf < best_r_inf[col] * (1.0 - 1e-4) {
+                    best_r_inf[col] = cur_inf;
+                    best_u[col].copy_from_slice(&u_vecs[col]);
+                    plateau[col] = 0;
+                } else if cur_inf < best_r_inf[col] {
+                    best_r_inf[col] = cur_inf;
+                    best_u[col].copy_from_slice(&u_vecs[col]);
+                    plateau[col] += 1;
+                } else {
+                    plateau[col] += 1;
+                }
+                let rz_new = dot_slice(&r_vecs[col], &z_vecs[col]);
+                let beta = if rz_old[col].abs() > 1e-30 {
+                    rz_new / rz_old[col]
+                } else {
+                    0.0
+                };
+                rz_old[col] = rz_new;
+                for idx in 0..n_tot {
+                    p_vecs[col][idx] = z_vecs[col][idx] + beta * p_vecs[col][idx];
+                }
+            }
+            let mut next_active = Vec::with_capacity(active.len());
+            for &col in &active {
+                if r_inf[col] <= input.tol {
+                    continue;
+                }
+                if input.scf_opts.use_gpu
+                    && ((best_r_inf[col] <= 1e-8 && plateau[col] >= 2)
+                        || (best_r_inf[col] <= plateau_tol && plateau[col] >= 4))
+                {
+                    u_vecs[col].copy_from_slice(&best_u[col]);
+                    r_inf[col] = best_r_inf[col];
+                    continue;
+                }
+                if plateau[col] >= 999 && best_r_inf[col] <= 1e-7 {
+                    u_vecs[col].copy_from_slice(&best_u[col]);
+                    r_inf[col] = best_r_inf[col];
+                    continue;
+                }
+                next_active.push(col);
+            }
+            active = next_active;
+        }
+
+        final_max_r_inf = r_inf.iter().copied().fold(0.0f64, f64::max);
+        let hard_fail_tol = input.tol.max(1e-6);
+        if !final_max_r_inf.is_finite() || final_max_r_inf > hard_fail_tol {
+            return Err(CalcError::NotConverged {
+                iterations: iters_used,
+                delta_e: final_max_r_inf,
+                rms_d: final_max_r_inf,
+            });
+        }
+
+        // Accumulate +2 * sum_sigma dot(Q_sigma^{(x)}, U_sigma^{(y)}) and symmetrize.
+        for x in 0..dim {
+            for y in x..dim {
+                let c_xy = 2.0 * dot_slice(&q_joint[x], &u_vecs[y]);
+                let c_yx = 2.0 * dot_slice(&q_joint[y], &u_vecs[x]);
+                let avg = 0.5 * (c_xy + c_yx);
+                let prev = hess_cpks_and_overlap.get(x, y);
+                hess_cpks_and_overlap.set(x, y, prev + avg);
+                hess_cpks_and_overlap.set(y, x, prev + avg);
+            }
+        }
+    }
+
+    let ua_vecs: Vec<Vec<f64>> = u_vecs.iter().map(|u| u[..n_ov_a].to_vec()).collect();
+    let ub_vecs: Vec<Vec<f64>> = u_vecs.iter().map(|u| u[n_ov_a..n_tot].to_vec()).collect();
+    let (gpu_kernel_invocations, gpu_fallback_invocations) = op.non_engine_telemetry();
+
+    Ok(UksCpksResult {
+        n_alpha,
+        n_beta,
+        n_virt_alpha: n_virt_a,
+        n_virt_beta: n_virt_b,
+        c_occ_a,
+        c_virt_a,
+        c_occ_b,
+        c_virt_b,
+        ua_vecs,
+        ub_vecs,
+        s_oo_a,
+        s_oo_b,
         hess_cpks_and_overlap,
         iterations: iters_used,
         max_residual_inf: final_max_r_inf,

@@ -141,6 +141,15 @@ pub struct OptOptions {
     /// (defaults to `Equilibrium`, matching Gaussian `td opt scrf`).
     #[serde(default = "default_solv_response_mode")]
     pub solv_response_mode: calchem_solv::SolvationResponseMode,
+    /// Enable closed-shell RI-MP2 correlation energy & analytic gradient (for `rmp2` / `scs-mp2`).
+    #[serde(default)]
+    pub mp2_corr: bool,
+    /// Use Grimme SCS-MP2 spin-component scaling (`c_OS = 6/5`, `c_SS = 1/3`) when `mp2_corr` is true.
+    #[serde(default)]
+    pub scs_mp2: bool,
+    /// Include core orbitals in the MP2 / double-hybrid correlation space (`false` = Frozen-Core).
+    #[serde(default)]
+    pub full_core: bool,
 }
 
 fn default_use_dlc() -> bool {
@@ -190,6 +199,9 @@ impl Default for OptOptions {
             td_nstates: default_td_nstates(),
             td_conv_tol: default_td_conv_tol(),
             solv_response_mode: default_solv_response_mode(),
+            mp2_corr: false,
+            scs_mp2: false,
+            full_core: false,
         }
     }
 }
@@ -1259,6 +1271,49 @@ impl TrialPoint {
             Some(g) => g.energy(),
             None => solvent_total_energy(mol, &basis, opts)?,
         };
+        let is_dh = matches!(opts.reference, Reference::Rks(f) if f.is_double_hybrid());
+        let mut extra_k = 0usize;
+        let mut extra_fb = 0usize;
+        if (opts.mp2_corr || is_dh) && opts.solvent.is_none() {
+            if let Some(GasPoint::Restricted(wfn, xc_grid, _)) = &gas {
+                let stride = wfn.mo_row_stride().unwrap_or(wfn.n_ao);
+                let mut c_mat = Matrix2D::zeros(wfn.n_ao, wfn.n_mo);
+                for mu in 0..wfn.n_ao {
+                    for i in 0..wfn.n_mo {
+                        c_mat.set(mu, i, wfn.mo_coefficients[mu * stride + i]);
+                    }
+                }
+                let n_occ = wfn.mo_occupations.iter().filter(|&&occ| occ > 0.5).count();
+                let mp2_res = calchem_scf::ri_rmp2(
+                    mol,
+                    &basis,
+                    &c_mat,
+                    &wfn.mo_energies,
+                    n_occ,
+                    !opts.full_core,
+                    opts.scf_options.use_gpu,
+                )?;
+                let pt2_frac = xc_grid.as_ref().map_or(1.0, |(f, _)| {
+                    if f.is_double_hybrid() {
+                        f.pt2_correlation_fraction()
+                    } else {
+                        1.0
+                    }
+                });
+                let e_pt2 = if opts.mp2_corr && opts.scs_mp2 {
+                    mp2_res.e_scs_mp2
+                } else {
+                    pt2_frac * mp2_res.e_mp2
+                };
+                energy += e_pt2;
+                extra_k += mp2_res.gpu_kernel_invocations;
+                extra_fb += mp2_res.gpu_fallback_invocations;
+            } else {
+                return Err(CalcError::UnsupportedMethod(
+                    "MP2 and double-hybrid optimization currently require closed-shell RHF/RKS references".into(),
+                ));
+            }
+        }
         if opts.dispersion.is_some() || opts.gcp { energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?; }
         Ok(Self {
             basis,
@@ -1271,8 +1326,8 @@ impl TrialPoint {
             root_overlap: None,
             energy,
             scf_summary,
-            td_gpu_kernels: 0,
-            td_gpu_fallbacks: 0,
+            td_gpu_kernels: extra_k,
+            td_gpu_fallbacks: extra_fb,
         })
     }
 
@@ -1494,7 +1549,54 @@ impl TrialPoint {
 
         if let Some(gas) = self.gas {
             let guess = Some(gas.mo_guess());
-            let g_res = gas.gradient_with_telemetry(mol, &self.basis, opts.scf_options.use_gpu)?;
+            let mut g_res = gas.gradient_with_telemetry(mol, &self.basis, opts.scf_options.use_gpu)?;
+            let is_dh = matches!(opts.reference, Reference::Rks(f) if f.is_double_hybrid());
+            if (opts.mp2_corr || is_dh) && opts.solvent.is_none() {
+                if let GasPoint::Restricted(wfn, xc_grid, _) = &gas {
+                    let n_occ = wfn.mo_occupations.iter().filter(|&&occ| occ > 0.5).count();
+                    let n_core = if opts.full_core {
+                        0
+                    } else {
+                        calchem_scf::default_frozen_core_orbitals(mol, &self.basis)
+                            .min(n_occ.saturating_sub(1))
+                    };
+                    let ref_xc = xc_grid.as_ref().and_then(|(f, _)| {
+                        if f.is_double_hybrid() { Some(*f) } else { None }
+                    });
+                    let grid_ref = xc_grid.as_ref().map(|(_, g)| g);
+                    let (c_pt2, c_os, c_ss) = if let Some(f) = ref_xc {
+                        (f.pt2_correlation_fraction(), 1.0, 1.0)
+                    } else if opts.scs_mp2 {
+                        (1.0, 6.0 / 5.0, 1.0 / 3.0)
+                    } else {
+                        (1.0, 1.0, 1.0)
+                    };
+                    let mp2_params = calchem_grad::RiMp2GradParams {
+                        c_pt2,
+                        c_os,
+                        c_ss,
+                        n_core,
+                        use_gpu: opts.scf_options.use_gpu,
+                        ref_xc,
+                    };
+                    let mp2_g = calchem_grad::ri_mp2_gradient_closed_shell(
+                        mol,
+                        &self.basis,
+                        wfn,
+                        &opts.scf_options,
+                        grid_ref,
+                        &g_res.gradient,
+                        mp2_params,
+                    )?;
+                    g_res.gpu_kernel_invocations += mp2_g.gpu_kernel_invocations;
+                    g_res.gpu_fallback_invocations += mp2_g.gpu_fallback_invocations;
+                    g_res.gradient = mp2_g.gradient;
+                } else {
+                    return Err(CalcError::UnsupportedMethod(
+                        "MP2 and double-hybrid analytic gradients currently require closed-shell RHF/RKS references".into(),
+                    ));
+                }
+            }
             let mut g = g_res.gradient;
             if opts.dispersion.is_some() || opts.gcp { empirical_correction(opts)?.add_gradient(&mol.atoms, mol.charge as f64, &mut g)?; }
             Ok((

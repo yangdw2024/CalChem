@@ -1,11 +1,13 @@
 pub mod derivatives;
 pub mod hessian_derivs;
+pub mod mp2_grad;
 pub mod tddft_grad;
 
 pub use hessian_derivs::{
-    dipole_deriv_explicit, eri_4c_skeleton_and_hessian, nuclear_repulsion_hessian,
-    one_electron_hessian_and_skeleton, OneElectronHessianResult,
+    dipole_deriv_explicit, eri_4c_skeleton_and_hessian, eri_4c_skeleton_and_hessian_uhf,
+    nuclear_repulsion_hessian, one_electron_hessian_and_skeleton, OneElectronHessianResult,
 };
+pub use mp2_grad::{ri_mp2_gradient_closed_shell, RiMp2GradParams};
 pub use tddft_grad::{
     compute_clr_pcm_correction, tddft_excited_gradient, tddft_relaxed_density,
     uks_tddft_excited_gradient, uks_tddft_relaxed_density, ClrPcmResult, TddftGradOptions,
@@ -170,7 +172,7 @@ pub fn energy_weighted_density_with_occupations(
 }
 
 /// `W = sum_i eps_i C_{mu i} C_{nu i}` over the first `n_occ` columns, scaled by `occ`.
-fn energy_weighted_density(c: &[f64], eps: &[f64], n: usize, n_occ: usize, occ: f64) -> Matrix2D {
+pub fn energy_weighted_density(c: &[f64], eps: &[f64], n: usize, n_occ: usize, occ: f64) -> Matrix2D {
     energy_weighted_density_with_occupations(c, eps, &[], n, n_occ, occ)
 }
 

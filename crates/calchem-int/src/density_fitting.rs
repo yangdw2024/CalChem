@@ -4713,6 +4713,282 @@ impl RiJEngine {
     }
 }
 
+/// Contracts a general symmetric Cartesian auxiliary matrix `gamma_pq` (shape `n_aux * n_aux`)
+/// against 2-center Coulomb metric nuclear derivatives:
+/// `G_A[axis] = -0.5 * sum_{P,Q} gamma_pq[P * n_aux + Q] * d(P|Q)/dR_{A,axis}`.
+pub fn contract_2c_metric_gradient_matrix(
+    aux: &AuxiliaryBasisSet,
+    n_atoms: usize,
+    gamma_pq: &[f64],
+) -> Vec<[f64; 3]> {
+    let n_aux = aux.n_aux;
+    assert_eq!(gamma_pq.len(), n_aux * n_aux);
+    let n_shells = aux.shells.len();
+    (0..n_shells)
+        .into_par_iter()
+        .fold(
+            || vec![[0.0f64; 3]; n_atoms],
+            |mut local_grad, p_idx| {
+                let p_shell = &aux.shells[p_idx];
+                let p_off = p_shell.ao_offset;
+                let p_comps = p_shell.components();
+                let max_p = p_shell.shell_type.angular_momentum() as usize + 1;
+                for q_idx in 0..p_idx {
+                    let q_shell = &aux.shells[q_idx];
+                    if p_shell.atom_index == q_shell.atom_index {
+                        continue;
+                    }
+                    let q_off = q_shell.ao_offset;
+                    let q_comps = q_shell.components();
+                    let max_q = q_shell.shell_type.angular_momentum() as usize + 1;
+                    // Quick block screen
+                    let mut max_g = 0.0f64;
+                    for p_fn in 0..p_comps.len() {
+                        let row = (p_off + p_fn) * n_aux + q_off;
+                        for q_fn in 0..q_comps.len() {
+                            let v = gamma_pq[row + q_fn].abs();
+                            if v > max_g {
+                                max_g = v;
+                            }
+                        }
+                    }
+                    if max_g < 1e-18 {
+                        continue;
+                    }
+                    for (p_prim, &gamma_p) in p_shell.exponents.iter().enumerate() {
+                        let cp_raw = p_shell.coeffs[p_prim];
+                        for (q_prim, &gamma_q) in q_shell.exponents.iter().enumerate() {
+                            let cq_raw = q_shell.coeffs[q_prim];
+                            let mut data = Eri2CenterData::new(
+                                gamma_p,
+                                p_shell.center,
+                                gamma_q,
+                                q_shell.center,
+                                max_p,
+                                max_q,
+                            );
+                            for (p_fn, &p_lmn) in p_comps.iter().enumerate() {
+                                let cp = cp_raw * primitive_norm(gamma_p, p_lmn);
+                                let row = (p_off + p_fn) * n_aux + q_off;
+                                for (q_fn, &q_lmn) in q_comps.iter().enumerate() {
+                                    // Off-diagonal (P,Q) + (Q,P) cancels the 0.5 factor in -0.5 * gamma * dV.
+                                    let g_val = 0.5
+                                        * (gamma_pq[row + q_fn]
+                                            + gamma_pq[(q_off + q_fn) * n_aux + p_off + p_fn]);
+                                    let w_2c = -g_val * cp * cq_raw * primitive_norm(gamma_q, q_lmn);
+                                    if w_2c.abs() < 1e-18 {
+                                        continue;
+                                    }
+                                    for axis in 0..3 {
+                                        let mut p_plus = p_lmn;
+                                        p_plus[axis] += 1;
+                                        let mut dp = 2.0 * gamma_p * data.vrr(p_plus, q_lmn, 0);
+                                        if p_lmn[axis] > 0 {
+                                            let mut p_minus = p_lmn;
+                                            p_minus[axis] -= 1;
+                                            dp -= (p_lmn[axis] as f64) * data.vrr(p_minus, q_lmn, 0);
+                                        }
+                                        // Translational invariance: d/dQ = -d/dP
+                                        local_grad[p_shell.atom_index][axis] += w_2c * dp;
+                                        local_grad[q_shell.atom_index][axis] -= w_2c * dp;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                local_grad
+            },
+        )
+        .reduce(
+            || vec![[0.0f64; 3]; n_atoms],
+            |mut a, b| {
+                for i in 0..n_atoms {
+                    a[i][0] += b[i][0];
+                    a[i][1] += b[i][1];
+                    a[i][2] += b[i][2];
+                }
+                a
+            },
+        )
+}
+
+/// Contracts a Cartesian 3-center density tensor `c_p_mn[P * n_ao^2 + mu * n_ao + nu]`
+/// (for non-separable RI-MP2 / double-hybrid gradients) against 3-center Coulomb derivatives:
+/// `G_A[axis] = sum_{P,mu,nu} c_p_mn[P,mu,nu] * d(P|mu nu)/dR_{A,axis}`.
+pub fn contract_3c_gradient_dense(
+    primary: &BasisSet,
+    aux: &AuxiliaryBasisSet,
+    n_atoms: usize,
+    c_p_mn: &[f64],
+    screen_thresh: f64,
+) -> Vec<[f64; 3]> {
+    let n_ao = primary.n_ao;
+    let n_aux = aux.n_aux;
+    let nn = n_ao * n_ao;
+    assert_eq!(c_p_mn.len(), n_aux * nn);
+    let n_shells = primary.shells.len();
+    let pairs: Vec<(usize, usize)> = (0..n_shells)
+        .flat_map(|i| (0..=i).map(move |j| (i, j)))
+        .collect();
+    pairs
+        .into_par_iter()
+        .fold(
+            || (vec![[0.0f64; 3]; n_atoms], Vec::<f64>::new()),
+            |(mut local_grad, mut vrr_cache), (i_idx, j_idx)| {
+                let i_sh = &primary.shells[i_idx];
+                let j_sh = &primary.shells[j_idx];
+                let i_off = i_sh.ao_offset;
+                let j_off = j_sh.ao_offset;
+                let i_comps = i_sh.components();
+                let j_comps = j_sh.components();
+                let max_ab_need = i_sh.shell_type.angular_momentum() as usize
+                    + j_sh.shell_type.angular_momentum() as usize
+                    + 1;
+                let mut active_p: Vec<(usize, f64)> = Vec::new();
+                for (p_idx, p_sh) in aux.shells.iter().enumerate() {
+                    if p_sh.atom_index == i_sh.atom_index && p_sh.atom_index == j_sh.atom_index {
+                        continue;
+                    }
+                    let p_off = p_sh.ao_offset;
+                    let n_p = p_sh.components().len();
+                    let mut max_c = 0.0f64;
+                    for pf in 0..n_p {
+                        let base = (p_off + pf) * nn;
+                        for ii in 0..i_comps.len() {
+                            for jj in 0..j_comps.len() {
+                                let w = if i_idx == j_idx {
+                                    c_p_mn[base + (i_off + ii) * n_ao + j_off + jj].abs()
+                                } else {
+                                    (c_p_mn[base + (i_off + ii) * n_ao + j_off + jj]
+                                        + c_p_mn[base + (j_off + jj) * n_ao + i_off + ii])
+                                        .abs()
+                                };
+                                if w > max_c {
+                                    max_c = w;
+                                }
+                            }
+                        }
+                    }
+                    if max_c >= screen_thresh {
+                        active_p.push((p_idx, max_c));
+                    }
+                }
+                if active_p.is_empty() {
+                    return (local_grad, vrr_cache);
+                }
+                let two_pi25 = 2.0 * PI.powf(2.5);
+                for (_ip, pi) in i_sh.primitives.iter().enumerate() {
+                    let alpha = pi.exponent;
+                    let ci_raw = pi.coeff;
+                    for (_jp, pj) in j_sh.primitives.iter().enumerate() {
+                        let beta = pj.exponent;
+                        let cj_raw = pj.coeff;
+                        let pair_cd = GaussianPair::new(alpha, i_sh.center, beta, j_sh.center);
+                        let qd = [
+                            pair_cd.pa[0] + pair_cd.ab[0],
+                            pair_cd.pa[1] + pair_cd.ab[1],
+                            pair_cd.pa[2] + pair_cd.ab[2],
+                        ];
+                        let pp = PrecomputedPrimPair3C {
+                            q: pair_cd.gamma,
+                            p_center: pair_cd.p,
+                            qc: pair_cd.pa,
+                            qd,
+                            cd: pair_cd.ab,
+                            two_pi25_kab_over_q: two_pi25 * pair_cd.kab / pair_cd.gamma,
+                            ci_norm: [1.0; 10],
+                            cj_norm: [1.0; 10],
+                        };
+                        for &(p_idx, _) in &active_p {
+                            let p_sh = &aux.shells[p_idx];
+                            let p_off = p_sh.ao_offset;
+                            let p_comps = p_sh.components();
+                            let max_p_need = p_sh.shell_type.angular_momentum() as usize + 1;
+                            for (pp_i, &gamma_p) in p_sh.exponents.iter().enumerate() {
+                                let cp_raw = p_sh.coeffs[pp_i];
+                                let mut data = Eri3CenterData::init_from_pair(
+                                    gamma_p,
+                                    p_sh.center,
+                                    &pp,
+                                    max_p_need,
+                                    max_ab_need,
+                                    &mut vrr_cache,
+                                );
+                                for (pf, &p_lmn) in p_comps.iter().enumerate() {
+                                    let cp = cp_raw * primitive_norm(gamma_p, p_lmn);
+                                    let base = (p_off + pf) * nn;
+                                    for (ii, &i_lmn) in i_comps.iter().enumerate() {
+                                        let ci = ci_raw * primitive_norm(alpha, i_lmn);
+                                        for (jj, &j_lmn) in j_comps.iter().enumerate() {
+                                            let w_raw = if i_idx == j_idx {
+                                                c_p_mn[base + (i_off + ii) * n_ao + j_off + jj]
+                                            } else {
+                                                c_p_mn[base + (i_off + ii) * n_ao + j_off + jj]
+                                                    + c_p_mn[base + (j_off + jj) * n_ao + i_off + ii]
+                                            };
+                                            let w = w_raw * cp * ci * cj_raw * primitive_norm(beta, j_lmn);
+                                            if w.abs() < screen_thresh {
+                                                continue;
+                                            }
+                                            for axis in 0..3 {
+                                                let mut dp = 0.0;
+                                                if p_sh.atom_index != i_sh.atom_index
+                                                    || p_sh.atom_index != j_sh.atom_index
+                                                {
+                                                    let mut p_plus = p_lmn;
+                                                    p_plus[axis] += 1;
+                                                    dp = 2.0 * gamma_p * data.hrr_ket(p_plus, i_lmn, j_lmn);
+                                                    if p_lmn[axis] > 0 {
+                                                        let mut p_minus = p_lmn;
+                                                        p_minus[axis] -= 1;
+                                                        dp -= (p_lmn[axis] as f64)
+                                                            * data.hrr_ket(p_minus, i_lmn, j_lmn);
+                                                    }
+                                                }
+                                                let mut di = 0.0;
+                                                if i_sh.atom_index != p_sh.atom_index
+                                                    || i_sh.atom_index != j_sh.atom_index
+                                                {
+                                                    let mut i_plus = i_lmn;
+                                                    i_plus[axis] += 1;
+                                                    di = 2.0 * alpha * data.hrr_ket(p_lmn, i_plus, j_lmn);
+                                                    if i_lmn[axis] > 0 {
+                                                        let mut i_minus = i_lmn;
+                                                        i_minus[axis] -= 1;
+                                                        di -= (i_lmn[axis] as f64)
+                                                            * data.hrr_ket(p_lmn, i_minus, j_lmn);
+                                                    }
+                                                }
+                                                let dj = -(dp + di);
+                                                local_grad[p_sh.atom_index][axis] += w * dp;
+                                                local_grad[i_sh.atom_index][axis] += w * di;
+                                                local_grad[j_sh.atom_index][axis] += w * dj;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (local_grad, vrr_cache)
+            },
+        )
+        .map(|(g, _)| g)
+        .reduce(
+            || vec![[0.0f64; 3]; n_atoms],
+            |mut a, b| {
+                for i in 0..n_atoms {
+                    a[i][0] += b[i][0];
+                    a[i][1] += b[i][1];
+                    a[i][2] += b[i][2];
+                }
+                a
+            },
+        )
+}
+
 #[path = "rij_hess.rs"]
 pub mod rij_hess;
 

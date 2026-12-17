@@ -20,7 +20,7 @@ use crate::grid::{
     becke_weight_first_and_second_derivs_into, BeckeDerivScratch, BeckeWeightDerivs, GridPoint,
     MolecularGrid,
 };
-use crate::mgga::eval_xc_rks_mgga_derivs3;
+use crate::mgga::eval_xc_rks_mgga_derivs2;
 use crate::xc::XcFunctional;
 use crate::xc_ad::RHO_CUTOFF;
 
@@ -123,6 +123,7 @@ struct XcHessBatchWs {
     wf_mat: Vec<f64>,
     tau_left: Vec<f64>,
     tau_right_t: Vec<f64>,
+    t3_mat: Vec<f64>,
     phi_t: Vec<f64>,
     phi_t_f32: Vec<f32>,
     wf_left_f32: Vec<f32>,
@@ -183,6 +184,7 @@ impl XcHessBatchWs {
             wf_mat: Vec::new(),
             tau_left: Vec::new(),
             tau_right_t: Vec::new(),
+            t3_mat: Vec::new(),
             phi_t: Vec::new(),
             phi_t_f32: Vec::new(),
             wf_left_f32: Vec::new(),
@@ -465,7 +467,7 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
         let macro_sz = host_batches.len().div_ceil(n_chunks).max(1);
         let chunks: Vec<&[(usize, usize, usize)]> = host_batches.chunks(macro_sz).collect();
         let use_local_gpu_vout =
-            use_gpu_part_a && dim.saturating_mul(nn).saturating_mul(std::mem::size_of::<f32>()) <= 64 * 1024 * 1024;
+            use_gpu_part_a && dim.saturating_mul(nn).saturating_mul(std::mem::size_of::<f32>()) <= 256 * 1024 * 1024;
         let v_out_gpu_lock: Option<Mutex<Vec<f32>>> = if use_gpu_part_a && !use_local_gpu_vout {
             Some(Mutex::new(vec![0.0f32; dim * nn]))
         } else {
@@ -588,35 +590,29 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
                         }
                         ok
                     } else if let Some(ref v_lk) = v_out_gpu_lock {
-                        let ok = {
-                            let mut v_out = v_lk.lock().expect("v_out gpu lock");
-                            let ok = calchem_cuda::cuda_xc_hess_part_a_f32(
-                                &st.metas,
-                                &st.tiles,
-                                &st.ao_mu,
-                                &st.phi,
-                                &st.gx,
-                                &st.gy,
-                                &st.gz,
-                                &st.cw_coords,
-                                &st.cw_hw,
-                                &st.cw_wx,
-                                &st.cw_wy,
-                                &st.cw_wz,
-                                if is_mgga { Some(&st.cw_tau) } else { None },
-                                &mut v_out,
-                                dim,
-                                n,
-                            );
-                            if ok {
-                                local_v_out = v_out.clone();
-                            }
-                            ok
-                        };
+                        let mut v_out = v_lk.lock().expect("v_out gpu lock");
+                        let ok = calchem_cuda::cuda_xc_hess_part_a_f32(
+                            &st.metas,
+                            &st.tiles,
+                            &st.ao_mu,
+                            &st.phi,
+                            &st.gx,
+                            &st.gy,
+                            &st.gz,
+                            &st.cw_coords,
+                            &st.cw_hw,
+                            &st.cw_wx,
+                            &st.cw_wy,
+                            &st.cw_wz,
+                            if is_mgga { Some(&st.cw_tau) } else { None },
+                            &mut v_out,
+                            dim,
+                            n,
+                        );
                         if ok {
                             gpu_kernels.fetch_add(1, Ordering::Relaxed);
                             for coord in 0..dim {
-                                let src = &local_v_out[coord * nn..(coord + 1) * nn];
+                                let src = &v_out[coord * nn..(coord + 1) * nn];
                                 if !src.iter().any(|&v| v != 0.0) {
                                     continue;
                                 }
@@ -1067,7 +1063,7 @@ fn process_host_batch<'a>(
         let g_vec = [gx[g], gy[g], gz[g]];
         let gam = g_vec[0] * g_vec[0] + g_vec[1] * g_vec[1] + g_vec[2] * g_vec[2];
         let t_tot = tau[g].max(0.0);
-        let xc = eval_xc_rks_mgga_derivs3(func, r_tot, gam, t_tot);
+        let xc = eval_xc_rks_mgga_derivs2(func, r_tot, gam, t_tot);
 
         becke_weight_first_and_second_derivs_into(
             mol,
@@ -1862,86 +1858,185 @@ fn process_host_batch<'a>(
     }
 
     // C2: Cross-AO term M_cross[(r, q), (c, p)] via (3m x b)*(b x 3m) + optional (3m x 3b)*(3b x 3m)
-    if ws.cross_left.len() < m3 * b {
-        ws.cross_left.resize(m3 * b, 0.0);
-        ws.cross_right_t.resize(b * m3, 0.0);
-    }
-    if ws.cross_mat.len() < m3 * m3 {
-        ws.cross_mat.resize(m3 * m3, 0.0);
-    }
-    for r in 0..m {
-        let off4 = r * stride4;
-        let dphi = [
-            &ws.ao_4b[off4 + b..off4 + 2 * b],
-            &ws.ao_4b[off4 + 2 * b..off4 + 3 * b],
-            &ws.ao_4b[off4 + 3 * b..off4 + 4 * b],
-        ];
-        for q in 0..3 {
-            let row_idx = r * 3 + q;
-            let dq = dphi[q];
-            let hqx = &ws.h2[d2_idx(q, 0)][r * b..(r + 1) * b];
-            let hqy = &ws.h2[d2_idx(q, 1)][r * b..(r + 1) * b];
-            let hqz = &ws.h2[d2_idx(q, 2)][r * b..(r + 1) * b];
-            let dst_l = &mut ws.cross_left[row_idx * b..(row_idx + 1) * b];
-            for g in 0..b {
-                dst_l[g] = 0.5 * w_rho[g] * dq[g] + w_gx[g] * hqx[g] + w_gy[g] * hqy[g] + w_gz[g] * hqz[g];
-                ws.cross_right_t[g * m3 + row_idx] = dq[g];
-            }
+    if use_f32_gemm {
+        if ws.ao_left_f32.len() < m3 * b {
+            ws.ao_left_f32.resize(m3 * b, 0.0);
         }
-    }
-    gemm_nn_into(
-        m3,
-        m3,
-        b,
-        &ws.cross_left[..m3 * b],
-        &ws.cross_right_t[..b * m3],
-        &mut ws.cross_mat[..m3 * m3],
-    );
-    // Symmetrize cross_mat in place to get T1 + T2
-    for i in 0..m3 {
-        for j in i..m3 {
-            let s = ws.cross_mat[i * m3 + j] + ws.cross_mat[j * m3 + i];
-            ws.cross_mat[i * m3 + j] = s;
-            ws.cross_mat[j * m3 + i] = s;
+        if ws.ao_right_t_f32.len() < b * m3 {
+            ws.ao_right_t_f32.resize(b * m3, 0.0);
         }
-    }
-    if is_mgga {
-        let b3 = 3 * b;
-        if ws.tau_left.len() < m3 * b3 {
-            ws.tau_left.resize(m3 * b3, 0.0);
+        if ws.wf_mat_f32.len() < m3 * m3 {
+            ws.wf_mat_f32.resize(m3 * m3, 0.0);
         }
-        if ws.tau_right_t.len() < b3 * m3 {
-            ws.tau_right_t.resize(b3 * m3, 0.0);
+        if ws.cross_mat.len() < m3 * m3 {
+            ws.cross_mat.resize(m3 * m3, 0.0);
         }
         for r in 0..m {
+            let off4 = r * stride4;
+            let dphi = [
+                &ws.ao_4b[off4 + b..off4 + 2 * b],
+                &ws.ao_4b[off4 + 2 * b..off4 + 3 * b],
+                &ws.ao_4b[off4 + 3 * b..off4 + 4 * b],
+            ];
             for q in 0..3 {
                 let row_idx = r * 3 + q;
+                let dq = dphi[q];
                 let hqx = &ws.h2[d2_idx(q, 0)][r * b..(r + 1) * b];
                 let hqy = &ws.h2[d2_idx(q, 1)][r * b..(r + 1) * b];
                 let hqz = &ws.h2[d2_idx(q, 2)][r * b..(r + 1) * b];
-                let dst = &mut ws.tau_left[row_idx * b3..(row_idx + 1) * b3];
+                let dst_l = &mut ws.ao_left_f32[row_idx * b..(row_idx + 1) * b];
                 for g in 0..b {
-                    let wt = w_tau[g];
-                    dst[g] = wt * hqx[g];
-                    dst[b + g] = wt * hqy[g];
-                    dst[2 * b + g] = wt * hqz[g];
-                    ws.tau_right_t[g * m3 + row_idx] = hqx[g];
-                    ws.tau_right_t[(b + g) * m3 + row_idx] = hqy[g];
-                    ws.tau_right_t[(2 * b + g) * m3 + row_idx] = hqz[g];
+                    dst_l[g] = (0.5 * w_rho[g] * dq[g] + w_gx[g] * hqx[g] + w_gy[g] * hqy[g] + w_gz[g] * hqz[g]) as f32;
+                    ws.ao_right_t_f32[g * m3 + row_idx] = dq[g] as f32;
                 }
             }
         }
-        let mut t3_mat = vec![0.0f64; m3 * m3];
+        gemm_nn_into_f32(
+            m3,
+            m3,
+            b,
+            &ws.ao_left_f32[..m3 * b],
+            &ws.ao_right_t_f32[..b * m3],
+            &mut ws.wf_mat_f32[..m3 * m3],
+        );
+        for i in 0..m3 {
+            for j in i..m3 {
+                let s = (ws.wf_mat_f32[i * m3 + j] + ws.wf_mat_f32[j * m3 + i]) as f64;
+                ws.cross_mat[i * m3 + j] = s;
+                ws.cross_mat[j * m3 + i] = s;
+            }
+        }
+        if is_mgga {
+            let b3 = 3 * b;
+            if ws.tau_left_f32.len() < m3 * b3 {
+                ws.tau_left_f32.resize(m3 * b3, 0.0);
+            }
+            if ws.tau_right_t_f32.len() < b3 * m3 {
+                ws.tau_right_t_f32.resize(b3 * m3, 0.0);
+            }
+            for r in 0..m {
+                for q in 0..3 {
+                    let row_idx = r * 3 + q;
+                    let hqx = &ws.h2[d2_idx(q, 0)][r * b..(r + 1) * b];
+                    let hqy = &ws.h2[d2_idx(q, 1)][r * b..(r + 1) * b];
+                    let hqz = &ws.h2[d2_idx(q, 2)][r * b..(r + 1) * b];
+                    let dst = &mut ws.tau_left_f32[row_idx * b3..(row_idx + 1) * b3];
+                    for g in 0..b {
+                        let wt = w_tau[g];
+                        dst[g] = (wt * hqx[g]) as f32;
+                        dst[b + g] = (wt * hqy[g]) as f32;
+                        dst[2 * b + g] = (wt * hqz[g]) as f32;
+                        ws.tau_right_t_f32[g * m3 + row_idx] = hqx[g] as f32;
+                        ws.tau_right_t_f32[(b + g) * m3 + row_idx] = hqy[g] as f32;
+                        ws.tau_right_t_f32[(2 * b + g) * m3 + row_idx] = hqz[g] as f32;
+                    }
+                }
+            }
+            if ws.tau_mat_f32.len() < m3 * m3 {
+                ws.tau_mat_f32.resize(m3 * m3, 0.0);
+            }
+            gemm_nn_into_f32(
+                m3,
+                m3,
+                b3,
+                &ws.tau_left_f32[..m3 * b3],
+                &ws.tau_right_t_f32[..b3 * m3],
+                &mut ws.tau_mat_f32[..m3 * m3],
+            );
+            for (dst, &src) in ws.cross_mat[..m3 * m3]
+                .iter_mut()
+                .zip(ws.tau_mat_f32[..m3 * m3].iter())
+            {
+                *dst += src as f64;
+            }
+        }
+    } else {
+        if ws.cross_left.len() < m3 * b {
+            ws.cross_left.resize(m3 * b, 0.0);
+            ws.cross_right_t.resize(b * m3, 0.0);
+        }
+        if ws.cross_mat.len() < m3 * m3 {
+            ws.cross_mat.resize(m3 * m3, 0.0);
+        }
+        for r in 0..m {
+            let off4 = r * stride4;
+            let dphi = [
+                &ws.ao_4b[off4 + b..off4 + 2 * b],
+                &ws.ao_4b[off4 + 2 * b..off4 + 3 * b],
+                &ws.ao_4b[off4 + 3 * b..off4 + 4 * b],
+            ];
+            for q in 0..3 {
+                let row_idx = r * 3 + q;
+                let dq = dphi[q];
+                let hqx = &ws.h2[d2_idx(q, 0)][r * b..(r + 1) * b];
+                let hqy = &ws.h2[d2_idx(q, 1)][r * b..(r + 1) * b];
+                let hqz = &ws.h2[d2_idx(q, 2)][r * b..(r + 1) * b];
+                let dst_l = &mut ws.cross_left[row_idx * b..(row_idx + 1) * b];
+                for g in 0..b {
+                    dst_l[g] = 0.5 * w_rho[g] * dq[g] + w_gx[g] * hqx[g] + w_gy[g] * hqy[g] + w_gz[g] * hqz[g];
+                    ws.cross_right_t[g * m3 + row_idx] = dq[g];
+                }
+            }
+        }
         gemm_nn_into(
             m3,
             m3,
-            b3,
-            &ws.tau_left[..m3 * b3],
-            &ws.tau_right_t[..b3 * m3],
-            &mut t3_mat,
+            b,
+            &ws.cross_left[..m3 * b],
+            &ws.cross_right_t[..b * m3],
+            &mut ws.cross_mat[..m3 * m3],
         );
-        for (dst, src) in ws.cross_mat[..m3 * m3].iter_mut().zip(t3_mat.iter()) {
-            *dst += *src;
+        // Symmetrize cross_mat in place to get T1 + T2
+        for i in 0..m3 {
+            for j in i..m3 {
+                let s = ws.cross_mat[i * m3 + j] + ws.cross_mat[j * m3 + i];
+                ws.cross_mat[i * m3 + j] = s;
+                ws.cross_mat[j * m3 + i] = s;
+            }
+        }
+        if is_mgga {
+            let b3 = 3 * b;
+            if ws.tau_left.len() < m3 * b3 {
+                ws.tau_left.resize(m3 * b3, 0.0);
+            }
+            if ws.tau_right_t.len() < b3 * m3 {
+                ws.tau_right_t.resize(b3 * m3, 0.0);
+            }
+            for r in 0..m {
+                for q in 0..3 {
+                    let row_idx = r * 3 + q;
+                    let hqx = &ws.h2[d2_idx(q, 0)][r * b..(r + 1) * b];
+                    let hqy = &ws.h2[d2_idx(q, 1)][r * b..(r + 1) * b];
+                    let hqz = &ws.h2[d2_idx(q, 2)][r * b..(r + 1) * b];
+                    let dst = &mut ws.tau_left[row_idx * b3..(row_idx + 1) * b3];
+                    for g in 0..b {
+                        let wt = w_tau[g];
+                        dst[g] = wt * hqx[g];
+                        dst[b + g] = wt * hqy[g];
+                        dst[2 * b + g] = wt * hqz[g];
+                        ws.tau_right_t[g * m3 + row_idx] = hqx[g];
+                        ws.tau_right_t[(b + g) * m3 + row_idx] = hqy[g];
+                        ws.tau_right_t[(2 * b + g) * m3 + row_idx] = hqz[g];
+                    }
+                }
+            }
+            if ws.t3_mat.len() < m3 * m3 {
+                ws.t3_mat.resize(m3 * m3, 0.0);
+            }
+            gemm_nn_into(
+                m3,
+                m3,
+                b3,
+                &ws.tau_left[..m3 * b3],
+                &ws.tau_right_t[..b3 * m3],
+                &mut ws.t3_mat[..m3 * m3],
+            );
+            for (dst, src) in ws.cross_mat[..m3 * m3]
+                .iter_mut()
+                .zip(ws.t3_mat[..m3 * m3].iter())
+            {
+                *dst += *src;
+            }
         }
     }
 
@@ -1988,7 +2083,7 @@ fn process_host_batch<'a>(
                     let hx = host * 3 + q;
                     let hy = host * 3 + p;
                     local_h[hx * dim + y] -= val;
-                    local_h[y * dim + hx] -= val;
+                    local_h[x * dim + hy] -= val;
                     local_h[hx * dim + hy] += val;
                 }
             }

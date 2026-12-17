@@ -31,7 +31,8 @@ pub use potential::CavityPotentialEngine;
 pub use scrf::{
     compute_pcm_solvation, run_scrf, run_scrf_rhf, run_scrf_rks, run_scrf_rks_with_grid,
     run_scrf_solvated_only_with_grid, run_scrf_solvated_only_with_grid_and_engines,
-    run_scrf_unrestricted, run_scrf_unrestricted_with_grid,
+    run_scrf_unrestricted, run_scrf_unrestricted_solvated_only_with_grid_and_engines,
+    run_scrf_unrestricted_with_grid,
     run_scrf_with_grid, SolvationOptions, SolvationResult, HARTREE_TO_KCAL_MOL,
 };
 pub use smd::compute_smd_cds_energy;

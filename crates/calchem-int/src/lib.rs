@@ -17,9 +17,10 @@ pub use boys::{boys, boys_batch, boys_batch_16, erf_approx};
 pub use calchem_cuda::is_cuda_available;
 pub use cosx::{eval_3c1e_shell_pair, eval_md_r0, hermite_tuv_idx, n_hermite_terms, CosxEngine, CosxGridPoint};
 pub use density_fitting::{
-    compute_2center_coulomb_metric, eri_2center_primitive, eri_3center_primitive,
-    invert_coulomb_metric, shell_2center_block, shell_3center_block, AuxiliaryBasisSet,
-    AuxiliaryShell, RiJEngine,
+    compute_2center_coulomb_metric, contract_2c_metric_gradient_matrix, contract_3c_gradient_dense,
+    eri_2center_primitive, eri_3center_primitive, invert_coulomb_metric,
+    project_aux_metric_to_spherical, shell_2center_block, shell_3center_block,
+    shell_3center_block_into, AuxiliaryBasisSet, AuxiliaryShell, RiJEngine,
 };
 pub use direct_fock::{
     compute_shell_pair_l1_density, compute_shell_pair_max_density, contract_quartet_k,

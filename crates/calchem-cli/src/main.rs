@@ -528,12 +528,6 @@ fn parse_args() -> Result<CliArgs, String> {
     if cosx && stored_flag {
         return Err("--cosx cannot be combined with --stored; use --rij --cosx or --direct --cosx".into());
     }
-    if hessian_mode == calchem_vib::HessianMode::Analytic
-        && matches!(task, Task::Freq | Task::Ts)
-        && matches!(method, Method::Uhf | Method::Uks)
-    {
-        return Err("--hessian analytic currently supports closed-shell RHF/RKS only".into());
-    }
     if solv_eq && solv_model.is_none() {
         return Err("--solv-eq requires --solv".into());
     }
@@ -1214,7 +1208,7 @@ fn run() -> Result<(), String> {
     let is_dft = matches!(cli.method, Method::Rks | Method::Uks);
     let is_mp2 = matches!(cli.method, Method::Rmp2 | Method::Ump2);
     let is_dh = is_dft && xc.is_double_hybrid();
-    if (is_mp2 || is_dh) && cli.task != Task::Energy {
+    if is_mp2 && cli.method == Method::Ump2 && cli.task != Task::Energy { return Err("Method 'ump2' currently supports single-point energy (--task energy) only; analytic UMP2 gradients, optimization, and frequencies are not yet implemented".into()); } if is_dh && cli.method == Method::Uks && cli.task != Task::Energy { return Err(format!("Open-shell double-hybrid '{}' currently supports single-point energy (--task energy) only", xc.canonical_name())); } if (is_mp2 || is_dh) && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt) {
         return Err(format!(
             "Method '{}' / XC '{}' currently supports single-point energy (--task energy) only; gradients, optimization, frequencies, TD-DFT, and coupling are not yet implemented",
             if is_mp2 { "ri-mp2" } else { xc.canonical_name() },
@@ -1284,9 +1278,6 @@ fn run() -> Result<(), String> {
             cli.cav_radii.clone().unwrap_or_else(|| "uff".to_string())
         }
     });
-    if cli.task == Task::Freq && solv.is_some() && matches!(cli.method, Method::Uhf | Method::Uks) {
-        return Err("Liquid-phase --task freq currently requires a closed-shell restricted reference (rhf/rks)".into());
-    }
     if cli.write_fchk.is_some()
         && solv.is_some()
         && cli.task != Task::TdDft
@@ -2100,7 +2091,7 @@ fn run() -> Result<(), String> {
             e_disp = d_val;
             e_gcp = g_val;
             final_energy = point.energy() + corr_tot;
-            if (is_mp2 || is_dh) && cli.task == Task::Energy {
+            if (is_mp2 || is_dh) && matches!(cli.task, Task::Energy | Task::Gradient) {
                 let mp2_res = match &point {
                     GasPoint::Restricted(wfn, _, _) => {
                         let stride = wfn.mo_row_stride().unwrap_or(wfn.n_ao);
@@ -2181,9 +2172,24 @@ fn run() -> Result<(), String> {
                 });
             }
             if cli.task == Task::Gradient {
-                let g_res = point
+                let mut g_res = point
                     .gradient_with_telemetry(&mol, &basis, opts.use_gpu)
                     .map_err(|e| e.to_string())?;
+                if is_mp2 || is_dh {
+                    if let GasPoint::Restricted(wfn, xc_grid, _) = &point {
+                        let n_occ = wfn.mo_occupations.iter().filter(|&&occ| occ > 0.5).count();
+                        let n_core = if cli.full_core { 0 } else { calchem_scf::default_frozen_core_orbitals(&mol, &basis).min(n_occ.saturating_sub(1)) };
+                        let ref_xc = xc_grid.as_ref().and_then(|(f, _)| if f.is_double_hybrid() { Some(*f) } else { None });
+                        let grid_ref = xc_grid.as_ref().map(|(_, g)| g);
+                        let (c_pt2, c_os, c_ss) = if let Some(f) = ref_xc { (f.pt2_correlation_fraction(), 1.0, 1.0) } else if cli.scs_mp2 { (1.0, 6.0 / 5.0, 1.0 / 3.0) } else { (1.0, 1.0, 1.0) };
+                        let mp2_g = calchem_grad::ri_mp2_gradient_closed_shell(&mol, &basis, wfn, &opts, grid_ref, &g_res.gradient, calchem_grad::RiMp2GradParams { c_pt2, c_os, c_ss, n_core, use_gpu: opts.use_gpu, ref_xc }).map_err(|e| e.to_string())?;
+                        g_res.gpu_kernel_invocations += mp2_g.gpu_kernel_invocations;
+                        g_res.gpu_fallback_invocations += mp2_g.gpu_fallback_invocations;
+                        g_res.gradient = mp2_g.gradient;
+                    } else {
+                        return Err("MP2 and double-hybrid analytic gradients currently require closed-shell RHF/RKS references".into());
+                    }
+                }
                 extra_gpu_kernels += g_res.gpu_kernel_invocations;
                 extra_gpu_fallbacks += g_res.gpu_fallback_invocations;
                 settings = serde_json::json!({
@@ -2429,7 +2435,7 @@ fn run() -> Result<(), String> {
                 } else {
                     calchem_solv::SolvationResponseMode::Equilibrium
                 },
-                ..cli.optimizer.clone()
+                mp2_corr: is_mp2, scs_mp2: cli.scs_mp2, full_core: cli.full_core, ..cli.optimizer.clone()
             };
             let mut progress = checkpoint::Progress::new(&cli, &mol, &opt_opts)?;
             let resume = progress.load(cli.resume.as_deref())?;

@@ -19,6 +19,7 @@ pub mod vxc;
 pub mod xc;
 pub mod xc_ad;
 pub mod xc_hess;
+pub mod xc_hess_uks;
 
 pub use d3::{
     covalent_radius_bohr, vdw_radius_bohr, wb97xd_chg_d2_energy_and_gradient,
@@ -29,8 +30,8 @@ pub use fxc::{FxcKernel, UksFxcKernel};
 pub use gcp::{GcpMethod, GcpModel};
 pub use grid::{GridLevel, GridPoint, MolecularGrid};
 pub use mgga::{
-    eval_mgga_rks_derivs1, eval_xc_rks_mgga_derivs3, eval_xc_uks_mgga_derivs2, Jet3D3, Jet7D2,
-    XcRksMggaDerivs3, XcUksMggaDerivs2,
+    eval_mgga_rks_derivs1, eval_xc_rks_mgga_derivs2, eval_xc_rks_mgga_derivs3,
+    eval_xc_uks_mgga_derivs2, Jet3D2, Jet3D3, Jet7D2, XcRksMggaDerivs3, XcUksMggaDerivs2,
 };
 pub use vxc::{
     evaluate_vxc_rks, evaluate_vxc_uks, xc_nuclear_gradient, xc_nuclear_gradient_with_gpu,
@@ -43,6 +44,7 @@ pub use xc_ad::{
     tddft_xc_nuclear_gradient_spin, HyperDual3, Jet2D3, Jet5D2, XcRksDerivs3, XcUksDerivs2,
 };
 pub use xc_hess::{xc_skeleton_fock_and_hessian, xc_skeleton_fock_and_hessian_with_gpu};
+pub use xc_hess_uks::xc_skeleton_fock_and_hessian_uks;
 
 use calchem_model::{Atom, CalcError};
 use serde::{Deserialize, Serialize};

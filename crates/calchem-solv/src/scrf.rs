@@ -1884,6 +1884,27 @@ pub fn run_scrf_solvated_only_with_grid_and_engines(
     }
 }
 
+/// Executes unrestricted SCRF in solution without a gas-phase reference SCF and also returns
+/// the converged `UhfWavefunction` and reusable 2e engines for analytical open-shell CPKS Hessians.
+pub fn run_scrf_unrestricted_solvated_only_with_grid_and_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    scf_opts: &ScfOptions,
+    opts: &SolvationOptions,
+    xc: Option<XcFunctional>,
+    grid: Option<&MolecularGrid>,
+) -> Result<(SolvationResult, UhfWavefunction, calchem_scf::ScfReusableEngines), CalcError> {
+    opts.model.validate_native()?;
+    let rf = ReactionFieldSolver::build(mol, basis, opts)?;
+    let owned_grid = if xc.is_some() && grid.is_none() {
+        Some(MolecularGrid::build_for_basis(mol, basis, GridLevel::Medium))
+    } else {
+        None
+    };
+    let g_ref = grid.or(owned_grid.as_ref());
+    run_scrf_unrestricted_inner_with_engines(mol, basis, scf_opts, opts, xc, g_ref, &rf, false)
+}
+
 /// Unified entrypoint for SCRF solvation calculations across HF and DFT on an explicit DFT grid.
 pub fn run_scrf_with_grid(
     mol: &Molecule,

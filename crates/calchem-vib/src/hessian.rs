@@ -229,10 +229,58 @@ fn eval_grad_and_dipole(
                 )
             }
             VibMethod::Uhf | VibMethod::Uks(_) => {
-                return Err(CalcError::UnsupportedMethod(
-                    "Open-shell SCRF frequencies are not yet implemented; use closed-shell RHF/RKS"
-                        .into(),
-                ));
+                let xc_opt = method.xc_functional();
+                let grid_opt = xc_opt.map(|_| MolecularGrid::build_for_basis(mol, &bs, grid_level));
+                let (res, wfn, _eng) =
+                    calchem_solv::run_scrf_unrestricted_solvated_only_with_grid_and_engines(
+                        mol,
+                        &bs,
+                        scf_opts,
+                        solv_opts,
+                        xc_opt,
+                        grid_opt.as_ref(),
+                    )?;
+                if !res.converged {
+                    return Err(CalcError::NotConverged {
+                        iterations: res.scf_iterations,
+                        delta_e: f64::INFINITY,
+                        rms_d: f64::INFINITY,
+                    });
+                }
+                let mut g_res = match (xc_opt, grid_opt.as_ref()) {
+                    (None, _) => uhf_gradient_with_gpu(mol, &bs, &wfn, use_gpu)?,
+                    (Some(func), Some(grid)) => {
+                        uks_gradient_with_grid_and_gpu(mol, &bs, func, grid, &wfn, use_gpu)?
+                    }
+                    _ => unreachable!(),
+                };
+                let total_dens = wfn.total_density();
+                let p_mat = Matrix2D {
+                    rows: bs.n_ao,
+                    cols: bs.n_ao,
+                    data: total_dens.clone(),
+                };
+                let g_pcm =
+                    calchem_solv::compute_pcm_gradient_analytic(mol, &bs, &p_mat, solv_opts)?;
+                for (ga, gp) in g_res.gradient.iter_mut().zip(g_pcm.iter()) {
+                    ga[0] += gp[0];
+                    ga[1] += gp[1];
+                    ga[2] += gp[2];
+                }
+                let (dip_deb, _) = compute_dipole(mol, &bs, &total_dens);
+                let dip_au = [
+                    dip_deb[0] / AU_TO_DEBYE,
+                    dip_deb[1] / AU_TO_DEBYE,
+                    dip_deb[2] / AU_TO_DEBYE,
+                ];
+                (
+                    g_res.gradient,
+                    dip_au,
+                    wfn.diagnostics.gpu_kernel_invocations,
+                    wfn.diagnostics.gpu_fallback_invocations,
+                    g_res.gpu_kernel_invocations,
+                    g_res.gpu_fallback_invocations,
+                )
             }
         }
     } else {
@@ -584,10 +632,33 @@ pub fn compute_hessian_with_details(
                 (summary, guess)
             }
             VibMethod::Uhf | VibMethod::Uks(_) => {
-                return Err(CalcError::UnsupportedMethod(
-                    "Open-shell SCRF frequencies are not yet implemented; use closed-shell RHF/RKS"
-                        .into(),
-                ));
+                let xc_opt = method.xc_functional();
+                let grid_opt =
+                    xc_opt.map(|_| MolecularGrid::build_for_basis(mol, &center_bs, opts.grid_level));
+                let (res, wfn, _eng) =
+                    calchem_solv::run_scrf_unrestricted_solvated_only_with_grid_and_engines(
+                        mol,
+                        &center_bs,
+                        &opts.scf_options,
+                        solv_opts,
+                        xc_opt,
+                        grid_opt.as_ref(),
+                    )?;
+                if !res.converged {
+                    return Err(CalcError::NotConverged {
+                        iterations: res.scf_iterations,
+                        delta_e: f64::INFINITY,
+                        rms_d: f64::INFINITY,
+                    });
+                }
+                let mut summary = ScfSummary::from(&wfn);
+                summary.total_energy_hartree = res.solvated_energy;
+                let guess = InitialGuess::Unrestricted {
+                    n_ao: wfn.n_ao,
+                    mo_alpha: wfn.mo_coefficients_alpha.clone(),
+                    mo_beta: wfn.mo_coefficients_beta.clone(),
+                };
+                (summary, guess)
             }
         }
     } else {

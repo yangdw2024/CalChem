@@ -456,6 +456,233 @@ impl AdScalar for Jet3D3 {
     }
 }
 
+/// Stack-allocated 3-variable 2nd-order forward AD jet (`f`, 3 first partials, 6 upper-triangular 2nd partials).
+/// Used in `xc_hess` where 3rd derivatives are never needed, cutting memory/FLOPs dramatically vs `Jet3D3`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Jet3D2 {
+    pub f: f64,
+    pub g: [f64; 3],
+    pub h: [f64; 6],
+}
+
+impl Jet3D2 {
+    #[inline(always)]
+    pub const fn constant_val(f: f64) -> Self {
+        Self {
+            f,
+            g: [0.0; 3],
+            h: [0.0; 6],
+        }
+    }
+
+    #[inline(always)]
+    pub const fn var(f: f64, idx: usize) -> Self {
+        let mut g = [0.0; 3];
+        g[idx] = 1.0;
+        Self {
+            f,
+            g,
+            h: [0.0; 6],
+        }
+    }
+}
+
+impl Add for Jet3D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            f: self.f + rhs.f,
+            g: [
+                self.g[0] + rhs.g[0],
+                self.g[1] + rhs.g[1],
+                self.g[2] + rhs.g[2],
+            ],
+            h: [
+                self.h[0] + rhs.h[0],
+                self.h[1] + rhs.h[1],
+                self.h[2] + rhs.h[2],
+                self.h[3] + rhs.h[3],
+                self.h[4] + rhs.h[4],
+                self.h[5] + rhs.h[5],
+            ],
+        }
+    }
+}
+
+impl Sub for Jet3D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            f: self.f - rhs.f,
+            g: [
+                self.g[0] - rhs.g[0],
+                self.g[1] - rhs.g[1],
+                self.g[2] - rhs.g[2],
+            ],
+            h: [
+                self.h[0] - rhs.h[0],
+                self.h[1] - rhs.h[1],
+                self.h[2] - rhs.h[2],
+                self.h[3] - rhs.h[3],
+                self.h[4] - rhs.h[4],
+                self.h[5] - rhs.h[5],
+            ],
+        }
+    }
+}
+
+impl Neg for Jet3D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self {
+            f: -self.f,
+            g: [-self.g[0], -self.g[1], -self.g[2]],
+            h: [
+                -self.h[0], -self.h[1], -self.h[2], -self.h[3], -self.h[4], -self.h[5],
+            ],
+        }
+    }
+}
+
+impl Mul for Jet3D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        let a = self;
+        let b = rhs;
+        Self {
+            f: a.f * b.f,
+            g: [
+                a.f * b.g[0] + a.g[0] * b.f,
+                a.f * b.g[1] + a.g[1] * b.f,
+                a.f * b.g[2] + a.g[2] * b.f,
+            ],
+            h: [
+                a.f * b.h[0] + 2.0 * a.g[0] * b.g[0] + a.h[0] * b.f,
+                a.f * b.h[1] + a.g[0] * b.g[1] + a.g[1] * b.g[0] + a.h[1] * b.f,
+                a.f * b.h[2] + a.g[0] * b.g[2] + a.g[2] * b.g[0] + a.h[2] * b.f,
+                a.f * b.h[3] + 2.0 * a.g[1] * b.g[1] + a.h[3] * b.f,
+                a.f * b.h[4] + a.g[1] * b.g[2] + a.g[2] * b.g[1] + a.h[4] * b.f,
+                a.f * b.h[5] + 2.0 * a.g[2] * b.g[2] + a.h[5] * b.f,
+            ],
+        }
+    }
+}
+
+impl Div for Jet3D2 {
+    type Output = Self;
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        let inv = 1.0 / rhs.f;
+        let inv2 = inv * inv;
+        let inv3 = inv2 * inv;
+        let recip = Self {
+            f: inv,
+            g: [-rhs.g[0] * inv2, -rhs.g[1] * inv2, -rhs.g[2] * inv2],
+            h: [
+                -rhs.h[0] * inv2 + 2.0 * rhs.g[0] * rhs.g[0] * inv3,
+                -rhs.h[1] * inv2 + 2.0 * rhs.g[0] * rhs.g[1] * inv3,
+                -rhs.h[2] * inv2 + 2.0 * rhs.g[0] * rhs.g[2] * inv3,
+                -rhs.h[3] * inv2 + 2.0 * rhs.g[1] * rhs.g[1] * inv3,
+                -rhs.h[4] * inv2 + 2.0 * rhs.g[1] * rhs.g[2] * inv3,
+                -rhs.h[5] * inv2 + 2.0 * rhs.g[2] * rhs.g[2] * inv3,
+            ],
+        };
+        self * recip
+    }
+}
+
+impl AdScalar for Jet3D2 {
+    #[inline(always)]
+    fn constant(v: f64) -> Self {
+        Self::constant_val(v)
+    }
+
+    #[inline(always)]
+    fn val(self) -> f64 {
+        self.f
+    }
+
+    #[inline(always)]
+    fn scale(self, s: f64) -> Self {
+        Self {
+            f: self.f * s,
+            g: [self.g[0] * s, self.g[1] * s, self.g[2] * s],
+            h: [
+                self.h[0] * s,
+                self.h[1] * s,
+                self.h[2] * s,
+                self.h[3] * s,
+                self.h[4] * s,
+                self.h[5] * s,
+            ],
+        }
+    }
+
+    #[inline(always)]
+    fn add_const(mut self, c: f64) -> Self {
+        self.f += c;
+        self
+    }
+
+    #[inline(always)]
+    fn compose_unary(self, d0: f64, d1: f64, d2: f64, _d3: f64) -> Self {
+        let a = self;
+        Self {
+            f: d0,
+            g: [d1 * a.g[0], d1 * a.g[1], d1 * a.g[2]],
+            h: [
+                d1 * a.h[0] + d2 * a.g[0] * a.g[0],
+                d1 * a.h[1] + d2 * a.g[0] * a.g[1],
+                d1 * a.h[2] + d2 * a.g[0] * a.g[2],
+                d1 * a.h[3] + d2 * a.g[1] * a.g[1],
+                d1 * a.h[4] + d2 * a.g[1] * a.g[2],
+                d1 * a.h[5] + d2 * a.g[2] * a.g[2],
+            ],
+        }
+    }
+}
+
+/// Evaluates closed-shell 0th/1st/2nd partial derivatives of $F(\rho, \gamma, \tau)$
+/// using `Jet3D2` (omitting unused 3rd derivatives for fast Hessian assembly).
+#[inline]
+pub fn eval_xc_rks_mgga_derivs2(
+    func: XcFunctional,
+    rho: f64,
+    gamma: f64,
+    tau: f64,
+) -> XcRksMggaDerivs3 {
+    if !func.is_meta_gga() {
+        return crate::xc_ad::eval_xc_rks_derivs3(func, rho, gamma).into();
+    }
+    if rho < RHO_CUTOFF {
+        return XcRksMggaDerivs3::default();
+    }
+    let r_tot = Jet3D2::var(rho, 0);
+    let g_tot = Jet3D2::var(gamma.max(0.0), 1);
+    let t_tot = Jet3D2::var(tau.max(0.0), 2);
+    let rs = r_tot.scale(0.5);
+    let gs = g_tot.scale(0.25);
+    let ts = t_tot.scale(0.5);
+    let j = eval_mgga_closed_shell_ad(func, rs, gs, ts);
+    XcRksMggaDerivs3 {
+        f_xc: j.f,
+        v_rho: j.g[0],
+        v_gamma: j.g[1],
+        v_tau: j.g[2],
+        f_rr: j.h[0],
+        f_rg: j.h[1],
+        f_rt: j.h[2],
+        f_gg: j.h[3],
+        f_gt: j.h[4],
+        f_tt: j.h[5],
+        ..Default::default()
+    }
+}
+
 /// Stack-allocated 7-variable 2nd-order jet (`f`, 7 first partials, 28 upper-triangular 2nd partials)
 /// for exact spin-polarized UKS meta-GGA $f_{\text{xc}}$ evaluation in a single forward pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -862,6 +1089,109 @@ pub fn eval_xc_uks_mgga_derivs2(
         v_gamma_bb: if res.g[4].is_finite() { res.g[4] } else { 0.0 },
         v_tau_a: if res.g[5].is_finite() { res.g[5] } else { 0.0 },
         v_tau_b: if res.g[6].is_finite() { res.g[6] } else { 0.0 },
+        h,
+    }
+}
+
+/// Complete spin-polarized 0th, 1st, and 2nd functional derivatives of
+/// $F(\rho_\alpha, \rho_\beta, \gamma_{\alpha\alpha}, \gamma_{\alpha\beta}, \gamma_{\beta\beta}, \tau_\alpha, \tau_\beta)$
+/// for unrestricted analytical XC Hessians.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XcUksFullDerivs2 {
+    pub f_xc: f64,
+    /// First derivatives `[v_ra, v_rb, v_gaa, v_gab, v_gbb, v_ta, v_tb]`.
+    pub g: [f64; 7],
+    /// Upper-triangular packed 7x7 Hessian (28 entries).
+    pub h: [f64; 28],
+}
+
+impl XcUksFullDerivs2 {
+    /// Returns the symmetric Hessian entry $H_{ij}$ for $i, j \in \{0..7\}$.
+    #[inline(always)]
+    pub fn hess(&self, i: usize, j: usize) -> f64 {
+        let (a, b) = if i <= j { (i, j) } else { (j, i) };
+        self.h[sym7_idx(a, b)]
+    }
+}
+
+/// Evaluates spin-polarized 0th, 1st, and 2nd functional derivatives for any XC functional
+/// (LDA, GGA, Hybrid, RSH, or Meta-GGA).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_xc_uks_full_derivs2(
+    func: XcFunctional,
+    ra: f64,
+    rb: f64,
+    gaa: f64,
+    gab: f64,
+    gbb: f64,
+    ta: f64,
+    tb: f64,
+) -> XcUksFullDerivs2 {
+    let ra_pos = ra.max(0.0);
+    let rb_pos = rb.max(0.0);
+    let rho = ra_pos + rb_pos;
+    if rho < UKS_FXC_RHO_CUTOFF {
+        return XcUksFullDerivs2::default();
+    }
+    let gaa_c = gaa.max(0.0);
+    let gbb_c = gbb.max(0.0);
+    if !func.is_meta_gga() {
+        let p1 = crate::xc::eval_xc_spin(func, ra_pos, rb_pos, gaa_c, gab, gbb_c);
+        let d2 = crate::xc_ad::eval_xc_uks_derivs2(func, ra_pos, rb_pos, gaa_c, gab, gbb_c);
+        let mut h = [0.0f64; 28];
+        for i in 0..5 {
+            for j in i..5 {
+                let v = d2.hess(i, j);
+                h[sym7_idx(i, j)] = if v.is_finite() { v } else { 0.0 };
+            }
+        }
+        return XcUksFullDerivs2 {
+            f_xc: if p1.f_xc.is_finite() { p1.f_xc } else { 0.0 },
+            g: [
+                if p1.v_rho_a.is_finite() { p1.v_rho_a } else { 0.0 },
+                if p1.v_rho_b.is_finite() { p1.v_rho_b } else { 0.0 },
+                if p1.v_gamma_aa.is_finite() { p1.v_gamma_aa } else { 0.0 },
+                if p1.v_gamma_ab.is_finite() { p1.v_gamma_ab } else { 0.0 },
+                if p1.v_gamma_bb.is_finite() { p1.v_gamma_bb } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+            h,
+        };
+    }
+
+    let ta_c = ta.max(0.0);
+    let tb_c = tb.max(0.0);
+    let one_m_abs_zeta = 2.0 * ra_pos.min(rb_pos) / rho;
+    let active_a = ra_pos >= UKS_FXC_RHO_CUTOFF && (ra_pos >= rb_pos || one_m_abs_zeta >= 1e-7);
+    let active_b = rb_pos >= UKS_FXC_RHO_CUTOFF && (rb_pos >= ra_pos || one_m_abs_zeta >= 1e-7);
+    if !active_a && !active_b {
+        return XcUksFullDerivs2::default();
+    }
+
+    let j_ra = if active_a { Jet7D2::var(ra_pos, 0) } else { Jet7D2::constant_val(0.0) };
+    let j_rb = if active_b { Jet7D2::var(rb_pos, 1) } else { Jet7D2::constant_val(0.0) };
+    let j_gaa = if active_a { Jet7D2::var(gaa_c, 2) } else { Jet7D2::constant_val(0.0) };
+    let j_gab = if active_a && active_b { Jet7D2::var(gab, 3) } else { Jet7D2::constant_val(0.0) };
+    let j_gbb = if active_b { Jet7D2::var(gbb_c, 4) } else { Jet7D2::constant_val(0.0) };
+    let j_ta = if active_a { Jet7D2::var(ta_c, 5) } else { Jet7D2::constant_val(0.0) };
+    let j_tb = if active_b { Jet7D2::var(tb_c, 6) } else { Jet7D2::constant_val(0.0) };
+
+    let res = eval_mgga_spin_ad(func, j_ra, j_rb, j_gaa, j_gab, j_gbb, j_ta, j_tb);
+    let mut g = [0.0f64; 7];
+    for i in 0..7 {
+        g[i] = if res.g[i].is_finite() { res.g[i] } else { 0.0 };
+    }
+    let mut h = res.h;
+    for v in &mut h {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    XcUksFullDerivs2 {
+        f_xc: if res.f.is_finite() { res.f } else { 0.0 },
+        g,
         h,
     }
 }

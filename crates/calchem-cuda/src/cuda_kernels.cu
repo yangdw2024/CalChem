@@ -4488,6 +4488,320 @@ extern "C" __global__ void vxc_accum_batch_syr2k_f32_multi_kernel(
     }
 }
 
+extern "C" __global__ void vxc_contract_batch_rho_grad_tau_f32_multi_kernel(
+    const VxcBatchAccumMeta* __restrict__ metas,
+    const VxcTileItem* __restrict__ tiles,
+    const int* __restrict__ ao_mu_buf,
+    const float* __restrict__ p_mat_all,
+    const float* __restrict__ phi_buf,
+    const float* __restrict__ gx_buf,
+    const float* __restrict__ gy_buf,
+    const float* __restrict__ gz_buf,
+    float* __restrict__ rg_tau_out,
+    int n_tiles,
+    int n_ao,
+    int n_bv,
+    int pt_base,
+    size_t rg_stride
+) {
+    const int tid_blk = (int)blockIdx.x;
+    if (tid_blk >= n_tiles || n_bv <= 0) return;
+    const VxcTileItem tile = tiles[tid_blk];
+    const VxcBatchAccumMeta meta = metas[tile.cb];
+    const int M = meta.m_ao;
+    const int B = meta.pt_count;
+    const int i0 = tile.i0;
+    const int tx = (int)threadIdx.x;
+    const int ty = (int)threadIdx.y;
+    const int cur_bv = (n_bv <= 8) ? n_bv : 8;
+
+    __shared__ int s_mui[16];
+    __shared__ int s_muj[16];
+    __shared__ float s_p[8][16][17];
+    __shared__ float s_buf[16][65];
+    __shared__ float s_red[5][16][17];
+
+    if (ty == 0) {
+        s_mui[tx] = (i0 + tx < M) ? ao_mu_buf[(size_t)meta.ao_offset + (size_t)(i0 + tx)] : -1;
+    }
+    __syncthreads();
+
+    const int mui = s_mui[ty];
+    const size_t nn = (size_t)n_ao * (size_t)n_ao;
+    const float* srcs[4] = {
+        phi_buf + meta.mat_offset,
+        gx_buf + meta.mat_offset,
+        gy_buf + meta.mat_offset,
+        gz_buf + meta.mat_offset
+    };
+    const int gi = i0 + ty;
+
+    for (int g0 = 0; g0 < B; g0 += 64) {
+        float acc[4][4][8];
+        for (int ax = 0; ax < 4; ++ax) {
+            for (int q = 0; q < 4; ++q) {
+                for (int bv = 0; bv < 8; ++bv) acc[ax][q][bv] = 0.0f;
+            }
+        }
+        const int k0 = g0 + tx;
+        const int k1 = k0 + 16;
+        const int k2 = k0 + 32;
+        const int k3 = k0 + 48;
+
+        for (int j0 = 0; j0 < M; j0 += 16) {
+            if (ty == 0) {
+                s_muj[tx] = (j0 + tx < M) ? ao_mu_buf[(size_t)meta.ao_offset + (size_t)(j0 + tx)] : -1;
+            }
+            __syncthreads();
+            const int muj = s_muj[tx];
+            for (int bv = 0; bv < cur_bv; ++bv) {
+                const float* p_row = (mui >= 0 && muj >= 0) ? (p_mat_all + (size_t)bv * nn + (size_t)mui * (size_t)n_ao) : nullptr;
+                s_p[bv][ty][tx] = (p_row != nullptr) ? p_row[muj] : 0.0f;
+            }
+            const int gj = j0 + ty;
+            for (int ax = 0; ax < 4; ++ax) {
+                if (gj < M) {
+                    const float* row = srcs[ax] + (size_t)gj * (size_t)B;
+                    s_buf[ty][tx]      = (k0 < B) ? row[k0] : 0.0f;
+                    s_buf[ty][tx + 16] = (k1 < B) ? row[k1] : 0.0f;
+                    s_buf[ty][tx + 32] = (k2 < B) ? row[k2] : 0.0f;
+                    s_buf[ty][tx + 48] = (k3 < B) ? row[k3] : 0.0f;
+                } else {
+                    s_buf[ty][tx] = 0.0f; s_buf[ty][tx + 16] = 0.0f;
+                    s_buf[ty][tx + 32] = 0.0f; s_buf[ty][tx + 48] = 0.0f;
+                }
+                __syncthreads();
+                if (mui >= 0) {
+                    for (int bv = 0; bv < cur_bv; ++bv) {
+                        float a0 = acc[ax][0][bv], a1 = acc[ax][1][bv], a2 = acc[ax][2][bv], a3 = acc[ax][3][bv];
+#pragma unroll
+                        for (int k = 0; k < 16; ++k) {
+                            const float pv = s_p[bv][ty][k];
+                            a0 = fmaf(pv, s_buf[k][tx], a0);
+                            a1 = fmaf(pv, s_buf[k][tx + 16], a1);
+                            a2 = fmaf(pv, s_buf[k][tx + 32], a2);
+                            a3 = fmaf(pv, s_buf[k][tx + 48], a3);
+                        }
+                        acc[ax][0][bv] = a0; acc[ax][1][bv] = a1; acc[ax][2][bv] = a2; acc[ax][3][bv] = a3;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        for (int q = 0; q < 4; ++q) {
+            if (g0 + q * 16 >= B) break;
+            const int kg = g0 + q * 16 + tx;
+            float pv = 0.0f, gx_v = 0.0f, gy_v = 0.0f, gz_v = 0.0f;
+            if (gi < M && kg < B) {
+                const size_t idx = (size_t)gi * (size_t)B + (size_t)kg;
+                pv   = srcs[0][idx];
+                gx_v = srcs[1][idx];
+                gy_v = srcs[2][idx];
+                gz_v = srcs[3][idx];
+            }
+            const size_t out_off = (size_t)(meta.pt_start - pt_base + kg) * 5;
+            for (int bv = 0; bv < cur_bv; ++bv) {
+                const float t0 = acc[0][q][bv];
+                s_red[0][ty][tx] = t0 * pv;
+                s_red[1][ty][tx] = 2.0f * t0 * gx_v;
+                s_red[2][ty][tx] = 2.0f * t0 * gy_v;
+                s_red[3][ty][tx] = 2.0f * t0 * gz_v;
+                s_red[4][ty][tx] = 0.5f * fmaf(acc[1][q][bv], gx_v, fmaf(acc[2][q][bv], gy_v, acc[3][q][bv] * gz_v));
+                __syncthreads();
+                if (ty < 5 && kg < B) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < 16; ++r) {
+                        sum += s_red[ty][r][tx];
+                    }
+                    if (sum != 0.0f) {
+                        atomicAdd(&rg_tau_out[(size_t)bv * rg_stride + out_off + (size_t)ty], sum);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
+extern "C" __global__ void fxc_build_z_mgga_from_ao_f32_multi_kernel(
+    const VxcBatchAccumMeta* __restrict__ metas,
+    const float* __restrict__ rg_tau_in,
+    const double* __restrict__ fxc_inv,
+    const float* __restrict__ phi_buf,
+    const float* __restrict__ gx_buf,
+    const float* __restrict__ gy_buf,
+    const float* __restrict__ gz_buf,
+    float* __restrict__ z_buf,
+    float* __restrict__ wv_tau_out,
+    int n_bv,
+    int pt_base,
+    size_t rg_stride,
+    size_t z_stride,
+    size_t tau_stride
+) {
+    const int cb = (int)blockIdx.x;
+    const int lg = (int)threadIdx.x;
+    const int cur_bv = (n_bv <= 8) ? n_bv : 8;
+    const VxcBatchAccumMeta meta = metas[cb];
+    const int B = meta.pt_count;
+    if (lg >= B || cur_bv <= 0) return;
+
+    const int g = meta.pt_start + lg;
+    const size_t inv_o = (size_t)g * 10;
+    const double wk_rr = fxc_inv[inv_o];
+    const double wk_rg = fxc_inv[inv_o + 1];
+    const double wk_gg = fxc_inv[inv_o + 2];
+    const double wu_iso = fxc_inv[inv_o + 3];
+    const double gsx = fxc_inv[inv_o + 4];
+    const double gsy = fxc_inv[inv_o + 5];
+    const double gsz = fxc_inv[inv_o + 6];
+    const double wk_rt = fxc_inv[inv_o + 7];
+    const double wk_gt = fxc_inv[inv_o + 8];
+    const double wk_tt = fxc_inv[inv_o + 9];
+
+    float hw[8], wx[8], wy[8], wz[8];
+    const size_t rel_g = (size_t)(g - pt_base);
+    const size_t pt_off = rel_g * 5;
+    for (int bv = 0; bv < cur_bv; ++bv) {
+        const size_t rg_o = (size_t)bv * rg_stride + pt_off;
+        const double eta = (double)rg_tau_in[rg_o];
+        const double xi_x = (double)rg_tau_in[rg_o + 1];
+        const double xi_y = (double)rg_tau_in[rg_o + 2];
+        const double xi_z = (double)rg_tau_in[rg_o + 3];
+        const double theta = (double)rg_tau_in[rg_o + 4];
+        const double sigma = gsx * xi_x + gsy * xi_y + gsz * xi_z;
+        const double g_coeff = wk_rg * eta + wk_gg * sigma + wk_gt * theta;
+        hw[bv] = (float)(0.5 * (wk_rr * eta + wk_rg * sigma + wk_rt * theta));
+        wx[bv] = (float)(wu_iso * xi_x + g_coeff * gsx);
+        wy[bv] = (float)(wu_iso * xi_y + g_coeff * gsy);
+        wz[bv] = (float)(wu_iso * xi_z + g_coeff * gsz);
+        wv_tau_out[(size_t)bv * tau_stride + rel_g] = (float)(0.5 * (wk_rt * eta + wk_gt * sigma + wk_tt * theta));
+    }
+
+    const int M = meta.m_ao;
+    const size_t base = meta.mat_offset + (size_t)lg;
+    for (int i = 0; i < M; ++i) {
+        const size_t idx = base + (size_t)i * (size_t)B;
+        const float pv = phi_buf[idx];
+        const float gxv = gx_buf[idx];
+        const float gyv = gy_buf[idx];
+        const float gzv = gz_buf[idx];
+        for (int bv = 0; bv < cur_bv; ++bv) {
+            z_buf[(size_t)bv * z_stride + idx] =
+                fmaf(hw[bv], pv, fmaf(wx[bv], gxv, fmaf(wy[bv], gyv, wz[bv] * gzv)));
+        }
+    }
+}
+
+extern "C" __global__ void vxc_accum_batch_tau_f32_multi_kernel(
+    const VxcBatchAccumMeta* __restrict__ metas,
+    const VxcTileItem* __restrict__ tiles,
+    const int* __restrict__ ao_mu_buf,
+    const float* __restrict__ gx_buf,
+    const float* __restrict__ gy_buf,
+    const float* __restrict__ gz_buf,
+    const float* __restrict__ wv_tau_in,
+    float* __restrict__ v_xc_out,
+    int n_tiles,
+    int n_ao,
+    int n_bv,
+    int pt_base,
+    size_t tau_stride
+) {
+    const int tid_blk = (int)blockIdx.x;
+    if (tid_blk >= n_tiles || n_bv <= 0) return;
+    const VxcTileItem tile = tiles[tid_blk];
+    const VxcBatchAccumMeta meta = metas[tile.cb];
+    const int M = meta.m_ao;
+    const int B = meta.pt_count;
+    const int i0 = tile.i0;
+    const int j0 = tile.j0;
+    const int tx = (int)threadIdx.x;
+    const int ty = (int)threadIdx.y;
+    const int cur_bv = (n_bv <= 8) ? n_bv : 8;
+
+    __shared__ int s_mui[16];
+    __shared__ int s_muj[16];
+    __shared__ float s_w[8][32];
+    __shared__ float s_gi[16][33];
+    __shared__ float s_gj[16][33];
+
+    if (ty == 0) s_mui[tx] = (i0 + tx < M) ? ao_mu_buf[(size_t)meta.ao_offset + (size_t)(i0 + tx)] : -1;
+    if (ty == 1) s_muj[tx] = (j0 + tx < M) ? ao_mu_buf[(size_t)meta.ao_offset + (size_t)(j0 + tx)] : -1;
+
+    const float* bases[3] = {
+        gx_buf + meta.mat_offset,
+        gy_buf + meta.mat_offset,
+        gz_buf + meta.mat_offset
+    };
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const bool diag_tile = (i0 == j0);
+    const int gi = i0 + ty;
+    const int gj = j0 + ty;
+
+    for (int g0 = 0; g0 < B; g0 += 32) {
+        const int k1 = g0 + tx;
+        const int k2 = k1 + 16;
+        if (ty < cur_bv) {
+            const float* w_row = wv_tau_in + (size_t)ty * tau_stride;
+            s_w[ty][tx]      = (k1 < B) ? w_row[(size_t)(meta.pt_start - pt_base + k1)] : 0.0f;
+            s_w[ty][tx + 16] = (k2 < B) ? w_row[(size_t)(meta.pt_start - pt_base + k2)] : 0.0f;
+        }
+        const int k_end = (B - g0 < 32) ? (B - g0) : 32;
+        for (int axis = 0; axis < 3; ++axis) {
+            const float* ax_b = bases[axis];
+            if (gi < M) {
+                const float* row_i = ax_b + (size_t)gi * (size_t)B;
+                s_gi[ty][tx]      = (k1 < B) ? row_i[k1] : 0.0f;
+                s_gi[ty][tx + 16] = (k2 < B) ? row_i[k2] : 0.0f;
+            } else {
+                s_gi[ty][tx] = 0.0f; s_gi[ty][tx + 16] = 0.0f;
+            }
+            if (!diag_tile) {
+                if (gj < M) {
+                    const float* row_j = ax_b + (size_t)gj * (size_t)B;
+                    s_gj[ty][tx]      = (k1 < B) ? row_j[k1] : 0.0f;
+                    s_gj[ty][tx + 16] = (k2 < B) ? row_j[k2] : 0.0f;
+                } else {
+                    s_gj[ty][tx] = 0.0f; s_gj[ty][tx + 16] = 0.0f;
+                }
+            }
+            __syncthreads();
+            if (i0 + ty < M && j0 + tx < M && (!diag_tile || tx <= ty)) {
+                const float* ri = &s_gi[ty][0];
+                const float* rj = diag_tile ? &s_gi[tx][0] : &s_gj[tx][0];
+                for (int k = 0; k < k_end; ++k) {
+                    const float rr = ri[k] * rj[k];
+                    for (int bv = 0; bv < cur_bv; ++bv) {
+                        acc[bv] = fmaf(s_w[bv][k], rr, acc[bv]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int li = i0 + ty;
+    const int lj = j0 + tx;
+    if (li < M && lj <= li) {
+        const int mu_i = s_mui[ty];
+        const int mu_j = s_muj[tx];
+        if (mu_i >= 0 && mu_j >= 0) {
+            const int r = (mu_i >= mu_j) ? mu_i : mu_j;
+            const int c = (mu_i >= mu_j) ? mu_j : mu_i;
+            const size_t nn = (size_t)n_ao * (size_t)n_ao;
+            const size_t rc = (size_t)r * (size_t)n_ao + (size_t)c;
+            for (int bv = 0; bv < cur_bv; ++bv) {
+                if (acc[bv] != 0.0f) {
+                    atomicAdd(&v_xc_out[(size_t)bv * nn + rc], acc[bv]);
+                }
+            }
+        }
+    }
+}
+
 extern "C" __global__ void vxc_accum_batch_syr2k_f32_kernel(
     const VxcBatchAccumMeta* __restrict__ metas,
     const VxcTileItem* __restrict__ tiles,
@@ -16144,6 +16458,9 @@ struct CudaDriverApi {
     void* fn_vxc_contract_rho_batch_f32_multi = nullptr;
     void* fn_fxc_build_z_f32_multi = nullptr;
     void* fn_vxc_accum_batch_f32_multi = nullptr;
+    void* fn_vxc_contract_rho_tau_batch_f32_multi = nullptr;
+    void* fn_fxc_build_z_mgga_f32_multi = nullptr;
+    void* fn_vxc_accum_tau_batch_f32_multi = nullptr;
     void* fn_xc_hess_part_a_f32 = nullptr;
 
     // L2-cached static tables
@@ -16545,6 +16862,9 @@ struct CudaDriverApi {
         cuModuleGetFunction(&fn_vxc_contract_rho_batch_f32_multi, rij_mod, "vxc_contract_batch_rho_grad_f32_multi_kernel");
         cuModuleGetFunction(&fn_fxc_build_z_f32_multi, rij_mod, "fxc_build_z_from_ao_f32_multi_kernel");
         cuModuleGetFunction(&fn_vxc_accum_batch_f32_multi, rij_mod, "vxc_accum_batch_syr2k_f32_multi_kernel");
+        cuModuleGetFunction(&fn_vxc_contract_rho_tau_batch_f32_multi, rij_mod, "vxc_contract_batch_rho_grad_tau_f32_multi_kernel");
+        cuModuleGetFunction(&fn_fxc_build_z_mgga_f32_multi, rij_mod, "fxc_build_z_mgga_from_ao_f32_multi_kernel");
+        cuModuleGetFunction(&fn_vxc_accum_tau_batch_f32_multi, rij_mod, "vxc_accum_batch_tau_f32_multi_kernel");
         cuModuleGetFunction(&fn_xc_hess_part_a_f32, rij_mod, "xc_hess_part_a_f32_kernel");
 
         if (cuFuncSetAttribute) {
@@ -18508,16 +18828,21 @@ int calchem_cuda_fxc_contract_batch(
     size_t ta_b = (size_t)max_ta * sizeof(VxcTileItem);
     size_t aomu_b = (size_t)max_aos * sizeof(int);
     size_t buf_b = max_mat * elem_sz;
-    const bool want_multi = (!is_mgga && !use_fp64 && n_vecs >= 2
-        && g_drv.fn_vxc_contract_rho_batch_f32_multi
-        && g_drv.fn_fxc_build_z_f32_multi
+    const bool want_multi = (!use_fp64 && n_vecs >= 2
+        && (is_mgga
+            ? (g_drv.fn_vxc_contract_rho_tau_batch_f32_multi
+               && g_drv.fn_fxc_build_z_mgga_f32_multi
+               && g_drv.fn_vxc_accum_tau_batch_f32_multi)
+            : (g_drv.fn_vxc_contract_rho_batch_f32_multi
+               && g_drv.fn_fxc_build_z_f32_multi))
         && g_drv.fn_vxc_accum_batch_f32_multi
         && g_drv.fn_zero_floats
         && g_drv.fn_cast_f32_to_f64);
     int bv_cap = want_multi ? ((n_vecs < 8) ? n_vecs : 8) : 1;
     size_t v_all_elems_est = (size_t)n_vecs * nn;
     size_t v_f32_b = (bv_cap > 1) ? (v_all_elems_est * sizeof(float)) : 0;
-    size_t rg_m_b = (bv_cap > 1) ? ((size_t)bv_cap * (size_t)max_ch_pts * 4 * sizeof(float)) : 0;
+    size_t rg_m_stride_pt = is_mgga ? 5 : 4;
+    size_t rg_m_b = (bv_cap > 1) ? ((size_t)bv_cap * (size_t)max_ch_pts * (rg_m_stride_pt + (is_mgga ? 1 : 0)) * sizeof(float)) : 0;
     size_t z_all_b = (size_t)bv_cap * buf_b;
     size_t peak_b = all_mat_b_in + all_mat_b_out + v_f32_b + metas_b + tr_b + ta_b + aomu_b + 4 * buf_b + z_all_b + rg_m_b;
     int budget_err = -3;
@@ -18670,8 +18995,11 @@ int calchem_cuda_fxc_contract_batch(
 
         // 2. Contract each vector reusing phi, gx, gy, gz directly in VRAM
         if (bv_cap > 1) {
-            size_t rg_stride = rg_chunk_len;
+            size_t ch_pts = (size_t)(ch.pt1 - ch.pt0);
+            size_t rg_stride = is_mgga ? (ch_pts * 5) : rg_chunk_len;
+            size_t tau_stride = ch_pts;
             size_t z_stride = max_mat;
+            uint64_t d_wvt_m = is_mgga ? (ws.d_rg_m + (size_t)bv_cap * (size_t)max_ch_pts * 5 * sizeof(float)) : 0;
             int pt_base = ch.pt0;
             for (int v0 = 0; v0 < n_vecs; v0 += bv_cap) {
                 int cur_bv = (v0 + bv_cap <= n_vecs) ? bv_cap : (n_vecs - v0);
@@ -18687,19 +19015,29 @@ int calchem_cuda_fxc_contract_batch(
                     &ws.d_rg_m, &n_tr, &n_ao, &cur_bv, &pt_base, &rg_stride
                 };
                 auto t_k0 = std::chrono::steady_clock::now();
-                if (g_drv.cuLaunchKernel(g_drv.fn_vxc_contract_rho_batch_f32_multi, (unsigned int)n_tr, 1, 1, 16, 16, 1, 0, nullptr, p_crho_m, nullptr) != 0) return -5;
+                void* fn_crho_m = is_mgga ? g_drv.fn_vxc_contract_rho_tau_batch_f32_multi : g_drv.fn_vxc_contract_rho_batch_f32_multi;
+                if (g_drv.cuLaunchKernel(fn_crho_m, (unsigned int)n_tr, 1, 1, 16, 16, 1, 0, nullptr, p_crho_m, nullptr) != 0) return -5;
                 if (cuda_prof) {
                     g_drv.cuCtxSynchronize();
                     auto t_k1 = std::chrono::steady_clock::now();
                     ms_crho += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
                     t_k0 = t_k1;
                 }
-                void* p_bz_m[13] = {
-                    &ws.d_metas, &ws.d_rg_m, &d_fxc_inv,
-                    &ws.d_phi, &ws.d_gx, &ws.d_gy, &ws.d_gz,
-                    &ws.d_z, &is_gga, &cur_bv, &pt_base, &rg_stride, &z_stride
-                };
-                if (g_drv.cuLaunchKernel(g_drv.fn_fxc_build_z_f32_multi, (unsigned int)n_cb, 1, 1, 128, 1, 1, 0, nullptr, p_bz_m, nullptr) != 0) return -5;
+                if (is_mgga) {
+                    void* p_bz_mm[14] = {
+                        &ws.d_metas, &ws.d_rg_m, &d_fxc_inv,
+                        &ws.d_phi, &ws.d_gx, &ws.d_gy, &ws.d_gz,
+                        &ws.d_z, &d_wvt_m, &cur_bv, &pt_base, &rg_stride, &z_stride, &tau_stride
+                    };
+                    if (g_drv.cuLaunchKernel(g_drv.fn_fxc_build_z_mgga_f32_multi, (unsigned int)n_cb, 1, 1, 128, 1, 1, 0, nullptr, p_bz_mm, nullptr) != 0) return -5;
+                } else {
+                    void* p_bz_m[13] = {
+                        &ws.d_metas, &ws.d_rg_m, &d_fxc_inv,
+                        &ws.d_phi, &ws.d_gx, &ws.d_gy, &ws.d_gz,
+                        &ws.d_z, &is_gga, &cur_bv, &pt_base, &rg_stride, &z_stride
+                    };
+                    if (g_drv.cuLaunchKernel(g_drv.fn_fxc_build_z_f32_multi, (unsigned int)n_cb, 1, 1, 128, 1, 1, 0, nullptr, p_bz_m, nullptr) != 0) return -5;
+                }
                 if (cuda_prof) {
                     g_drv.cuCtxSynchronize();
                     auto t_k1 = std::chrono::steady_clock::now();
@@ -18711,6 +19049,14 @@ int calchem_cuda_fxc_contract_batch(
                     &ws.d_phi, &ws.d_z, &d_v_v, &n_ta, &n_ao, &cur_bv, &z_stride
                 };
                 if (g_drv.cuLaunchKernel(g_drv.fn_vxc_accum_batch_f32_multi, (unsigned int)n_ta, 1, 1, 16, 16, 1, 0, nullptr, p_acc_m, nullptr) != 0) return -5;
+                if (is_mgga) {
+                    void* p_acct_m[13] = {
+                        &ws.d_metas, &ws.d_ta, &ws.d_aomu,
+                        &ws.d_gx, &ws.d_gy, &ws.d_gz,
+                        &d_wvt_m, &d_v_v, &n_ta, &n_ao, &cur_bv, &pt_base, &tau_stride
+                    };
+                    if (g_drv.cuLaunchKernel(g_drv.fn_vxc_accum_tau_batch_f32_multi, (unsigned int)n_ta, 1, 1, 16, 16, 1, 0, nullptr, p_acct_m, nullptr) != 0) return -5;
+                }
                 if (cuda_prof) {
                     g_drv.cuCtxSynchronize();
                     ms_acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_k0).count();
