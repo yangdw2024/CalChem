@@ -101,7 +101,7 @@ jobs:
             echo "CRATES_IO_TOKEN secret not configured; skipping crates.io publish."
             exit 0
           fi
-          CRATES="calchem-model calchem-tensor calchem-basis calchem-cuda calchem-int calchem-dft calchem-scf calchem-prop calchem-tddft calchem-solv calchem-grad calchem-vib calchem-opt calchem-cli"
+          CRATES="calchem-model calchem-tensor calchem-basis calchem-cuda calchem-int calchem-dft calchem-scf calchem-tddft calchem-prop calchem-solv calchem-grad calchem-vib calchem-opt calchem-cli"
           for c in $CRATES; do
             echo "=== Publishing $c ==="
             attempt=1
