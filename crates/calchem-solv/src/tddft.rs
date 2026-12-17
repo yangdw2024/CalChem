@@ -173,6 +173,46 @@ pub fn run_scrf_tddft_with_engines(
     ),
     CalcError,
 > {
+    run_scrf_tddft_inner_with_engines(mol, basis, xc, solv_opts, td_opts, response_mode, true)
+}
+
+/// Executes closed-shell SCRF ground state followed by TD-DFT / TDA in the frozen ground-state
+/// static reaction field (no dynamic LR-PCM kernel), suitable for state-specific `cLR-PCM`
+/// (`CorrectedLR`) correction.
+pub fn run_scrf_tddft_gs_field_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: Option<XcFunctional>,
+    solv_opts: &SolvationOptions,
+    td_opts: &TddftOptions,
+    response_mode: SolvationResponseMode,
+) -> Result<
+    (
+        SolvatedTddftResult,
+        calchem_scf::ScfReusableEngines,
+        Option<MolecularGrid>,
+    ),
+    CalcError,
+> {
+    run_scrf_tddft_inner_with_engines(mol, basis, xc, solv_opts, td_opts, response_mode, false)
+}
+
+fn run_scrf_tddft_inner_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: Option<XcFunctional>,
+    solv_opts: &SolvationOptions,
+    td_opts: &TddftOptions,
+    response_mode: SolvationResponseMode,
+    include_lr_kernel: bool,
+) -> Result<
+    (
+        SolvatedTddftResult,
+        calchem_scf::ScfReusableEngines,
+        Option<MolecularGrid>,
+    ),
+    CalcError,
+> {
     solv_opts.model.validate_native()?;
     if td_opts.n_states == 0 {
         return Err(CalcError::InvalidMolecule(
@@ -222,7 +262,7 @@ pub fn run_scrf_tddft_with_engines(
         &scrf_res.wavefunction,
         xc_and_grid_ref,
         td_opts,
-        Some(&kernel),
+        if include_lr_kernel { Some(&kernel) } else { None },
         Some(&scf_engines),
     )?;
 

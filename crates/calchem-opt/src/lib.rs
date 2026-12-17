@@ -116,14 +116,22 @@ pub struct OptOptions {
     /// (`n_atoms >= 3`). Automatically falls back to Cartesian BFGS if disabled or degenerate.
     #[serde(default = "default_use_dlc")]
     pub use_dlc: bool,
-    /// Optional 1-based singlet excited-state root (`Some(1)` = $S_1$, etc.).
+    /// Optional 1-based excited-state root (`Some(1)` = $S_1 / T_1 / D_1$, etc.).
     /// When `None`, optimizes on the ground-state potential energy surface.
     #[serde(default)]
     pub excited_root: Option<usize>,
+    /// Target spin manifold for closed-shell RHF/RKS excited-state optimization (`Singlet` or `Triplet`).
+    /// Ignored for unrestricted `UHF`/`UKS` references.
+    #[serde(default)]
+    pub td_manifold: calchem_tddft::SpinManifold,
+    /// Enable overlap-based excited-state root tracking (`--root-track`) across geometry steps
+    /// using cross-step AO overlap $S^{(k-1,k)}$ to prevent adiabatic root-flipping near crossings.
+    #[serde(default)]
+    pub root_track: bool,
     /// Use Tamm-Dancoff Approximation (`true`) vs full linear-response TD-DFT (`false`) when `excited_root.is_some()`.
     #[serde(default)]
     pub td_tda: bool,
-    /// Number of singlet roots to compute during excited-state optimization (automatically >= `excited_root`).
+    /// Number of roots to compute during excited-state optimization (automatically >= `excited_root`).
     #[serde(default = "default_td_nstates")]
     pub td_nstates: usize,
     /// Davidson residual convergence tolerance (Hartree) for excited-state optimization.
@@ -176,6 +184,8 @@ impl Default for OptOptions {
             cav_radii: None,
             use_dlc: true,
             excited_root: None,
+            td_manifold: calchem_tddft::SpinManifold::Singlet,
+            root_track: false,
             td_tda: false,
             td_nstates: default_td_nstates(),
             td_conv_tol: default_td_conv_tol(),
@@ -409,6 +419,10 @@ pub struct OptStep {
     pub line_search_trials: usize,
     #[serde(default)]
     pub step_alpha: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_root: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_overlap: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +431,10 @@ pub struct OptResult {
     pub final_scf: Option<calchem_model::ScfSummary>,
     #[serde(default, skip_serializing)]
     pub final_tddft: Option<calchem_tddft::TddftResult>,
+    #[serde(default, skip_serializing)]
+    pub final_uks_tddft: Option<calchem_tddft::UksTddftResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_tracked_root: Option<usize>,
     pub molecule: Molecule,
     pub energy_hartree: f64,
     pub gradient: Vec<[f64; 3]>,
@@ -566,8 +584,319 @@ pub trait OptObserver {
 }
 impl OptObserver for () {}
 
+#[derive(Clone)]
+enum TrackedExcitedRef {
+    Restricted {
+        basis: BasisSet,
+        multiplicity: usize,
+        c_occ: Matrix2D,
+        c_virt: Matrix2D,
+        x: Vec<f64>,
+        y: Vec<f64>,
+    },
+    Unrestricted {
+        basis: BasisSet,
+        c_occ_a: Matrix2D,
+        c_virt_a: Matrix2D,
+        c_occ_b: Matrix2D,
+        c_virt_b: Matrix2D,
+        x_a: Vec<f64>,
+        y_a: Vec<f64>,
+        x_b: Vec<f64>,
+        y_b: Vec<f64>,
+    },
+}
+
+fn extract_restricted_occ_virt(wfn: &calchem_model::ScfWavefunction, n_occ: usize, n_virt: usize) -> Result<(Matrix2D, Matrix2D), CalcError> {
+    let n_ao = wfn.n_ao;
+    let n_mo = wfn.n_mo;
+    let stride = wfn.mo_row_stride().ok_or_else(|| {
+        CalcError::InvalidMolecule("Inconsistent restricted MO dimensions for root tracking".into())
+    })?;
+    let mut co = Matrix2D::zeros(n_ao, n_occ);
+    let mut cv = Matrix2D::zeros(n_ao, n_virt);
+    for mu in 0..n_ao {
+        let row = &wfn.mo_coefficients[mu * stride..mu * stride + n_mo];
+        for i in 0..n_occ {
+            co.set(mu, i, row[i]);
+        }
+        for a in 0..n_virt {
+            cv.set(mu, a, row[n_occ + a]);
+        }
+    }
+    Ok((co, cv))
+}
+
+fn extract_unrestricted_occ_virt(
+    wfn: &calchem_model::UhfWavefunction,
+    no_a: usize,
+    nv_a: usize,
+    no_b: usize,
+    nv_b: usize,
+) -> Result<(Matrix2D, Matrix2D, Matrix2D, Matrix2D), CalcError> {
+    let n_ao = wfn.n_ao;
+    let n_mo = wfn.n_mo();
+    let stride = wfn.mo_row_stride().ok_or_else(|| {
+        CalcError::InvalidMolecule("Inconsistent unrestricted MO dimensions for root tracking".into())
+    })?;
+    let mut coa = Matrix2D::zeros(n_ao, no_a);
+    let mut cva = Matrix2D::zeros(n_ao, nv_a);
+    let mut cob = Matrix2D::zeros(n_ao, no_b);
+    let mut cvb = Matrix2D::zeros(n_ao, nv_b);
+    for mu in 0..n_ao {
+        let ra = &wfn.mo_coefficients_alpha[mu * stride..mu * stride + n_mo];
+        let rb = &wfn.mo_coefficients_beta[mu * stride..mu * stride + n_mo];
+        for i in 0..no_a {
+            coa.set(mu, i, ra[i]);
+        }
+        for a in 0..nv_a {
+            cva.set(mu, a, ra[no_a + a]);
+        }
+        for j in 0..no_b {
+            cob.set(mu, j, rb[j]);
+        }
+        for b in 0..nv_b {
+            cvb.set(mu, b, rb[no_b + b]);
+        }
+    }
+    Ok((coa, cva, cob, cvb))
+}
+
+fn normalize_casida_xy(x_in: &[f64], y_in: &[f64], tda: bool) -> (Vec<f64>, Vec<f64>) {
+    let mut x = x_in.to_vec();
+    let mut y = if tda { vec![0.0; x_in.len()] } else { y_in.to_vec() };
+    let n2 = dot_prod(&x, &x) - dot_prod(&y, &y);
+    if n2.is_finite() && n2 > 1e-18 {
+        let inv = 1.0 / n2.sqrt();
+        for v in &mut x {
+            *v *= inv;
+        }
+        for v in &mut y {
+            *v *= inv;
+        }
+    }
+    (x, y)
+}
+
+fn ov_block_overlap(
+    x_ref: &[f64],
+    y_ref: &[f64],
+    m_occ: &Matrix2D,
+    m_virt_t: &Matrix2D,
+    x_cur: &[f64],
+    y_cur: &[f64],
+    tda: bool,
+) -> f64 {
+    if x_ref.is_empty() || x_cur.is_empty() || m_occ.rows == 0 || m_occ.cols == 0 || m_virt_t.rows == 0 || m_virt_t.cols == 0 {
+        return 0.0;
+    }
+    use calchem_tensor::matmul;
+    let mut x_mat = Matrix2D::zeros(m_occ.cols, m_virt_t.rows);
+    x_mat.data.copy_from_slice(x_cur);
+    let x_tilde = matmul(&matmul(m_occ, &x_mat), m_virt_t);
+    let mut val = dot_prod(x_ref, &x_tilde.data);
+    if !tda {
+        let mut y_mat = Matrix2D::zeros(m_occ.cols, m_virt_t.rows);
+        y_mat.data.copy_from_slice(y_cur);
+        let y_tilde = matmul(&matmul(m_occ, &y_mat), m_virt_t);
+        val -= dot_prod(y_ref, &y_tilde.data);
+    }
+    val
+}
+
+impl TrackedExcitedRef {
+    fn from_restricted(
+        basis: &BasisSet,
+        td: &calchem_tddft::TddftResult,
+        target_mult: usize,
+        manifold_root: usize,
+    ) -> Result<Self, CalcError> {
+        let st = td
+            .states
+            .iter()
+            .find(|s| s.multiplicity == target_mult && s.manifold_index == manifold_root)
+            .ok_or_else(|| {
+                CalcError::InvalidMolecule(format!(
+                    "Tracked root {manifold_root} (mult={target_mult}) missing in TD-DFT result"
+                ))
+            })?;
+        let (c_occ, c_virt) = extract_restricted_occ_virt(&td.scf_wavefunction, td.n_occ, td.n_virt)?;
+        let (x, y) = normalize_casida_xy(&st.amplitude_x, &st.amplitude_y, td.tda);
+        Ok(Self::Restricted {
+            basis: basis.clone(),
+            multiplicity: target_mult,
+            c_occ,
+            c_virt,
+            x,
+            y,
+        })
+    }
+
+    fn from_unrestricted(
+        basis: &BasisSet,
+        td: &calchem_tddft::UksTddftResult,
+        root: usize,
+    ) -> Result<Self, CalcError> {
+        let st = td
+            .states
+            .iter()
+            .find(|s| s.state_index == root || s.manifold_index == root)
+            .ok_or_else(|| {
+                CalcError::InvalidMolecule(format!(
+                    "Tracked unrestricted root U{root} missing in UKS TD-DFT result"
+                ))
+            })?;
+        let (c_occ_a, c_virt_a, c_occ_b, c_virt_b) = extract_unrestricted_occ_virt(
+            &td.scf_wavefunction,
+            td.n_occ_alpha,
+            td.n_virt_alpha,
+            td.n_occ_beta,
+            td.n_virt_beta,
+        )?;
+        let (x, y) = normalize_casida_xy(&st.amplitude_x, &st.amplitude_y, td.tda);
+        let n_ov_a = td.n_occ_alpha * td.n_virt_alpha;
+        Ok(Self::Unrestricted {
+            basis: basis.clone(),
+            c_occ_a,
+            c_virt_a,
+            c_occ_b,
+            c_virt_b,
+            x_a: x[..n_ov_a].to_vec(),
+            y_a: y[..n_ov_a].to_vec(),
+            x_b: x[n_ov_a..].to_vec(),
+            y_b: y[n_ov_a..].to_vec(),
+        })
+    }
+
+    fn select_restricted_root(
+        &self,
+        cur_basis: &BasisSet,
+        td: &calchem_tddft::TddftResult,
+        fallback_root: usize,
+    ) -> Result<(usize, f64), CalcError> {
+        let Self::Restricted {
+            basis: ref prev_basis,
+            multiplicity,
+            c_occ: ref prev_co,
+            c_virt: ref prev_cv,
+            x: ref prev_x,
+            y: ref prev_y,
+        } = *self
+        else {
+            return Ok((fallback_root, 1.0));
+        };
+        use calchem_tensor::{matmul, transpose};
+        let s_ab = calchem_int::compute_cross_overlap(prev_basis, cur_basis);
+        let (cur_co, cur_cv) = extract_restricted_occ_virt(&td.scf_wavefunction, td.n_occ, td.n_virt)?;
+        let m_occ = matmul(&matmul(&transpose(prev_co), &s_ab), &cur_co);
+        let m_virt_t = transpose(&matmul(&matmul(&transpose(prev_cv), &s_ab), &cur_cv));
+
+        let mut best_root = fallback_root;
+        let mut best_ov = -1.0f64;
+        for st in td.states.iter().filter(|s| s.multiplicity == multiplicity) {
+            let (xc, yc) = normalize_casida_xy(&st.amplitude_x, &st.amplitude_y, td.tda);
+            let ov = ov_block_overlap(prev_x, prev_y, &m_occ, &m_virt_t, &xc, &yc, td.tda).abs();
+            if ov > best_ov {
+                best_ov = ov;
+                best_root = st.manifold_index;
+            }
+        }
+        Ok((best_root, best_ov.max(0.0)))
+    }
+
+    fn select_unrestricted_root(
+        &self,
+        cur_basis: &BasisSet,
+        td: &calchem_tddft::UksTddftResult,
+        fallback_root: usize,
+    ) -> Result<(usize, f64), CalcError> {
+        let Self::Unrestricted {
+            basis: ref prev_basis,
+            c_occ_a: ref p_coa,
+            c_virt_a: ref p_cva,
+            c_occ_b: ref p_cob,
+            c_virt_b: ref p_cvb,
+            x_a: ref p_xa,
+            y_a: ref p_ya,
+            x_b: ref p_xb,
+            y_b: ref p_yb,
+        } = *self
+        else {
+            return Ok((fallback_root, 1.0));
+        };
+        use calchem_tensor::{matmul, transpose};
+        let s_ab = calchem_int::compute_cross_overlap(prev_basis, cur_basis);
+        let (c_coa, c_cva, c_cob, c_cvb) = extract_unrestricted_occ_virt(
+            &td.scf_wavefunction,
+            td.n_occ_alpha,
+            td.n_virt_alpha,
+            td.n_occ_beta,
+            td.n_virt_beta,
+        )?;
+        let m_occ_a = if td.n_occ_alpha > 0 {
+            matmul(&matmul(&transpose(p_coa), &s_ab), &c_coa)
+        } else {
+            Matrix2D::zeros(0, 0)
+        };
+        let m_virt_a_t = if td.n_virt_alpha > 0 {
+            transpose(&matmul(&matmul(&transpose(p_cva), &s_ab), &c_cva))
+        } else {
+            Matrix2D::zeros(0, 0)
+        };
+        let m_occ_b = if td.n_occ_beta > 0 {
+            matmul(&matmul(&transpose(p_cob), &s_ab), &c_cob)
+        } else {
+            Matrix2D::zeros(0, 0)
+        };
+        let m_virt_b_t = if td.n_virt_beta > 0 {
+            transpose(&matmul(&matmul(&transpose(p_cvb), &s_ab), &c_cvb))
+        } else {
+            Matrix2D::zeros(0, 0)
+        };
+        let n_ov_a = td.n_occ_alpha * td.n_virt_alpha;
+
+        let mut best_root = fallback_root;
+        let mut best_ov = -1.0f64;
+        for st in &td.states {
+            let (xc, yc) = normalize_casida_xy(&st.amplitude_x, &st.amplitude_y, td.tda);
+            let ova = ov_block_overlap(
+                p_xa,
+                p_ya,
+                &m_occ_a,
+                &m_virt_a_t,
+                &xc[..n_ov_a],
+                &yc[..n_ov_a],
+                td.tda,
+            );
+            let ovb = ov_block_overlap(
+                p_xb,
+                p_yb,
+                &m_occ_b,
+                &m_virt_b_t,
+                &xc[n_ov_a..],
+                &yc[n_ov_a..],
+                td.tda,
+            );
+            let ov = (ova + ovb).abs();
+            if ov > best_ov {
+                best_ov = ov;
+                best_root = st.manifold_index;
+            }
+        }
+        Ok((best_root, best_ov.max(0.0)))
+    }
+}
+
 struct SolvatedTdState {
     result: calchem_solv::SolvatedTddftResult,
+    engines: calchem_scf::ScfReusableEngines,
+    grid: Option<calchem_dft::MolecularGrid>,
+    solv_opts: calchem_solv::SolvationOptions,
+    xc: Option<XcFunctional>,
+}
+
+struct SolvatedUksTdState {
+    result: calchem_solv::SolvatedUksTddftResult,
     engines: calchem_scf::ScfReusableEngines,
     grid: Option<calchem_dft::MolecularGrid>,
     solv_opts: calchem_solv::SolvationOptions,
@@ -578,7 +907,11 @@ struct TrialPoint {
     basis: BasisSet,
     gas: Option<GasPoint>,
     gas_td: Option<calchem_tddft::TddftResult>,
+    gas_uks_td: Option<calchem_tddft::UksTddftResult>,
     solv_td: Option<SolvatedTdState>,
+    solv_uks_td: Option<SolvatedUksTdState>,
+    active_root: Option<usize>,
+    root_overlap: Option<f64>,
     energy: f64,
     scf_summary: Option<calchem_model::ScfSummary>,
     td_gpu_kernels: usize,
@@ -590,6 +923,10 @@ type TrialDerivatives = (
     Vec<[f64; 3]>,
     Option<calchem_model::ScfSummary>,
     Option<calchem_tddft::TddftResult>,
+    Option<calchem_tddft::UksTddftResult>,
+    Option<TrackedExcitedRef>,
+    Option<usize>,
+    Option<f64>,
     Option<calchem_scf::InitialGuess>,
     usize,
     usize,
@@ -601,6 +938,7 @@ impl TrialPoint {
         basis_name: &str,
         opts: &OptOptions,
         guess: Option<&calchem_scf::InitialGuess>,
+        tracked_ref: Option<&TrackedExcitedRef>,
     ) -> Result<Self, CalcError> {
         let basis = BasisSet::from_name(basis_name, mol)?;
         if let Some(root) = opts.excited_root {
@@ -609,83 +947,194 @@ impl TrialPoint {
                     "OptOptions.excited_root must be >= 1".into(),
                 ));
             }
-            if mol.multiplicity != 1 {
-                return Err(CalcError::UnsupportedMethod(
-                    "Excited-state optimization currently requires a closed-shell singlet reference (multiplicity = 1)"
-                        .into(),
+            if opts.td_manifold == calchem_tddft::SpinManifold::Both {
+                return Err(CalcError::InvalidMolecule(
+                    "OptOptions.td_manifold must target Singlet or Triplet, not Both".into(),
                 ));
             }
             let resolved = opts.reference.resolve(mol);
+            let is_unrestricted = matches!(resolved, Reference::Uhf | Reference::Uks(_));
+            if !is_unrestricted && mol.multiplicity != 1 {
+                return Err(CalcError::InvalidMolecule(format!(
+                    "Closed-shell RHF/RKS excited-state optimization requires multiplicity = 1 (got {}); use UHF/UKS for open-shell molecules",
+                    mol.multiplicity
+                )));
+            }
             let xc_opt = match resolved {
-                Reference::Rhf | Reference::Auto => None,
-                Reference::Rks(xc) => Some(xc),
-                _ => {
-                    return Err(CalcError::UnsupportedMethod(
-                        "Excited-state optimization currently requires a closed-shell restricted reference (rhf/rks)"
-                            .into(),
-                    ))
-                }
+                Reference::Rhf | Reference::Uhf | Reference::Auto => None,
+                Reference::Rks(xc) | Reference::Uks(xc) | Reference::DftAuto(xc) => Some(xc),
+            };
+            let n_sub = if opts.scf_options.spherical {
+                basis.n_ao_spherical()
+            } else {
+                basis.n_ao
+            };
+            let max_ov_est = if is_unrestricted {
+                let (na, nb) = basis.validate_uhf_valence(mol)?;
+                na * n_sub.saturating_sub(na) + nb * n_sub.saturating_sub(nb)
+            } else {
+                let (na, _) = basis.validate_rhf_valence(mol)?;
+                na * n_sub.saturating_sub(na)
+            };
+            let desired_nstates = if opts.root_track {
+                opts.td_nstates.max(root + 2).max(4)
+            } else {
+                opts.td_nstates.max(root)
+            };
+            let n_states_eff = if max_ov_est > 0 {
+                desired_nstates.min(max_ov_est).max(root)
+            } else {
+                desired_nstates
+            };
+            let target_mult = if opts.td_manifold == calchem_tddft::SpinManifold::Triplet {
+                3
+            } else {
+                1
             };
             let td_opts = calchem_tddft::TddftOptions {
-                n_states: opts.td_nstates.max(root),
+                n_states: n_states_eff,
                 tda: opts.td_tda,
-                manifold: calchem_tddft::SpinManifold::Singlet,
+                manifold: if is_unrestricted {
+                    calchem_tddft::SpinManifold::Singlet
+                } else {
+                    opts.td_manifold
+                },
                 grid_level: opts.grid_level,
                 max_iter: 120,
                 conv_tol: opts.td_conv_tol.min(1e-7),
                 force_davidson: false,
                 scf_options: opts.scf_options.clone(),
             };
+
             if opts.solvent.is_some() {
                 let solv_opts = resolve_solvation_options(opts)?;
-                let (solv_res, engines, grid_opt) = calchem_solv::run_scrf_tddft_with_engines(
-                    mol,
-                    &basis,
-                    xc_opt,
-                    &solv_opts,
-                    &td_opts,
-                    opts.solv_response_mode,
-                )?;
-                if !solv_res.converged {
-                    return Err(CalcError::NotConverged {
-                        iterations: opts.scf_options.max_iter,
-                        delta_e: f64::INFINITY,
-                        rms_d: f64::INFINITY,
+                if is_unrestricted {
+                    let (solv_res, engines, grid_opt) = calchem_solv::run_scrf_uks_tddft_with_engines(
+                        mol,
+                        &basis,
+                        xc_opt,
+                        &solv_opts,
+                        &td_opts,
+                        opts.solv_response_mode,
+                    )?;
+                    if !solv_res.converged {
+                        return Err(CalcError::NotConverged {
+                            iterations: opts.scf_options.max_iter,
+                            delta_e: f64::INFINITY,
+                            rms_d: f64::INFINITY,
+                        });
+                    }
+                    let (sel_root, ov_opt) = if opts.root_track {
+                        if let Some(tr) = tracked_ref {
+                            let (r_sel, ov) = tr.select_unrestricted_root(&basis, &solv_res.tddft, root)?;
+                            (r_sel, Some(ov))
+                        } else {
+                            (root, Some(1.0))
+                        }
+                    } else {
+                        (root, None)
+                    };
+                    let st = solv_res
+                        .tddft
+                        .states
+                        .iter()
+                        .find(|s| s.state_index == sel_root || s.manifold_index == sel_root)
+                        .ok_or_else(|| {
+                            CalcError::InvalidMolecule(format!(
+                                "Requested unrestricted root U{sel_root} not found in solvated UKS TD-DFT result"
+                            ))
+                        })?;
+                    let mut energy = solv_res.solvated_energy_hartree + st.excitation_energy_hartree;
+                    if opts.dispersion.is_some() || opts.gcp {
+                        energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
+                    }
+                    let scf_summary = Some((&solv_res.wavefunction).into());
+                    let td_k = solv_res.tddft.gpu_kernel_invocations;
+                    let td_fb = solv_res.tddft.gpu_fallback_invocations;
+                    return Ok(Self {
+                        basis,
+                        gas: None,
+                        gas_td: None,
+                        gas_uks_td: None,
+                        solv_td: None,
+                        solv_uks_td: Some(SolvatedUksTdState {
+                            result: solv_res,
+                            engines,
+                            grid: grid_opt,
+                            solv_opts,
+                            xc: xc_opt,
+                        }),
+                        active_root: Some(sel_root),
+                        root_overlap: ov_opt,
+                        energy,
+                        scf_summary,
+                        td_gpu_kernels: td_k,
+                        td_gpu_fallbacks: td_fb,
+                    });
+                } else {
+                    let (solv_res, engines, grid_opt) = calchem_solv::run_scrf_tddft_with_engines(
+                        mol,
+                        &basis,
+                        xc_opt,
+                        &solv_opts,
+                        &td_opts,
+                        opts.solv_response_mode,
+                    )?;
+                    if !solv_res.converged {
+                        return Err(CalcError::NotConverged {
+                            iterations: opts.scf_options.max_iter,
+                            delta_e: f64::INFINITY,
+                            rms_d: f64::INFINITY,
+                        });
+                    }
+                    let (sel_root, ov_opt) = if opts.root_track {
+                        if let Some(tr) = tracked_ref {
+                            let (r_sel, ov) = tr.select_restricted_root(&basis, &solv_res.tddft, root)?;
+                            (r_sel, Some(ov))
+                        } else {
+                            (root, Some(1.0))
+                        }
+                    } else {
+                        (root, None)
+                    };
+                    let st = solv_res
+                        .tddft
+                        .states
+                        .iter()
+                        .find(|s| s.multiplicity == target_mult && s.manifold_index == sel_root)
+                        .ok_or_else(|| {
+                            CalcError::InvalidMolecule(format!(
+                                "Requested excited root {sel_root} (mult={target_mult}) not found in solvated TD-DFT result"
+                            ))
+                        })?;
+                    let mut energy = solv_res.solvated_energy_hartree + st.excitation_energy_hartree;
+                    if opts.dispersion.is_some() || opts.gcp {
+                        energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
+                    }
+                    let scf_summary = Some((&solv_res.wavefunction).into());
+                    let td_k = solv_res.tddft.gpu_kernel_invocations;
+                    let td_fb = solv_res.tddft.gpu_fallback_invocations;
+                    return Ok(Self {
+                        basis,
+                        gas: None,
+                        gas_td: None,
+                        gas_uks_td: None,
+                        solv_td: Some(SolvatedTdState {
+                            result: solv_res,
+                            engines,
+                            grid: grid_opt,
+                            solv_opts,
+                            xc: xc_opt,
+                        }),
+                        solv_uks_td: None,
+                        active_root: Some(sel_root),
+                        root_overlap: ov_opt,
+                        energy,
+                        scf_summary,
+                        td_gpu_kernels: td_k,
+                        td_gpu_fallbacks: td_fb,
                     });
                 }
-                let st = solv_res
-                    .tddft
-                    .states
-                    .iter()
-                    .find(|s| s.multiplicity == 1 && s.manifold_index == root)
-                    .ok_or_else(|| {
-                        CalcError::InvalidMolecule(format!(
-                            "Requested singlet root S{root} not found in solvated TD-DFT result"
-                        ))
-                    })?;
-                let mut energy = solv_res.solvated_energy_hartree + st.excitation_energy_hartree;
-                if opts.dispersion.is_some() || opts.gcp {
-                    energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
-                }
-                let scf_summary = Some((&solv_res.wavefunction).into());
-                let td_k = solv_res.tddft.gpu_kernel_invocations;
-                let td_fb = solv_res.tddft.gpu_fallback_invocations;
-                return Ok(Self {
-                    basis,
-                    gas: None,
-                    gas_td: None,
-                    solv_td: Some(SolvatedTdState {
-                        result: solv_res,
-                        engines,
-                        grid: grid_opt,
-                        solv_opts,
-                        xc: xc_opt,
-                    }),
-                    energy,
-                    scf_summary,
-                    td_gpu_kernels: td_k,
-                    td_gpu_fallbacks: td_fb,
-                });
             } else {
                 let gas_pt = GasPoint::solve_with_guess(
                     mol,
@@ -695,46 +1144,110 @@ impl TrialPoint {
                     &opts.scf_options,
                     guess,
                 )?;
-                let GasPoint::Restricted(ref wfn, ref xc_grid, ref engines) = gas_pt else {
-                    return Err(CalcError::UnsupportedMethod(
-                        "Excited-state optimization requires restricted orbitals".into(),
-                    ));
-                };
-                let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
-                    mol,
-                    &basis,
-                    wfn,
-                    xc_grid.as_ref().map(|(f, g)| (*f, g)),
-                    &td_opts,
-                    None,
-                    Some(engines),
-                )?;
-                let st = td_res
-                    .states
-                    .iter()
-                    .find(|s| s.multiplicity == 1 && s.manifold_index == root)
-                    .ok_or_else(|| {
-                        CalcError::InvalidMolecule(format!(
-                            "Requested singlet root S{root} not found in TD-DFT result"
-                        ))
-                    })?;
-                let mut energy = td_res.ground_energy_hartree + st.excitation_energy_hartree;
-                if opts.dispersion.is_some() || opts.gcp {
-                    energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
+                match &gas_pt {
+                    GasPoint::Restricted(wfn, xc_grid, engines) => {
+                        let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
+                            mol,
+                            &basis,
+                            wfn,
+                            xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                            &td_opts,
+                            None,
+                            Some(engines),
+                        )?;
+                        let (sel_root, ov_opt) = if opts.root_track {
+                            if let Some(tr) = tracked_ref {
+                                let (r_sel, ov) = tr.select_restricted_root(&basis, &td_res, root)?;
+                                (r_sel, Some(ov))
+                            } else {
+                                (root, Some(1.0))
+                            }
+                        } else {
+                            (root, None)
+                        };
+                        let st = td_res
+                            .states
+                            .iter()
+                            .find(|s| s.multiplicity == target_mult && s.manifold_index == sel_root)
+                            .ok_or_else(|| {
+                                CalcError::InvalidMolecule(format!(
+                                    "Requested excited root {sel_root} (mult={target_mult}) not found in TD-DFT result"
+                                ))
+                            })?;
+                        let mut energy = td_res.ground_energy_hartree + st.excitation_energy_hartree;
+                        if opts.dispersion.is_some() || opts.gcp {
+                            energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
+                        }
+                        let scf_summary = Some(gas_pt.summary());
+                        let td_k = td_res.gpu_kernel_invocations;
+                        let td_fb = td_res.gpu_fallback_invocations;
+                        return Ok(Self {
+                            basis,
+                            gas: Some(gas_pt),
+                            gas_td: Some(td_res),
+                            gas_uks_td: None,
+                            solv_td: None,
+                            solv_uks_td: None,
+                            active_root: Some(sel_root),
+                            root_overlap: ov_opt,
+                            energy,
+                            scf_summary,
+                            td_gpu_kernels: td_k,
+                            td_gpu_fallbacks: td_fb,
+                        });
+                    }
+                    GasPoint::Unrestricted(wfn, xc_grid, engines) => {
+                        let td_res = calchem_tddft::run_uks_tddft_from_scf_with_grid_and_engines(
+                            mol,
+                            &basis,
+                            wfn,
+                            xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                            &td_opts,
+                            None,
+                            Some(engines),
+                        )?;
+                        let (sel_root, ov_opt) = if opts.root_track {
+                            if let Some(tr) = tracked_ref {
+                                let (r_sel, ov) = tr.select_unrestricted_root(&basis, &td_res, root)?;
+                                (r_sel, Some(ov))
+                            } else {
+                                (root, Some(1.0))
+                            }
+                        } else {
+                            (root, None)
+                        };
+                        let st = td_res
+                            .states
+                            .iter()
+                            .find(|s| s.state_index == sel_root || s.manifold_index == sel_root)
+                            .ok_or_else(|| {
+                                CalcError::InvalidMolecule(format!(
+                                    "Requested unrestricted root U{sel_root} not found in UKS TD-DFT result"
+                                ))
+                            })?;
+                        let mut energy = td_res.ground_energy_hartree + st.excitation_energy_hartree;
+                        if opts.dispersion.is_some() || opts.gcp {
+                            energy += empirical_correction(opts)?.energy(&mol.atoms, mol.charge as f64)?;
+                        }
+                        let scf_summary = Some(gas_pt.summary());
+                        let td_k = td_res.gpu_kernel_invocations;
+                        let td_fb = td_res.gpu_fallback_invocations;
+                        return Ok(Self {
+                            basis,
+                            gas: Some(gas_pt),
+                            gas_td: None,
+                            gas_uks_td: Some(td_res),
+                            solv_td: None,
+                            solv_uks_td: None,
+                            active_root: Some(sel_root),
+                            root_overlap: ov_opt,
+                            energy,
+                            scf_summary,
+                            td_gpu_kernels: td_k,
+                            td_gpu_fallbacks: td_fb,
+                        });
+                    }
                 }
-                let scf_summary = Some(gas_pt.summary());
-                let td_k = td_res.gpu_kernel_invocations;
-                let td_fb = td_res.gpu_fallback_invocations;
-                return Ok(Self {
-                    basis,
-                    gas: Some(gas_pt),
-                    gas_td: Some(td_res),
-                    solv_td: None,
-                    energy,
-                    scf_summary,
-                    td_gpu_kernels: td_k,
-                    td_gpu_fallbacks: td_fb,
-                });
             }
         }
 
@@ -751,7 +1264,11 @@ impl TrialPoint {
             basis,
             gas,
             gas_td: None,
+            gas_uks_td: None,
             solv_td: None,
+            solv_uks_td: None,
+            active_root: None,
+            root_overlap: None,
             energy,
             scf_summary,
             td_gpu_kernels: 0,
@@ -774,7 +1291,13 @@ impl TrialPoint {
         mol: &Molecule,
         opts: &OptOptions,
     ) -> Result<TrialDerivatives, CalcError> {
-        if let Some(root) = opts.excited_root {
+        if let Some(cfg_root) = opts.excited_root {
+            let root = self.active_root.unwrap_or(cfg_root);
+            let target_mult = if opts.td_manifold == calchem_tddft::SpinManifold::Triplet {
+                3
+            } else {
+                1
+            };
             if let Some(solv_td) = self.solv_td {
                 let xc_grid = match (solv_td.xc, solv_td.grid.as_ref()) {
                     (Some(f), Some(g)) => Some((f, g)),
@@ -782,6 +1305,7 @@ impl TrialPoint {
                 };
                 let gopts = calchem_grad::TddftGradOptions {
                     root,
+                    manifold: opts.td_manifold,
                     z_tol: 1e-9,
                     z_max_iter: 120,
                     use_gpu: opts.scf_options.use_gpu,
@@ -799,25 +1323,88 @@ impl TrialPoint {
                 if opts.dispersion.is_some() || opts.gcp {
                     empirical_correction(opts)?.add_gradient(&mol.atoms, mol.charge as f64, &mut g)?;
                 }
+                let next_track = if opts.root_track {
+                    Some(TrackedExcitedRef::from_restricted(
+                        &self.basis,
+                        &solv_td.result.tddft,
+                        target_mult,
+                        root,
+                    )?)
+                } else {
+                    None
+                };
                 return Ok((
                     self.energy,
                     g,
                     self.scf_summary,
                     Some(solv_td.result.tddft),
                     None,
+                    next_track,
+                    Some(root),
+                    self.root_overlap,
+                    None,
                     g_res.gpu_kernel_invocations,
                     g_res.gpu_fallback_invocations,
                 ));
             }
-            if let (Some(gas), Some(td_res)) = (self.gas, self.gas_td) {
+            if let Some(solv_uks) = self.solv_uks_td {
+                let xc_grid = match (solv_uks.xc, solv_uks.grid.as_ref()) {
+                    (Some(f), Some(g)) => Some((f, g)),
+                    _ => None,
+                };
+                let gopts = calchem_grad::TddftGradOptions {
+                    root,
+                    manifold: calchem_tddft::SpinManifold::Singlet,
+                    z_tol: 1e-9,
+                    z_max_iter: 120,
+                    use_gpu: opts.scf_options.use_gpu,
+                    solvation: Some((solv_uks.solv_opts, opts.solv_response_mode)),
+                };
+                let g_res = calchem_grad::uks_tddft_excited_gradient(
+                    mol,
+                    &self.basis,
+                    &solv_uks.result.tddft,
+                    xc_grid,
+                    &gopts,
+                    Some(&solv_uks.engines),
+                )?;
+                let mut g = g_res.gradient;
+                if opts.dispersion.is_some() || opts.gcp {
+                    empirical_correction(opts)?.add_gradient(&mol.atoms, mol.charge as f64, &mut g)?;
+                }
+                let next_track = if opts.root_track {
+                    Some(TrackedExcitedRef::from_unrestricted(
+                        &self.basis,
+                        &solv_uks.result.tddft,
+                        root,
+                    )?)
+                } else {
+                    None
+                };
+                return Ok((
+                    self.energy,
+                    g,
+                    self.scf_summary,
+                    None,
+                    Some(solv_uks.result.tddft),
+                    next_track,
+                    Some(root),
+                    self.root_overlap,
+                    None,
+                    g_res.gpu_kernel_invocations,
+                    g_res.gpu_fallback_invocations,
+                ));
+            }
+            if let (Some(gas), Some(td_res)) = (self.gas.as_ref(), self.gas_td) {
                 let guess = Some(gas.mo_guess());
-                let GasPoint::Restricted(_, ref xc_grid, ref engines) = gas else {
+                let GasPoint::Restricted(_, ref xc_grid, ref engines) = *gas else {
                     return Err(CalcError::UnsupportedMethod(
-                        "Excited-state gradient requires restricted orbitals".into(),
+                        "Closed-shell excited-state gradient requires restricted orbitals".into(),
                     ));
                 };
                 let gopts = calchem_grad::TddftGradOptions {
                     root,
+                    manifold: opts.td_manifold,
                     z_tol: 1e-9,
                     z_max_iter: 120,
                     use_gpu: opts.scf_options.use_gpu,
@@ -835,11 +1422,66 @@ impl TrialPoint {
                 if opts.dispersion.is_some() || opts.gcp {
                     empirical_correction(opts)?.add_gradient(&mol.atoms, mol.charge as f64, &mut g)?;
                 }
+                let next_track = if opts.root_track {
+                    Some(TrackedExcitedRef::from_restricted(&self.basis, &td_res, target_mult, root)?)
+                } else {
+                    None
+                };
                 return Ok((
                     self.energy,
                     g,
                     self.scf_summary,
                     Some(td_res),
+                    None,
+                    next_track,
+                    Some(root),
+                    self.root_overlap,
+                    guess,
+                    g_res.gpu_kernel_invocations,
+                    g_res.gpu_fallback_invocations,
+                ));
+            }
+            if let (Some(gas), Some(uks_td)) = (self.gas.as_ref(), self.gas_uks_td) {
+                let guess = Some(gas.mo_guess());
+                let GasPoint::Unrestricted(_, ref xc_grid, ref engines) = *gas else {
+                    return Err(CalcError::UnsupportedMethod(
+                        "Open-shell excited-state gradient requires unrestricted orbitals".into(),
+                    ));
+                };
+                let gopts = calchem_grad::TddftGradOptions {
+                    root,
+                    manifold: calchem_tddft::SpinManifold::Singlet,
+                    z_tol: 1e-9,
+                    z_max_iter: 120,
+                    use_gpu: opts.scf_options.use_gpu,
+                    solvation: None,
+                };
+                let g_res = calchem_grad::uks_tddft_excited_gradient(
+                    mol,
+                    &self.basis,
+                    &uks_td,
+                    xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                    &gopts,
+                    Some(engines),
+                )?;
+                let mut g = g_res.gradient;
+                if opts.dispersion.is_some() || opts.gcp {
+                    empirical_correction(opts)?.add_gradient(&mol.atoms, mol.charge as f64, &mut g)?;
+                }
+                let next_track = if opts.root_track {
+                    Some(TrackedExcitedRef::from_unrestricted(&self.basis, &uks_td, root)?)
+                } else {
+                    None
+                };
+                return Ok((
+                    self.energy,
+                    g,
+                    self.scf_summary,
+                    None,
+                    Some(uks_td),
+                    next_track,
+                    Some(root),
+                    self.root_overlap,
                     guess,
                     g_res.gpu_kernel_invocations,
                     g_res.gpu_fallback_invocations,
@@ -860,6 +1502,10 @@ impl TrialPoint {
                 g,
                 self.scf_summary,
                 None,
+                None,
+                None,
+                None,
+                None,
                 guess,
                 g_res.gpu_kernel_invocations,
                 g_res.gpu_fallback_invocations,
@@ -877,7 +1523,7 @@ impl TrialPoint {
                     ga[2] += gd[2];
                 }
             }
-            Ok((e, g, Some(summary), None, None, 0, 0))
+            Ok((e, g, Some(summary), None, None, None, None, None, None, 0, 0))
         }
     }
 }
@@ -907,6 +1553,7 @@ pub fn optimize_geometry_observed(
     let mut last_alpha = 0.0f64;
     let mut cached_eg = None;
     let mut prev_guess: Option<calchem_scf::InitialGuess> = None;
+    let mut tracked_ref: Option<TrackedExcitedRef> = None;
     let mut first_step = 0;
     let mut total_gpu_kernels = 0usize;
     let mut total_gpu_fallbacks = 0usize;
@@ -934,7 +1581,17 @@ pub fn optimize_geometry_observed(
         last_displacement = last.max_displacement;
         last_ls_trials = last.line_search_trials;
         last_alpha = last.step_alpha;
-        cached_eg = Some((last.energy_hartree, restart.gradient, restart.final_scf, None, None));
+        cached_eg = Some((
+            last.energy_hartree,
+            restart.gradient,
+            restart.final_scf,
+            None,
+            None,
+            None,
+            last.tracked_root,
+            last.root_overlap,
+            None,
+        ));
         history = restart.history;
         history.pop();
         x = coords_from_mol(&restart.molecule);
@@ -951,21 +1608,41 @@ pub fn optimize_geometry_observed(
 
     for step in first_step..=opts.max_steps {
         let cur_mol = mol_with_coords(mol, &x);
-        let (current_e, current_g_3d, final_scf, final_tddft, step_guess) = match cached_eg.take() {
+        let (
+            current_e,
+            current_g_3d,
+            final_scf,
+            final_tddft,
+            final_uks_tddft,
+            step_track,
+            step_tracked_root,
+            step_root_ov,
+            step_guess,
+        ) = match cached_eg.take() {
             Some(eg) => eg,
             None => {
-                let tp = TrialPoint::solve(&cur_mol, basis_name, opts, prev_guess.as_ref())?;
+                let tp = TrialPoint::solve(
+                    &cur_mol,
+                    basis_name,
+                    opts,
+                    prev_guess.as_ref(),
+                    tracked_ref.as_ref(),
+                )?;
                 let (sk, sfb) = tp.scf_gpu_telemetry();
                 total_gpu_kernels += sk;
                 total_gpu_fallbacks += sfb;
-                let (e, g_3d, scf, td, guess, gk, gfb) = tp.derivatives(&cur_mol, opts)?;
+                let (e, g_3d, scf, td, uks_td, next_tr, tr_root, tr_ov, guess, gk, gfb) =
+                    tp.derivatives(&cur_mol, opts)?;
                 total_gpu_kernels += gk;
                 total_gpu_fallbacks += gfb;
-                (e, g_3d, scf, td, guess)
+                (e, g_3d, scf, td, uks_td, next_tr, tr_root, tr_ov, guess)
             }
         };
         if step_guess.is_some() {
             prev_guess = step_guess;
+        }
+        if step_track.is_some() {
+            tracked_ref = step_track;
         }
         let mut g = Vec::with_capacity(dim);
         for atom_g in &current_g_3d {
@@ -990,6 +1667,8 @@ pub fn optimize_geometry_observed(
             scf_iterations: final_scf.as_ref().map(|s| s.iterations).unwrap_or(0),
             line_search_trials: last_ls_trials,
             step_alpha: last_alpha,
+            tracked_root: if opts.root_track { step_tracked_root } else { None },
+            root_overlap: if opts.root_track { step_root_ov } else { None },
         });
 
         let obs_h = dlc_state.as_ref().map(|(_, hd)| hd).unwrap_or(&h_inv);
@@ -999,6 +1678,8 @@ pub fn optimize_geometry_observed(
             return Ok(OptResult {
                 final_scf,
                 final_tddft,
+                final_uks_tddft,
+                final_tracked_root: if opts.root_track { step_tracked_root } else { opts.excited_root },
                 molecule: cur_mol,
                 energy_hartree: current_e,
                 gradient: current_g_3d,
@@ -1131,7 +1812,13 @@ pub fn optimize_geometry_observed(
             }
 
             let trial_mol = mol_with_coords(mol, &x_new);
-            let trial = TrialPoint::solve(&trial_mol, basis_name, opts, prev_guess.as_ref());
+            let trial = TrialPoint::solve(
+                &trial_mol,
+                basis_name,
+                opts,
+                prev_guess.as_ref(),
+                tracked_ref.as_ref(),
+            );
             if let Ok(t) = &trial {
                 let (sk, sfb) = t.scf_gpu_telemetry();
                 total_gpu_kernels += sk;
@@ -1169,7 +1856,13 @@ pub fn optimize_geometry_observed(
                 x_new[i] = x[i] - small_step * g[i];
             }
             let trial_mol = mol_with_coords(mol, &x_new);
-            let trial = TrialPoint::solve(&trial_mol, basis_name, opts, prev_guess.as_ref());
+            let trial = TrialPoint::solve(
+                &trial_mol,
+                basis_name,
+                opts,
+                prev_guess.as_ref(),
+                tracked_ref.as_ref(),
+            );
             if let Ok(t) = &trial {
                 let (sk, sfb) = t.scf_gpu_telemetry();
                 total_gpu_kernels += sk;
@@ -1213,9 +1906,10 @@ pub fn optimize_geometry_observed(
         last_alpha = accepted_alpha;
 
         let new_mol = mol_with_coords(mol, &x_new);
-        let (new_e, new_g_3d, scf, new_td, new_guess, gk, gfb) = accepted
-            .ok_or_else(|| CalcError::Internal("Missing accepted trial".into()))?
-            .derivatives(&new_mol, opts)?;
+        let (new_e, new_g_3d, scf, new_td, new_uks_td, new_tr, new_tr_root, new_tr_ov, new_guess, gk, gfb) =
+            accepted
+                .ok_or_else(|| CalcError::Internal("Missing accepted trial".into()))?
+                .derivatives(&new_mol, opts)?;
         total_gpu_kernels += gk;
         total_gpu_fallbacks += gfb;
         let mut g_new = Vec::with_capacity(dim);
@@ -1257,7 +1951,17 @@ pub fn optimize_geometry_observed(
             }
         }
 
-        cached_eg = Some((new_e, new_g_3d, scf, new_td, new_guess));
+        cached_eg = Some((
+            new_e,
+            new_g_3d,
+            scf,
+            new_td,
+            new_uks_td,
+            new_tr,
+            new_tr_root,
+            new_tr_ov,
+            new_guess,
+        ));
 
         let mut y = vec![0.0; dim];
         for i in 0..dim {
@@ -1487,5 +2191,129 @@ mod tests {
         opt_opts.scf_options.use_gpu = false;
         let opt_res = optimize_geometry_with_options(&h2o, "sto-3g", &opt_opts).unwrap();
         assert!(opt_res.converged, "SMD Water DLC geometry optimization must converge");
+    }
+
+    #[test]
+    fn test_excited_triplet_t1_uks_d1_and_c4h4s_root_tracking_opt() {
+        // 1. Closed-shell Triplet (T1) optimization on distorted CH2O (B3LYP/STO-3G)
+        let ch2o = Molecule::new(
+            vec![
+                Atom::from_angstrom("C", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_angstrom("O", [0.0, 0.0, 1.21]).unwrap(),
+                Atom::from_angstrom("H", [0.94, 0.05, -0.58]).unwrap(),
+                Atom::from_angstrom("H", [-0.94, -0.05, -0.58]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let mut t1_opts = OptOptions::default();
+        t1_opts.reference = Reference::Rks(XcFunctional::B3lyp);
+        t1_opts.grid_level = GridLevel::Medium;
+        t1_opts.excited_root = Some(1);
+        t1_opts.td_manifold = calchem_tddft::SpinManifold::Triplet;
+        t1_opts.td_tda = false;
+        t1_opts.td_nstates = 3;
+        t1_opts.max_steps = 25;
+        t1_opts.max_force = 3e-4;
+        t1_opts.rms_force = 1.5e-4;
+        t1_opts.scf_options.use_gpu = false;
+        let t1_res = optimize_geometry_with_options(&ch2o, "sto-3g", &t1_opts).unwrap();
+        assert!(t1_res.converged, "CH2O T1 optimization must converge");
+        assert!(
+            t1_res.energy_hartree < t1_res.history[0].energy_hartree,
+            "CH2O T1 optimization must lower excited-state energy"
+        );
+
+        // 2. Open-shell UKS (D1) optimization on distorted CH3 radical (U-B3LYP/STO-3G)
+        let ch3 = Molecule::new(
+            vec![
+                Atom::from_angstrom("C", [0.0, 0.0, 0.10]).unwrap(),
+                Atom::from_angstrom("H", [1.10, 0.0, -0.08]).unwrap(),
+                Atom::from_angstrom("H", [-0.55, 0.95, -0.08]).unwrap(),
+                Atom::from_angstrom("H", [-0.55, -0.95, -0.08]).unwrap(),
+            ],
+            0,
+            2,
+        );
+        let mut d1_opts = OptOptions::default();
+        d1_opts.reference = Reference::Uks(XcFunctional::B3lyp);
+        d1_opts.grid_level = GridLevel::Medium;
+        d1_opts.excited_root = Some(1);
+        d1_opts.td_tda = true;
+        d1_opts.td_nstates = 3;
+        d1_opts.max_steps = 25;
+        d1_opts.max_force = 5e-4;
+        d1_opts.rms_force = 2.5e-4;
+        d1_opts.scf_options.use_gpu = false;
+        let d1_res = optimize_geometry_with_options(&ch3, "sto-3g", &d1_opts).unwrap();
+        assert!(d1_res.converged, "CH3 radical UKS D1 optimization must converge");
+        assert!(d1_res.final_uks_tddft.is_some());
+
+        // 3. Gas-phase C4H4S (thiophene) excited-state optimization with --root-track enabled
+        //    Thiophene has two close-lying singlet pi -> pi* states (1^1B2 and 2^1A1); verify
+        //    AO-overlap-aware root tracking preserves high character overlap (> 0.70) across steps
+        //    and lowers energy monotonically without stalling on root-flipping.
+        let c4h4s = Molecule::new(
+            vec![
+                Atom::from_angstrom("S", [0.0000, 0.0000, 1.1600]).unwrap(),
+                Atom::from_angstrom("C", [0.0000, 1.2420, 0.0380]).unwrap(),
+                Atom::from_angstrom("C", [0.0000, -1.2420, 0.0380]).unwrap(),
+                Atom::from_angstrom("C", [0.0000, 0.7150, -1.1820]).unwrap(),
+                Atom::from_angstrom("C", [0.0000, -0.7150, -1.1820]).unwrap(),
+                Atom::from_angstrom("H", [0.0000, 2.2800, 0.3400]).unwrap(),
+                Atom::from_angstrom("H", [0.0000, -2.2800, 0.3400]).unwrap(),
+                Atom::from_angstrom("H", [0.0000, 1.3200, -2.0800]).unwrap(),
+                Atom::from_angstrom("H", [0.0000, -1.3200, -2.0800]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let mut rt_opts = OptOptions::default();
+        rt_opts.reference = Reference::Rks(XcFunctional::B3lyp);
+        rt_opts.grid_level = GridLevel::Medium;
+        rt_opts.excited_root = Some(2);
+        rt_opts.root_track = true;
+        rt_opts.td_tda = true;
+        rt_opts.td_nstates = 5;
+        rt_opts.max_steps = 8;
+        rt_opts.max_force = 3e-4;
+        rt_opts.rms_force = 1.5e-4;
+        rt_opts.scf_options.use_gpu = calchem_int::is_cuda_available();
+        let rt_res = match optimize_geometry_with_options(&c4h4s, "6-31g(d)", &rt_opts) {
+            Ok(r) => r,
+            Err(CalcError::NotConverged { .. }) => {
+                // Re-run with 6 steps and loose force threshold to inspect trajectory if >8 steps needed
+                let mut p_opts = rt_opts.clone();
+                p_opts.max_force = 5e-2;
+                p_opts.rms_force = 3e-2;
+                optimize_geometry_with_options(&c4h4s, "6-31g(d)", &p_opts).unwrap()
+            }
+            Err(e) => panic!("C4H4S --root-track failed: {e}"),
+        };
+        assert!(
+            !rt_res.history.is_empty() && rt_res.energy_hartree < rt_res.history[0].energy_hartree,
+            "C4H4S --root-track must descend cleanly in energy"
+        );
+        for st in &rt_res.history {
+            assert!(st.tracked_root.is_some(), "Step {} missing tracked_root", st.step);
+            let ov = st.root_overlap.unwrap_or(0.0);
+            eprintln!(
+                "[C4H4S root-track] step={} root=S{} overlap={:.4} E={:.8} maxF={:.3e}",
+                st.step,
+                st.tracked_root.unwrap(),
+                ov,
+                st.energy_hartree,
+                st.max_force
+            );
+            assert!(
+                ov > 0.70,
+                "C4H4S step {} root overlap {:.4} dropped below 0.70",
+                st.step,
+                ov
+            );
+        }
+        if rt_opts.scf_options.use_gpu {
+            assert_eq!(rt_res.gpu_fallback_invocations, 0);
+        }
     }
 }

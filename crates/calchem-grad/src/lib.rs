@@ -6,7 +6,11 @@ pub use hessian_derivs::{
     dipole_deriv_explicit, eri_4c_skeleton_and_hessian, nuclear_repulsion_hessian,
     one_electron_hessian_and_skeleton, OneElectronHessianResult,
 };
-pub use tddft_grad::{tddft_excited_gradient, TddftGradOptions, TddftGradResult};
+pub use tddft_grad::{
+    compute_clr_pcm_correction, tddft_excited_gradient, tddft_relaxed_density,
+    uks_tddft_excited_gradient, uks_tddft_relaxed_density, ClrPcmResult, TddftGradOptions,
+    TddftGradResult, TddftRelaxedDensity, UksTddftGradResult, UksTddftRelaxedDensity,
+};
 
 use calchem_basis::BasisSet;
 use calchem_cuda::{

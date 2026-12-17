@@ -298,6 +298,8 @@ pub fn search_transition_state(
             scf_iterations: 0,
             line_search_trials: 0,
             step_alpha: 0.0,
+            tracked_root: None,
+            root_overlap: None,
         });
 
         // Diagonalize current Hessian

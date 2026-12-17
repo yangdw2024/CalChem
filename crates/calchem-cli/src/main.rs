@@ -17,6 +17,7 @@ enum Task {
     Ts,
     Freq,
     TdDft,
+    Coupling,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,10 +59,16 @@ struct CliArgs {
     cav_radii: Option<String>,
     solv_eq: bool,
     solv_neq: bool,
+    solv_clr: bool,
     dispersion: Option<String>,
     tda: bool,
     spin: SpinManifold,
     root: Option<usize>,
+    root_track: bool,
+    soc: bool,
+    hole_electron: bool,
+    frag_split: Option<usize>,
+    counterpoise: bool,
     threads: Option<usize>,
     freq_step: f64,
     freq_jobs: usize,
@@ -74,6 +81,8 @@ struct CliArgs {
     json: bool,
     out_path: Option<String>,
     write_fchk: Option<String>,
+    write_nto_fchk: Option<String>,
+    write_g16_log: Option<String>,
 }
 
 fn print_usage() {
@@ -81,7 +90,7 @@ fn print_usage() {
         "CalChem Native Quantum Chemistry Engine\n\
          Usage: calchem [options] <input.gjf|input.xyz>\n\n\
          Task Selection:\n\
-         \t--task <energy|grad|opt|ts|freq|tddft> (default: energy)\n\n\
+         \t--task <energy|grad|opt|ts|freq|tddft|coupling> (default: energy)\n\n\
          Electronic Structure Options:\n\
          \t--method <rks|uks|rhf|uhf>           (default: rks)\n\
          \t--xc <functional>                    (default: b3lyp; supports r2scan, m06-2x, tpss, tpssh, r2scan-3c)\n\
@@ -110,9 +119,15 @@ fn print_usage() {
          \t--cav-radii <uff|bondi|smd>          Cavity radii set (default: uff alpha=1.10 for IEF-PCM/C-PCM, smd for SMD)\n\
          \t--solv-eq                            Use equilibrium (eps_0) instead of optical (n^2) dielectric for solvated TD-DFT\n\
          \t--solv-neq                           Use optical (n^2) non-equilibrium dielectric for solvated excited-state grad/opt\n\
+         \t--solv-clr, --clr                    Enable state-specific cLR-PCM (CorrectedLR) correction for solvated TD-DFT\n\
          \t--disp <d3bj|d4>                     Grimme empirical dispersion correction (D3(BJ)/D3(0) or DFT-D4)\n\
          \t--nstates <uint>                     Excited states count for TD-DFT (default: 3)\n\
-         \t--root <uint>                        1-based singlet excited-state root for --task grad / --task opt (e.g. 1 for S1)\n\
+         \t--root <uint>                        1-based excited-state root for grad/opt/tddft properties (e.g. 1 for S1/T1/D1)\n\
+         \t--root-track                         Enable AO-overlap-aware excited-state root tracking during --task opt\n\
+         \t--soc                                Compute SOMF(1X) Spin-Orbit Coupling matrix elements (--task tddft --spin both)\n\
+         \t--hole-electron                      Compute Multiwfn-compatible Hole-Electron analysis (--task tddft --root N)\n\
+         \t--frag-split <uint>                  Leading atom count of Fragment A for --task coupling\n\
+         \t--cp, --counterpoise                 Enable Boys-Bernardi Counterpoise ghost basis for --task coupling\n\
          \t--opt-max-cycles <uint>              Max geometry optimization steps (default: 50)\n\n\
          --aux-basis <auto-jfit|def2-jfit-f|def2-mtzvpp-j> (RI-J auxiliary basis)\n\
          --threads N  --td-mode <tda|lr>  --spin <singlet|triplet|both>\n\
@@ -124,6 +139,8 @@ fn print_usage() {
          \t--json                               Emit structured machine-readable JSON\n\
          \t--out <file>                         Write output to specified file\n\
          \t--write-fchk <file>                  Export Gaussian v3 formatted checkpoint (.fchk) for Multiwfn\n\
+         \t--write-nto-fchk <file>              Export Natural Transition Orbital (.fchk) for target --root\n\
+         \t--write-g16-log <file>               Export Gaussian 16 compatible TD-DFT .log for Multiwfn Function 18\n\
          \t-V, --version                        Show CalChem version\n\
          \t-h, --help                           Show this help message"
     );
@@ -192,10 +209,16 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut cav_radii = None;
     let mut solv_eq = false;
     let mut solv_neq = false;
+    let mut solv_clr = false;
     let mut dispersion = None;
     let mut tda = true;
     let mut spin = SpinManifold::Singlet;
     let mut root: Option<usize> = None;
+    let mut root_track = false;
+    let mut soc = false;
+    let mut hole_electron = false;
+    let mut frag_split: Option<usize> = None;
+    let mut counterpoise = false;
     let mut nstates_set = false;
     let mut spin_set = false;
     let mut threads = None;
@@ -210,6 +233,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut json = false;
     let mut out_path = None;
     let mut write_fchk = None;
+    let mut write_nto_fchk = None;
+    let mut write_g16_log = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -231,6 +256,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     "ts" | "transition_state" | "transition-state" => Task::Ts,
                     "freq" | "frequency" | "thermo" => Task::Freq,
                     "tddft" | "uvvis" | "excited" => Task::TdDft,
+                    "coupling" | "marcus" | "vda" => Task::Coupling,
                     _ => return Err(format!("Unsupported task '{v}'")),
                 };
             }
@@ -385,6 +411,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--solv-eq" => solv_eq = true,
             "--solv-neq" => solv_neq = true,
+            "--solv-clr" | "--clr" => solv_clr = true,
             "--disp" => {
                 disp_set = true;
                 dispersion = Some(next_val(&mut i, "--disp")?.to_ascii_lowercase());
@@ -462,6 +489,13 @@ fn parse_args() -> Result<CliArgs, String> {
             "--json" => json = true,
             "--out" => out_path = Some(next_val(&mut i, "--out")?),
             "--write-fchk" => write_fchk = Some(next_val(&mut i, "--write-fchk")?),
+            "--write-nto-fchk" => write_nto_fchk = Some(next_val(&mut i, "--write-nto-fchk")?),
+            "--write-g16-log" => write_g16_log = Some(next_val(&mut i, "--write-g16-log")?),
+            "--root-track" => root_track = true,
+            "--soc" => soc = true,
+            "--hole-electron" => hole_electron = true,
+            "--frag-split" => frag_split = Some(positive_count(&next_val(&mut i, "--frag-split")?, "--frag-split")?),
+            "--cp" | "--counterpoise" => counterpoise = true,
             s if s.starts_with('-') => return Err(format!("Unknown option flag '{s}'")),
             pos => {
                 if input_path.is_some() {
@@ -497,6 +531,15 @@ fn parse_args() -> Result<CliArgs, String> {
     if solv_eq && solv_neq {
         return Err("--solv-eq and --solv-neq cannot be combined".into());
     }
+    if solv_clr && solv_model.is_none() {
+        return Err("--solv-clr requires --solv".into());
+    }
+    if solv_clr && task != Task::TdDft {
+        return Err("--solv-clr is only supported with --task tddft".into());
+    }
+    if solv_clr && matches!(method, Method::Uhf | Method::Uks) {
+        return Err("--solv-clr currently supports closed-shell restricted references (rhf/rks) only".into());
+    }
     if cav_radii.is_some() && solv_model.is_none() {
         return Err("--cav-radii requires --solv".into());
     }
@@ -506,18 +549,21 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("--solv smd requires SMD intrinsic radii (--cav-radii smd)".into());
     }
     if let Some(r) = root {
-        if !matches!(task, Task::Gradient | Task::Opt) {
-            return Err("--root is only supported with --task grad or --task opt".into());
+        if !matches!(task, Task::Gradient | Task::Opt | Task::TdDft) {
+            return Err("--root is only supported with --task grad, --task opt, or --task tddft".into());
         }
-        if matches!(method, Method::Uhf | Method::Uks) {
+        if matches!(task, Task::Gradient | Task::Opt) && spin_set && spin == SpinManifold::Both {
             return Err(
-                "Excited-state --root gradient/optimization requires a closed-shell restricted reference (rhf/rks)"
+                "Excited-state --root gradient/optimization requires --spin singlet or --spin triplet (not both)"
                     .into(),
             );
         }
-        if spin_set && spin != SpinManifold::Singlet {
+        if matches!(task, Task::Gradient | Task::Opt)
+            && spin_set
+            && matches!(method, Method::Uhf | Method::Uks)
+        {
             return Err(
-                "Analytical excited-state --root gradients currently support --spin singlet only"
+                "--spin is only valid for closed-shell rhf/rks excited-state --root grad/opt; open-shell uhf/uks solves the full spin-orbital manifold"
                     .into(),
             );
         }
@@ -529,6 +575,35 @@ fn parse_args() -> Result<CliArgs, String> {
         if !nstates_set && r > nstates {
             nstates = r + 2;
         }
+    }
+    if root_track && (task != Task::Opt || root.is_none()) {
+        return Err("--root-track requires --task opt with --root".into());
+    }
+    if soc && task != Task::TdDft {
+        return Err("--soc requires --task tddft".into());
+    }
+    if soc && matches!(method, Method::Uhf | Method::Uks) {
+        return Err("--soc currently requires a closed-shell restricted reference (rhf/rks)".into());
+    }
+    if soc && !spin_set {
+        spin = SpinManifold::Both;
+    } else if soc && spin != SpinManifold::Both {
+        return Err("--soc requires --spin both (singlet and triplet manifolds)".into());
+    }
+    if (write_nto_fchk.is_some() || write_g16_log.is_some() || hole_electron) && task != Task::TdDft {
+        return Err("--write-nto-fchk/--write-g16-log/--hole-electron require --task tddft".into());
+    }
+    if (write_nto_fchk.is_some() || hole_electron) && root.is_none() {
+        root = Some(1);
+    }
+    if task == Task::Coupling && frag_split.is_none() {
+        return Err("--task coupling requires --frag-split <N>".into());
+    }
+    if task == Task::Coupling && matches!(method, Method::Uhf | Method::Uks) {
+        return Err("--task coupling currently supports closed-shell restricted references (rhf/rks) only".into());
+    }
+    if (frag_split.is_some() || counterpoise) && task != Task::Coupling {
+        return Err("--frag-split/--cp require --task coupling".into());
     }
     if solv_eq && task != Task::TdDft && root.is_none() {
         return Err("--solv-eq is only supported with --task tddft or excited-state --root grad/opt".into());
@@ -631,13 +706,16 @@ fn parse_args() -> Result<CliArgs, String> {
         cav_radii,
         solv_eq,
         solv_neq,
+        solv_clr,
         dispersion,
-        tda, spin, root, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume,
+        tda, spin, root, root_track, soc, hole_electron, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume,
         nstates,
         opt_max_cycles,
         json,
         out_path,
         write_fchk,
+        write_nto_fchk,
+        write_g16_log,
     })
 }
 
@@ -1187,9 +1265,9 @@ fn run() -> Result<(), String> {
     {
         return Err("--write-fchk with --solv currently requires a closed-shell restricted reference (rhf/rks) for non-TD tasks".into());
     }
-    if cli.root.is_some() && mol.multiplicity != 1 {
+    if cli.root.is_some() && mol.multiplicity != 1 && !matches!(cli.method, Method::Uhf | Method::Uks) {
         return Err(format!(
-            "Analytical excited-state --root requires a closed-shell singlet molecule (got multiplicity={})",
+            "Closed-shell excited-state --root requires a singlet molecule (got multiplicity={}); pass --method uks/uhf for open-shell states",
             mol.multiplicity
         ));
     }
@@ -1213,6 +1291,8 @@ fn run() -> Result<(), String> {
     let mut extra_gpu_kernels = 0usize;
     let mut extra_gpu_fallbacks = 0usize;
     let mut fchk_payload: Option<(Molecule, BasisSet, OwnedFchkWfn)> = None;
+    let mut fchk_ci_total_density: Option<Vec<f64>> = None;
+    let mut fchk_ci_spin_density: Option<Vec<f64>> = None;
     let final_energy;
     let e_disp;
     let e_gcp;
@@ -1236,16 +1316,126 @@ fn run() -> Result<(), String> {
             if !cli.conv_density_set {
                 grad_scf_opts.conv_density = grad_scf_opts.conv_density.min(1e-9);
             }
+            let td_manifold = if matches!(cli.method, Method::Uhf | Method::Uks) {
+                SpinManifold::Both
+            } else {
+                cli.spin
+            };
             let td_opts = calchem_tddft::TddftOptions {
                 n_states: cli.nstates.max(root),
                 tda: cli.tda,
-                manifold: SpinManifold::Singlet,
+                manifold: td_manifold,
                 grid_level,
                 max_iter: 120,
                 conv_tol: if opts.use_gpu { 1e-7 } else { 1e-8 },
                 force_davidson: false,
                 scf_options: grad_scf_opts,
             };
+            if matches!(cli.method, Method::Uhf | Method::Uks) {
+                let start = Instant::now();
+                let (res, engines, grid_opt) = calchem_solv::run_scrf_uks_tddft_with_engines(
+                    &mol,
+                    &basis,
+                    is_dft.then_some(xc),
+                    &solv_opts,
+                    &td_opts,
+                    response_mode,
+                )
+                .map_err(|e| e.to_string())?;
+                scf_time = start.elapsed();
+                scf = (&res.wavefunction).into();
+                task_converged = res.converged;
+                if cli.write_fchk.is_some() {
+                    fchk_payload = Some((
+                        mol.clone(),
+                        basis.clone(),
+                        OwnedFchkWfn::Unrestricted(res.wavefunction.clone()),
+                    ));
+                }
+                let xc_grid_ref = match (is_dft.then_some(xc), grid_opt.as_ref()) {
+                    (Some(f), Some(g)) => Some((f, g)),
+                    _ => None,
+                };
+                let g_opts = calchem_grad::TddftGradOptions {
+                    root,
+                    manifold: SpinManifold::Singlet,
+                    z_tol: 1e-9,
+                    z_max_iter: 120,
+                    use_gpu: opts.use_gpu,
+                    solvation: Some((solv_opts, response_mode)),
+                };
+                let g_res = calchem_grad::uks_tddft_excited_gradient(
+                    &mol,
+                    &basis,
+                    &res.tddft,
+                    xc_grid_ref,
+                    &g_opts,
+                    Some(&engines),
+                )
+                .map_err(|e| e.to_string())?;
+                let mut g = g_res.gradient;
+                let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+                e_disp = d_val;
+                e_gcp = g_val;
+                if let Some(ref corr) = correction {
+                    corr.add_gradient(&mol.atoms, mol.charge as f64, &mut g)
+                        .map_err(|e| e.to_string())?;
+                }
+                final_energy =
+                    res.solvated_energy_hartree + g_res.excitation_energy_hartree + corr_tot;
+                extra_gpu_kernels +=
+                    res.tddft.gpu_kernel_invocations + g_res.gpu_kernel_invocations;
+                extra_gpu_fallbacks +=
+                    res.tddft.gpu_fallback_invocations + g_res.gpu_fallback_invocations;
+                let mut max_g: f64 = 0.0;
+                let mut sum_g2: f64 = 0.0;
+                for atom_g in &g {
+                    for &comp in atom_g {
+                        let a = comp.abs();
+                        if a > max_g { max_g = a; }
+                        sum_g2 += comp * comp;
+                    }
+                }
+                max_g_val = Some(max_g);
+                rms_g_val = Some((sum_g2 / (3.0 * mol.atoms.len() as f64)).sqrt());
+                grad_out = Some(g);
+                if cli.write_fchk.is_some() {
+                    fchk_ci_total_density = Some(g_res.relaxed_density_total.data.clone());
+                    let mut sp = vec![0.0f64; g_res.relaxed_density_alpha.data.len()];
+                    for idx in 0..sp.len() {
+                        sp[idx] = g_res.relaxed_density_alpha.data[idx]
+                            - g_res.relaxed_density_beta.data[idx];
+                    }
+                    fchk_ci_spin_density = Some(sp);
+                }
+                settings = serde_json::json!({
+                    "solvation": "lr_pcm",
+                    "model": model,
+                    "solvent": name,
+                    "cav_radii": resolved_cav_radii,
+                    "response_mode": res.response_mode,
+                    "response_epsilon": res.response_epsilon,
+                    "td_mode": if cli.tda { "tda" } else { "lr" },
+                    "manifold": "unrestricted",
+                    "root": root,
+                    "state_label": g_res.state_label,
+                    "ground_energy_hartree": res.solvated_energy_hartree + corr_tot,
+                    "excitation_energy_hartree": g_res.excitation_energy_hartree,
+                    "excitation_energy_ev": g_res.excitation_energy_hartree * calchem_tddft::HARTREE_TO_EV,
+                    "z_iterations": g_res.z_iterations,
+                    "z_residual_inf": g_res.z_residual_inf,
+                    "tddft_gpu_kernel_invocations": res.tddft.gpu_kernel_invocations,
+                    "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
+                    "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations,
+                });
+                excited_states_out = Some(
+                    res.tddft
+                        .states
+                        .iter()
+                        .map(ExcitedStateJson::from)
+                        .collect(),
+                );
+            } else {
             let start = Instant::now();
             let (res, engines, grid_opt) = calchem_solv::run_scrf_tddft_with_engines(
                 &mol,
@@ -1272,6 +1462,7 @@ fn run() -> Result<(), String> {
             };
             let g_opts = calchem_grad::TddftGradOptions {
                 root,
+                manifold: td_manifold,
                 z_tol: 1e-9,
                 z_max_iter: 120,
                 use_gpu: opts.use_gpu,
@@ -1333,6 +1524,9 @@ fn run() -> Result<(), String> {
                 "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
                 "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations,
             });
+            if cli.write_fchk.is_some() {
+                fchk_ci_total_density = Some(g_res.relaxed_density_total.data.clone());
+            }
             excited_states_out = Some(
                 res.tddft
                     .states
@@ -1340,6 +1534,7 @@ fn run() -> Result<(), String> {
                     .map(ExcitedStateJson::from)
                     .collect(),
             );
+            }
         }
         Task::Gradient if cli.root.is_some() => {
             let root = cli.root.expect("root checked");
@@ -1355,97 +1550,192 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             scf_time = start.elapsed();
             scf = point.summary();
-            let GasPoint::Restricted(ref wfn, ref xc_grid, ref engines) = point else {
-                return Err("Excited-state gradient requires restricted orbitals".into());
-            };
-            if cli.write_fchk.is_some() {
-                fchk_payload = Some((
-                    mol.clone(),
-                    basis.clone(),
-                    OwnedFchkWfn::Restricted(wfn.clone()),
-                ));
-            }
-            let td_opts = calchem_tddft::TddftOptions {
-                n_states: cli.nstates.max(root),
-                tda: cli.tda,
-                manifold: SpinManifold::Singlet,
-                grid_level,
-                max_iter: 120,
-                conv_tol: if opts.use_gpu { 1e-7 } else { 1e-8 },
-                force_davidson: false,
-                scf_options: grad_scf_opts,
-            };
-            let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
-                &mol,
-                &basis,
-                wfn,
-                xc_grid.as_ref().map(|(f, g)| (*f, g)),
-                &td_opts,
-                None,
-                Some(engines),
-            )
-            .map_err(|e| e.to_string())?;
-            let g_opts = calchem_grad::TddftGradOptions {
-                root,
-                z_tol: 1e-9,
-                z_max_iter: 120,
-                use_gpu: opts.use_gpu,
-                solvation: None,
-            };
-            let g_res = calchem_grad::tddft_excited_gradient(
-                &mol,
-                &basis,
-                &td_res,
-                xc_grid.as_ref().map(|(f, g)| (*f, g)),
-                &g_opts,
-                Some(engines),
-            )
-            .map_err(|e| e.to_string())?;
-            let mut g = g_res.gradient;
-            let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
-            e_disp = d_val;
-            e_gcp = g_val;
-            if let Some(ref corr) = correction {
-                corr.add_gradient(&mol.atoms, mol.charge as f64, &mut g)
-                    .map_err(|e| e.to_string())?;
-            }
-            final_energy = point.energy() + g_res.excitation_energy_hartree + corr_tot;
-            extra_gpu_kernels += td_res.gpu_kernel_invocations + g_res.gpu_kernel_invocations;
-            extra_gpu_fallbacks += td_res.gpu_fallback_invocations + g_res.gpu_fallback_invocations;
-            let mut max_g: f64 = 0.0;
-            let mut sum_g2: f64 = 0.0;
-            for atom_g in &g {
-                for &comp in atom_g {
-                    let a = comp.abs();
-                    if a > max_g {
-                        max_g = a;
+            match point {
+                GasPoint::Restricted(ref wfn, ref xc_grid, ref engines) => {
+                    if cli.write_fchk.is_some() {
+                        fchk_payload = Some((
+                            mol.clone(),
+                            basis.clone(),
+                            OwnedFchkWfn::Restricted(wfn.clone()),
+                        ));
                     }
-                    sum_g2 += comp * comp;
+                    let td_opts = calchem_tddft::TddftOptions {
+                        n_states: cli.nstates.max(root),
+                        tda: cli.tda,
+                        manifold: cli.spin,
+                        grid_level,
+                        max_iter: 120,
+                        conv_tol: if opts.use_gpu { 1e-7 } else { 1e-8 },
+                        force_davidson: false,
+                        scf_options: grad_scf_opts,
+                    };
+                    let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
+                        &mol,
+                        &basis,
+                        wfn,
+                        xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                        &td_opts,
+                        None,
+                        Some(engines),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let g_opts = calchem_grad::TddftGradOptions {
+                        root,
+                        manifold: cli.spin,
+                        z_tol: 1e-9,
+                        z_max_iter: 120,
+                        use_gpu: opts.use_gpu,
+                        solvation: None,
+                    };
+                    let g_res = calchem_grad::tddft_excited_gradient(
+                        &mol,
+                        &basis,
+                        &td_res,
+                        xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                        &g_opts,
+                        Some(engines),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if cli.write_fchk.is_some() {
+                        fchk_ci_total_density = Some(g_res.relaxed_density_total.data.clone());
+                    }
+                    let mut g = g_res.gradient;
+                    let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+                    e_disp = d_val;
+                    e_gcp = g_val;
+                    if let Some(ref corr) = correction {
+                        corr.add_gradient(&mol.atoms, mol.charge as f64, &mut g)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    final_energy = point.energy() + g_res.excitation_energy_hartree + corr_tot;
+                    extra_gpu_kernels += td_res.gpu_kernel_invocations + g_res.gpu_kernel_invocations;
+                    extra_gpu_fallbacks += td_res.gpu_fallback_invocations + g_res.gpu_fallback_invocations;
+                    let mut max_g: f64 = 0.0;
+                    let mut sum_g2: f64 = 0.0;
+                    for atom_g in &g {
+                        for &comp in atom_g {
+                            let a = comp.abs();
+                            if a > max_g { max_g = a; }
+                            sum_g2 += comp * comp;
+                        }
+                    }
+                    max_g_val = Some(max_g);
+                    rms_g_val = Some((sum_g2 / (3.0 * mol.atoms.len() as f64)).sqrt());
+                    grad_out = Some(g);
+                    settings = serde_json::json!({
+                        "td_mode": if cli.tda { "tda" } else { "lr" },
+                        "manifold": cli.spin,
+                        "root": root,
+                        "state_label": g_res.state_label,
+                        "ground_energy_hartree": point.energy() + corr_tot,
+                        "excitation_energy_hartree": g_res.excitation_energy_hartree,
+                        "excitation_energy_ev": g_res.excitation_energy_hartree * calchem_tddft::HARTREE_TO_EV,
+                        "z_iterations": g_res.z_iterations,
+                        "z_residual_inf": g_res.z_residual_inf,
+                        "tddft_gpu_kernel_invocations": td_res.gpu_kernel_invocations,
+                        "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
+                        "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations,
+                    });
+                    excited_states_out = Some(
+                        td_res.states.iter().map(ExcitedStateJson::from).collect(),
+                    );
+                }
+                GasPoint::Unrestricted(ref wfn, ref xc_grid, ref engines) => {
+                    if cli.write_fchk.is_some() {
+                        fchk_payload = Some((
+                            mol.clone(),
+                            basis.clone(),
+                            OwnedFchkWfn::Unrestricted(wfn.clone()),
+                        ));
+                    }
+                    let td_opts = calchem_tddft::TddftOptions {
+                        n_states: cli.nstates.max(root),
+                        tda: cli.tda,
+                        manifold: SpinManifold::Both,
+                        grid_level,
+                        max_iter: 120,
+                        conv_tol: if opts.use_gpu { 1e-7 } else { 1e-8 },
+                        force_davidson: false,
+                        scf_options: grad_scf_opts,
+                    };
+                    let td_res = calchem_tddft::run_uks_tddft_from_scf_with_grid_and_engines(
+                        &mol,
+                        &basis,
+                        wfn,
+                        xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                        &td_opts,
+                        None,
+                        Some(engines),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let g_opts = calchem_grad::TddftGradOptions {
+                        root,
+                        manifold: SpinManifold::Singlet,
+                        z_tol: 1e-9,
+                        z_max_iter: 120,
+                        use_gpu: opts.use_gpu,
+                        solvation: None,
+                    };
+                    let g_res = calchem_grad::uks_tddft_excited_gradient(
+                        &mol,
+                        &basis,
+                        &td_res,
+                        xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                        &g_opts,
+                        Some(engines),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if cli.write_fchk.is_some() {
+                        fchk_ci_total_density = Some(g_res.relaxed_density_total.data.clone());
+                        let mut sp = vec![0.0f64; g_res.relaxed_density_alpha.data.len()];
+                        for idx in 0..sp.len() {
+                            sp[idx] = g_res.relaxed_density_alpha.data[idx]
+                                - g_res.relaxed_density_beta.data[idx];
+                        }
+                        fchk_ci_spin_density = Some(sp);
+                    }
+                    let mut g = g_res.gradient;
+                    let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+                    e_disp = d_val;
+                    e_gcp = g_val;
+                    if let Some(ref corr) = correction {
+                        corr.add_gradient(&mol.atoms, mol.charge as f64, &mut g)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    final_energy = point.energy() + g_res.excitation_energy_hartree + corr_tot;
+                    extra_gpu_kernels += td_res.gpu_kernel_invocations + g_res.gpu_kernel_invocations;
+                    extra_gpu_fallbacks += td_res.gpu_fallback_invocations + g_res.gpu_fallback_invocations;
+                    let mut max_g: f64 = 0.0;
+                    let mut sum_g2: f64 = 0.0;
+                    for atom_g in &g {
+                        for &comp in atom_g {
+                            let a = comp.abs();
+                            if a > max_g { max_g = a; }
+                            sum_g2 += comp * comp;
+                        }
+                    }
+                    max_g_val = Some(max_g);
+                    rms_g_val = Some((sum_g2 / (3.0 * mol.atoms.len() as f64)).sqrt());
+                    grad_out = Some(g);
+                    settings = serde_json::json!({
+                        "td_mode": if cli.tda { "tda" } else { "lr" },
+                        "manifold": "unrestricted",
+                        "root": root,
+                        "state_label": g_res.state_label,
+                        "ground_energy_hartree": point.energy() + corr_tot,
+                        "excitation_energy_hartree": g_res.excitation_energy_hartree,
+                        "excitation_energy_ev": g_res.excitation_energy_hartree * calchem_tddft::HARTREE_TO_EV,
+                        "z_iterations": g_res.z_iterations,
+                        "z_residual_inf": g_res.z_residual_inf,
+                        "tddft_gpu_kernel_invocations": td_res.gpu_kernel_invocations,
+                        "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
+                        "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations,
+                    });
+                    excited_states_out = Some(
+                        td_res.states.iter().map(ExcitedStateJson::from).collect(),
+                    );
                 }
             }
-            max_g_val = Some(max_g);
-            rms_g_val = Some((sum_g2 / (3.0 * mol.atoms.len() as f64)).sqrt());
-            grad_out = Some(g);
-            settings = serde_json::json!({
-                "td_mode": if cli.tda { "tda" } else { "lr" },
-                "root": root,
-                "state_label": g_res.state_label,
-                "ground_energy_hartree": point.energy() + corr_tot,
-                "excitation_energy_hartree": g_res.excitation_energy_hartree,
-                "excitation_energy_ev": g_res.excitation_energy_hartree * calchem_tddft::HARTREE_TO_EV,
-                "z_iterations": g_res.z_iterations,
-                "z_residual_inf": g_res.z_residual_inf,
-                "tddft_gpu_kernel_invocations": td_res.gpu_kernel_invocations,
-                "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
-                "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations,
-            });
-            excited_states_out = Some(
-                td_res
-                    .states
-                    .iter()
-                    .map(ExcitedStateJson::from)
-                    .collect(),
-            );
         }
         Task::Energy | Task::Gradient if solv.is_some() => {
             let (Some(model), Some((name, solvent))) = (solv, resolved_solvent) else {
@@ -1604,14 +1894,25 @@ fn run() -> Result<(), String> {
                 });
                 excited_states_out = Some(res.tddft.states.iter().map(ExcitedStateJson::from).collect());
             } else {
-                let res = calchem_solv::run_scrf_tddft(
-                    &mol,
-                    &basis,
-                    is_dft.then_some(xc),
-                    &solv_opts,
-                    &td_opts,
-                    response_mode,
-                )
+                let (res, engines, grid_opt) = if cli.solv_clr {
+                    calchem_solv::run_scrf_tddft_gs_field_with_engines(
+                        &mol,
+                        &basis,
+                        is_dft.then_some(xc),
+                        &solv_opts,
+                        &td_opts,
+                        response_mode,
+                    )
+                } else {
+                    calchem_solv::run_scrf_tddft_with_engines(
+                        &mol,
+                        &basis,
+                        is_dft.then_some(xc),
+                        &solv_opts,
+                        &td_opts,
+                        response_mode,
+                    )
+                }
                 .map_err(|e| e.to_string())?;
                 let required = if cli.spin == SpinManifold::Both { 2 } else { 1 };
                 if res.tddft.states.len() / required != cli.nstates {
@@ -1637,7 +1938,7 @@ fn run() -> Result<(), String> {
                 extra_gpu_kernels += res.tddft.gpu_kernel_invocations;
                 extra_gpu_fallbacks += res.tddft.gpu_fallback_invocations;
                 settings = serde_json::json!({
-                    "solvation": "lr_pcm",
+                    "solvation": if cli.solv_clr { "clr_pcm" } else { "lr_pcm" },
                     "model": model,
                     "solvent": name,
                     "cav_radii": resolved_cav_radii,
@@ -1658,6 +1959,99 @@ fn run() -> Result<(), String> {
                     "tddft_gpu_kernel_invocations": res.tddft.gpu_kernel_invocations,
                     "tddft_gpu_fallback_invocations": res.tddft.gpu_fallback_invocations
                 });
+                let target_root = cli.root.unwrap_or(1);
+                let target_mult = if cli.spin == SpinManifold::Triplet { 3 } else { 1 };
+                let target_state = res.tddft.states.iter()
+                    .find(|st| st.multiplicity == target_mult && st.manifold_index == target_root)
+                    .or_else(|| res.tddft.states.get(target_root.saturating_sub(1)));
+                let xc_grid_ref = match (is_dft.then_some(xc), grid_opt.as_ref()) {
+                    (Some(f), Some(g)) => Some((f, g)),
+                    _ => None,
+                };
+                if cli.solv_clr {
+                    let clr_opts = calchem_grad::TddftGradOptions {
+                        root: target_root,
+                        manifold: if target_mult == 3 { SpinManifold::Triplet } else { SpinManifold::Singlet },
+                        z_tol: 1e-9,
+                        z_max_iter: 120,
+                        use_gpu: opts.use_gpu,
+                        solvation: None,
+                    };
+                    let clr = calchem_grad::compute_clr_pcm_correction(
+                        &mol, &basis, &res.tddft, xc_grid_ref, &solv_opts, response_mode, &clr_opts, Some(&engines),
+                    ).map_err(|e| e.to_string())?;
+                    if cli.write_fchk.is_some() {
+                        fchk_ci_total_density = Some(clr.relaxed_density_total.data.clone());
+                    }
+                    if let Some(obj) = settings.as_object_mut() {
+                        obj.insert("clr_pcm".into(), serde_json::json!({
+                            "root": clr.root,
+                            "state_label": clr.state_label,
+                            "excitation_energy_gs_field_ev": clr.excitation_energy_gs_field_hartree * calchem_tddft::HARTREE_TO_EV,
+                            "clr_correction_ev": clr.clr_correction_hartree * calchem_tddft::HARTREE_TO_EV,
+                            "excitation_energy_clr_ev": clr.excitation_energy_clr_hartree * calchem_tddft::HARTREE_TO_EV,
+                            "total_energy_clr_hartree": clr.total_energy_clr_hartree + corr_tot,
+                            "response_epsilon": clr.response_epsilon,
+                            "z_iterations": clr.z_iterations,
+                            "z_residual_inf": clr.z_residual_inf,
+                        }));
+                    }
+                } else if cli.write_fchk.is_some() && cli.root.is_some() {
+                    let r_opts = calchem_grad::TddftGradOptions {
+                        root: target_root,
+                        manifold: if target_mult == 3 { SpinManifold::Triplet } else { SpinManifold::Singlet },
+                        z_tol: 1e-9,
+                        z_max_iter: 120,
+                        use_gpu: opts.use_gpu,
+                        solvation: Some((solv_opts.clone(), response_mode)),
+                    };
+                    let rel = calchem_grad::tddft_relaxed_density(
+                        &mol, &basis, &res.tddft, xc_grid_ref, &r_opts, Some(&engines),
+                    ).map_err(|e| e.to_string())?;
+                    fchk_ci_total_density = Some(rel.relaxed_density_total.data.clone());
+                }
+                if cli.soc {
+                    let soc_res = calchem_tddft::compute_tddft_soc(&mol, &basis, &res.tddft)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(obj) = settings.as_object_mut() {
+                        obj.insert("soc".into(), serde_json::to_value(&soc_res).map_err(|e| e.to_string())?);
+                    }
+                }
+                if let Some(ref log_path) = cli.write_g16_log {
+                    calchem_prop::write_g16_tddft_log_atomic(
+                        Path::new(log_path), &mol, &basis, &res.tddft, opts.spherical,
+                    ).map_err(|e| e.to_string())?;
+                    if let Some(obj) = settings.as_object_mut() {
+                        obj.insert("g16_log_path".into(), serde_json::json!(log_path));
+                    }
+                }
+                if let (Some(ref nto_path), Some(st)) = (&cli.write_nto_fchk, target_state) {
+                    let nto_meta = calchem_prop::FchkMetadata {
+                        title: format!("CalChem {} ({})", cli.input_path, cli.basis),
+                        job_type: "TD".into(),
+                        method_label: format!("R{}", functional.to_ascii_uppercase()),
+                        basis_name: cli.basis.clone(),
+                        spherical: opts.spherical,
+                        total_energy_hartree: Some(st.total_energy_hartree),
+                        ..Default::default()
+                    };
+                    let lambdas = calchem_prop::write_nto_fchk_atomic(
+                        Path::new(nto_path), &mol, &basis, &res.tddft, st, &nto_meta,
+                    ).map_err(|e| e.to_string())?;
+                    if let Some(obj) = settings.as_object_mut() {
+                        obj.insert("nto_fchk_path".into(), serde_json::json!(nto_path));
+                        obj.insert("nto_eigenvalues".into(), serde_json::json!(lambdas));
+                    }
+                }
+                if cli.hole_electron {
+                    if let Some(st) = target_state {
+                        let he = calchem_prop::compute_hole_electron_analysis(&mol, &basis, &res.tddft, st)
+                            .map_err(|e| e.to_string())?;
+                        if let Some(obj) = settings.as_object_mut() {
+                            obj.insert("hole_electron".into(), serde_json::to_value(&he).map_err(|e| e.to_string())?);
+                        }
+                    }
+                }
                 excited_states_out = Some(res.tddft.states.iter().map(ExcitedStateJson::from).collect());
             }
         }
@@ -1748,6 +2142,67 @@ fn run() -> Result<(), String> {
                             "tddft_gpu_kernel_invocations": td_res.gpu_kernel_invocations,
                             "tddft_gpu_fallback_invocations": td_res.gpu_fallback_invocations
                         });
+                        let target_root = cli.root.unwrap_or(1);
+                        let target_mult = if cli.spin == SpinManifold::Triplet { 3 } else { 1 };
+                        let target_state = td_res.states.iter()
+                            .find(|st| st.multiplicity == target_mult && st.manifold_index == target_root)
+                            .or_else(|| td_res.states.get(target_root.saturating_sub(1)));
+                        if cli.write_fchk.is_some() && cli.root.is_some() {
+                            let r_opts = calchem_grad::TddftGradOptions {
+                                root: target_root,
+                                manifold: if target_mult == 3 { SpinManifold::Triplet } else { SpinManifold::Singlet },
+                                z_tol: 1e-9,
+                                z_max_iter: 120,
+                                use_gpu: opts.use_gpu,
+                                solvation: None,
+                            };
+                            let rel = calchem_grad::tddft_relaxed_density(
+                                &mol, &basis, &td_res, xc_grid.as_ref().map(|(f, g)| (*f, g)), &r_opts, Some(engines),
+                            ).map_err(|e| e.to_string())?;
+                            fchk_ci_total_density = Some(rel.relaxed_density_total.data.clone());
+                        }
+                        if cli.soc {
+                            let soc_res = calchem_tddft::compute_tddft_soc(&mol, &basis, &td_res)
+                                .map_err(|e| e.to_string())?;
+                            if let Some(obj) = settings.as_object_mut() {
+                                obj.insert("soc".into(), serde_json::to_value(&soc_res).map_err(|e| e.to_string())?);
+                            }
+                        }
+                        if let Some(ref log_path) = cli.write_g16_log {
+                            calchem_prop::write_g16_tddft_log_atomic(
+                                Path::new(log_path), &mol, &basis, &td_res, opts.spherical,
+                            ).map_err(|e| e.to_string())?;
+                            if let Some(obj) = settings.as_object_mut() {
+                                obj.insert("g16_log_path".into(), serde_json::json!(log_path));
+                            }
+                        }
+                        if let (Some(ref nto_path), Some(st)) = (&cli.write_nto_fchk, target_state) {
+                            let nto_meta = calchem_prop::FchkMetadata {
+                                title: format!("CalChem {} ({})", cli.input_path, cli.basis),
+                                job_type: "TD".into(),
+                                method_label: format!("R{}", functional.to_ascii_uppercase()),
+                                basis_name: cli.basis.clone(),
+                                spherical: opts.spherical,
+                                total_energy_hartree: Some(st.total_energy_hartree),
+                                ..Default::default()
+                            };
+                            let lambdas = calchem_prop::write_nto_fchk_atomic(
+                                Path::new(nto_path), &mol, &basis, &td_res, st, &nto_meta,
+                            ).map_err(|e| e.to_string())?;
+                            if let Some(obj) = settings.as_object_mut() {
+                                obj.insert("nto_fchk_path".into(), serde_json::json!(nto_path));
+                                obj.insert("nto_eigenvalues".into(), serde_json::json!(lambdas));
+                            }
+                        }
+                        if cli.hole_electron {
+                            if let Some(st) = target_state {
+                                let he = calchem_prop::compute_hole_electron_analysis(&mol, &basis, &td_res, st)
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(obj) = settings.as_object_mut() {
+                                    obj.insert("hole_electron".into(), serde_json::to_value(&he).map_err(|e| e.to_string())?);
+                                }
+                            }
+                        }
                         excited_states_out = Some(td_res.states.iter().map(ExcitedStateJson::from).collect());
                     }
                     GasPoint::Unrestricted(wfn, xc_grid, engines) => {
@@ -1788,6 +2243,51 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        Task::Coupling => {
+            let frag_split = cli.frag_split.expect("validated");
+            let c_opts = calchem_prop::CouplingOptions {
+                frag_split,
+                charge_a: 0,
+                charge_b: mol.charge,
+                basis_name: cli.basis.clone(),
+                xc: is_dft.then_some(xc),
+                grid_level,
+                scf_options: opts.clone(),
+                counterpoise: cli.counterpoise,
+            };
+            let start = Instant::now();
+            let c_res = calchem_prop::compute_dimer_electronic_coupling(&mol, &c_opts)
+                .map_err(|e| e.to_string())?;
+            scf_time = start.elapsed();
+            scf = ScfSummary {
+                converged: true,
+                iterations: 0,
+                total_energy_hartree: c_res.dimer_energy_hartree,
+                electronic_energy_hartree: 0.0,
+                nuclear_repulsion_hartree: 0.0,
+                homo_hartree: None,
+                lumo_hartree: None,
+                diagnostics: calchem_model::ScfDiagnostics {
+                    iterations: 0,
+                    energy_history: Vec::new(),
+                    rms_density_history: Vec::new(),
+                    diis_error_history: Vec::new(),
+                    gpu_kernel_invocations: 0,
+                    gpu_fallback_invocations: 0,
+                    diis_disk_backed: false,
+                    rij_metric_truncated_modes: 0,
+                    jfit_basis: cli.jfit_basis,
+                    lindep_dropped_modes: 0,
+                },
+            };
+            task_converged = true;
+            e_disp = None;
+            e_gcp = None;
+            final_energy = c_res.dimer_energy_hartree;
+            extra_gpu_kernels += c_res.gpu_kernel_invocations;
+            extra_gpu_fallbacks += c_res.gpu_fallback_invocations;
+            settings = serde_json::to_value(&c_res).map_err(|e| e.to_string())?;
+        }
         Task::Opt => {
             let mut opt_scf_opts = opts.clone();
             if !cli.conv_energy_set {
@@ -1812,7 +2312,9 @@ fn run() -> Result<(), String> {
                 scf_options: opt_scf_opts.clone(),
                 excited_root: cli.root,
                 td_tda: cli.tda,
+                td_manifold: cli.spin,
                 td_nstates: cli.nstates,
+                root_track: cli.root_track,
                 solv_response_mode: if cli.solv_neq {
                     calchem_solv::SolvationResponseMode::NonEquilibrium
                 } else {
@@ -1855,11 +2357,12 @@ fn run() -> Result<(), String> {
                         .collect(),
                 );
             }
+            let target_mult = if cli.spin == SpinManifold::Triplet { 3 } else { 1 };
             let target_opt_ex_ev = cli.root.and_then(|r| {
                 opt_res.final_tddft.as_ref().and_then(|td| {
                     td.states
                         .iter()
-                        .find(|s| s.multiplicity == 1 && s.manifold_index == r)
+                        .find(|s| s.multiplicity == target_mult && s.manifold_index == r)
                         .map(|s| s.excitation_energy_ev)
                 })
             });
@@ -2092,6 +2595,7 @@ fn run() -> Result<(), String> {
             Task::Ts => "TS",
             Task::TdDft => "TD",
             Task::Freq => "Freq",
+            Task::Coupling => "SP",
         };
         let spin_prefix = match cli.method {
             Method::Rhf | Method::Rks => "R",
@@ -2105,6 +2609,9 @@ fn run() -> Result<(), String> {
             basis_name: cli.basis.clone(),
             spherical: opts.spherical,
             total_energy_hartree: Some(final_energy),
+            ci_total_density_cart: fchk_ci_total_density.clone(),
+            ci_spin_density_cart: fchk_ci_spin_density.clone(),
+            ..Default::default()
         };
         let wfn_ref = match owned_wfn {
             OwnedFchkWfn::Restricted(w) => calchem_prop::FchkWavefunction::Restricted(w),

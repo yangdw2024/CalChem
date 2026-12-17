@@ -146,6 +146,7 @@ dependencies = [
  "calchem-basis",
  "calchem-dft",
  "calchem-grad",
+ "calchem-int",
  "calchem-model",
  "calchem-scf",
  "calchem-solv",
@@ -160,11 +161,14 @@ name = "calchem-prop"
 version = "0.6.0"
 dependencies = [
  "calchem-basis",
+ "calchem-dft",
  "calchem-int",
  "calchem-model",
  "calchem-scf",
+ "calchem-tddft",
  "calchem-tensor",
  "rayon",
+ "serde",
 ]
 
 [[package]]

@@ -35,8 +35,9 @@ pub use eri::{
     EriPairData,
 };
 pub use one_electron::{
-    compute_kinetic, compute_nuclear, compute_overlap, shell_kinetic_block, shell_nuclear_block,
-    shell_nuclear_block_with_charges, shell_overlap_block,
+    compute_cross_overlap, compute_kinetic, compute_nuclear, compute_overlap,
+    compute_somf_spin_orbit_ao, compute_spin_orbit_1e_with_charges, shell_kinetic_block,
+    shell_nuclear_block, shell_nuclear_block_with_charges, shell_overlap_block, ALPHA_FS_SQ_HALF,
 };
 pub use primitive::{kinetic_primitive, nuclear_vrr, overlap_1d, overlap_primitive, GaussianPair};
 pub use screening::{shell_pair_bounds, SchwarzScreening};

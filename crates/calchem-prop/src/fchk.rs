@@ -34,6 +34,12 @@ pub struct FchkMetadata {
     pub spherical: bool,
     /// Optional total energy override (Hartree), e.g., when dispersion or solvation is added.
     pub total_energy_hartree: Option<f64>,
+    /// Optional relaxed excited-state total density (`P_0 + P_Delta`, Cartesian `n_ao x n_ao`)
+    /// written as `Total CI Density` and used for `Dipole Moment` (matching G16 `Density=Current`).
+    pub ci_total_density_cart: Option<Vec<f64>>,
+    /// Optional relaxed excited-state spin density (`P_alpha - P_beta`, Cartesian `n_ao x n_ao`)
+    /// written as `Spin CI Density` for open-shell excited states.
+    pub ci_spin_density_cart: Option<Vec<f64>>,
 }
 
 impl Default for FchkMetadata {
@@ -45,6 +51,8 @@ impl Default for FchkMetadata {
             basis_name: "STO-3G".to_string(),
             spherical: false,
             total_energy_hartree: None,
+            ci_total_density_cart: None,
+            ci_spin_density_cart: None,
         }
     }
 }
@@ -577,9 +585,35 @@ pub fn format_fchk(
         let spin_lt = transform_density_lower_triangle(spin_d, n_cart, n_bf, &blocks);
         write_array_r(&mut out, "Spin SCF Density", &spin_lt);
     }
+    if let Some(ref ci_tot) = meta.ci_total_density_cart {
+        if ci_tot.len() != n_cart * n_cart {
+            return Err(CalcError::InvalidMolecule(format!(
+                "ci_total_density_cart length ({}) does not match n_cart^2 ({})",
+                ci_tot.len(),
+                n_cart * n_cart
+            )));
+        }
+        let ci_lt = transform_density_lower_triangle(ci_tot, n_cart, n_bf, &blocks);
+        write_array_r(&mut out, "Total CI Density", &ci_lt);
+    }
+    if let Some(ref ci_spin) = meta.ci_spin_density_cart {
+        if ci_spin.len() != n_cart * n_cart {
+            return Err(CalcError::InvalidMolecule(format!(
+                "ci_spin_density_cart length ({}) does not match n_cart^2 ({})",
+                ci_spin.len(),
+                n_cart * n_cart
+            )));
+        }
+        let ci_spin_lt = transform_density_lower_triangle(ci_spin, n_cart, n_bf, &blocks);
+        write_array_r(&mut out, "Spin CI Density", &ci_spin_lt);
+    }
 
-    // Electric dipole moment (a.u.)
-    let (dip_debye, _) = compute_dipole(mol, basis, &total_dens_cart);
+    // Electric dipole moment (a.u.): uses relaxed Total CI Density when exported (matching G16 Density=Current)
+    let active_dens = meta
+        .ci_total_density_cart
+        .as_deref()
+        .unwrap_or(&total_dens_cart);
+    let (dip_debye, _) = compute_dipole(mol, basis, active_dens);
     let dip_au = [
         dip_debye[0] / AU_TO_DEBYE,
         dip_debye[1] / AU_TO_DEBYE,
@@ -684,6 +718,7 @@ mod tests {
             basis_name: "6-31G(d,p)".into(),
             spherical: false,
             total_energy_hartree: None,
+            ..Default::default()
         };
         let text_cart =
             format_fchk(&h2o, &basis, FchkWavefunction::Restricted(&wfn_cart), &meta_cart).unwrap();
@@ -706,6 +741,7 @@ mod tests {
             basis_name: "6-31G(d,p)".into(),
             spherical: true,
             total_energy_hartree: None,
+            ..Default::default()
         };
         let text_sph =
             format_fchk(&h2o, &basis, FchkWavefunction::Restricted(&wfn_sph), &meta_sph).unwrap();
@@ -735,6 +771,7 @@ mod tests {
             basis_name: "STO-3G".into(),
             spherical: false,
             total_energy_hartree: None,
+            ..Default::default()
         };
         let text = format_fchk(&oh, &basis, FchkWavefunction::Unrestricted(&wfn), &meta).unwrap();
         assert!(text.contains("Number of alpha electrons                  I                5"));
@@ -763,6 +800,7 @@ mod tests {
             basis_name: "LANL2DZ".into(),
             spherical: false,
             total_energy_hartree: None,
+            ..Default::default()
         };
         let text = format_fchk(&hbr, &basis, FchkWavefunction::Restricted(&wfn), &meta).unwrap();
         // Br (Z=35) has 28 core electrons in LANL2DZ -> Z_eff = 7.0, H -> 1.0, valence e = 8

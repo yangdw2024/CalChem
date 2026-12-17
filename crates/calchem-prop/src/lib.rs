@@ -1,4 +1,6 @@
+pub mod coupling;
 pub mod esp;
+pub mod excited_export;
 pub mod fchk;
 pub mod marching_cubes;
 
@@ -10,10 +12,19 @@ use calchem_model::{Atom, CalcError, Molecule, ANGSTROM_TO_BOHR};
 use calchem_tensor::Matrix2D;
 use rayon::prelude::*;
 
+pub use coupling::{
+    compute_dimer_electronic_coupling, CouplingChannel, CouplingOptions, DimerCouplingResult,
+};
 pub use esp::{
     compute_esp_at_points, compute_esp_grid, compute_esp_surface, decode_esp_surface_binary,
     encode_esp_surface_binary, population_analysis, EspEvaluator, EspSurface, PopulationAnalysis,
     CCESP_HEADER_BYTES, CCESP_MAGIC,
+};
+pub use excited_export::{
+    build_nto_wavefunction_restricted, build_nto_wavefunction_unrestricted,
+    compute_hole_electron_analysis, compute_uks_hole_electron_analysis, format_g16_tddft_log,
+    format_g16_uks_tddft_log, write_g16_tddft_log_atomic, write_g16_uks_tddft_log_atomic,
+    write_nto_fchk_atomic, write_uks_nto_fchk_atomic, HoleElectronDescriptor,
 };
 pub use fchk::{format_fchk, write_fchk_atomic, FchkMetadata, FchkWavefunction};
 pub use marching_cubes::{
@@ -167,18 +178,18 @@ struct PrimEval {
     weighted_axial_norm: f64,
 }
 
-struct PrecomputedShell {
-    center: [f64; 3],
-    ao_offset: usize,
-    r2_cutoff: f64,
+pub(crate) struct PrecomputedShell {
+    pub(crate) center: [f64; 3],
+    pub(crate) ao_offset: usize,
+    pub(crate) r2_cutoff: f64,
     prims: Vec<PrimEval>,
-    comps: &'static [[u8; 3]],
+    pub(crate) comps: &'static [[u8; 3]],
     /// Ratio `primitive_norm(alpha, comp) / primitive_norm(alpha, [L,0,0])` per component.
-    comp_scales: Vec<f64>,
+    pub(crate) comp_scales: Vec<f64>,
 }
 
 impl PrecomputedShell {
-    fn from_shell(sh: &Shell) -> Self {
+    pub(crate) fn from_shell(sh: &Shell) -> Self {
         let comps = sh.components();
         let l_ang = sh.shell_type.angular_momentum() as f64;
         let alpha_min = sh
@@ -222,7 +233,7 @@ impl PrecomputedShell {
     }
 
     #[inline]
-    fn eval_radial(&self, r2: f64) -> f64 {
+    pub(crate) fn eval_radial(&self, r2: f64) -> f64 {
         let mut s = 0.0;
         for p in &self.prims {
             s += p.weighted_axial_norm * (-p.exponent * r2).exp();
@@ -243,7 +254,7 @@ fn pow_u8(val: f64, exp: u8) -> f64 {
 }
 
 #[inline]
-fn cartesian_monomial(dx: f64, dy: f64, dz: f64, c: [u8; 3]) -> f64 {
+pub(crate) fn cartesian_monomial(dx: f64, dy: f64, dz: f64, c: [u8; 3]) -> f64 {
     pow_u8(dx, c[0]) * pow_u8(dy, c[1]) * pow_u8(dz, c[2])
 }
 

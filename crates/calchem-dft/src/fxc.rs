@@ -13,13 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ao_grid::{eval_aos_grad, eval_shells_grad_batch_into, AoGradVal, PrecomputedAoShell};
 use crate::grid::{GridPoint, MolecularGrid};
-use crate::xc::{eval_xc_spin, XcFunctional};
+use crate::xc::XcFunctional;
 
 const FXC_CHUNK_SIZE: usize = 256;
 const FXC_GEMM_BATCH: usize = 128;
 /// Ground-state total density screening cutoff (avoids divergent $\rho^{-2/3}$ / $\rho^{-8/3}$ vacuum tails).
 const FXC_RHO_CUTOFF: f64 = 1e-12;
-const GAMMA_ANISO_CUTOFF: f64 = 1e-28;
 
 #[inline]
 fn fxc_part1by2_u32(mut x: u32) -> u32 {
@@ -736,8 +735,6 @@ fn compute_fxc_point_kernels(
         return (g_s, singlet, triplet);
     }
 
-    let out0 = eval_xc_spin(func, rho_s, rho_s, gamma_s, gamma_s, gamma_s);
-
     // --- Singlet kernel (spin-symmetric perturbation via exact 3-jet AD) ---
     let d_ad = crate::xc_ad::eval_xc_rks_derivs3(func, rho_t, 4.0 * gamma_s);
     let k_rr_s = 2.0 * d_ad.f_rr;
@@ -747,43 +744,20 @@ fn compute_fxc_point_kernels(
         (0.0, 0.0, 0.0)
     };
 
-    // Relative density step for optional triplet finite-difference channel.
-    let hr = 1e-5 * rho_s;
-
-    // --- Triplet kernel (spin-antisymmetric perturbation; odd symmetry halves evaluations!) ---
+    // --- Triplet kernel (spin-antisymmetric perturbation via exact 2nd-order AD) ---
     let (k_rr_t, k_rg_t, k_gg_t, u_iso_t) = if need_triplet {
-        let eval_t = |tau: f64, zeta: f64| -> (f64, f64) {
-            let o = eval_xc_spin(
-                func,
-                rho_s + tau,
-                rho_s - tau,
-                gamma_s + zeta,
-                gamma_s,
-                gamma_s - zeta,
-            );
-            (0.5 * (o.v_rho_a - o.v_rho_b), o.v_gamma_aa - o.v_gamma_bb)
-        };
-        let (vt_1, ut_1) = eval_t(hr, 0.0);
-        let (vt_2, ut_2) = eval_t(2.0 * hr, 0.0);
-        let inv_6hr = 1.0 / (6.0 * hr);
-
-        let k_rr_t = (8.0 * vt_1 - vt_2) * inv_6hr;
-        let (k_rg_t, k_gg_t, u_iso_t) = if is_gga {
-            let k_rg = (8.0 * ut_1 - ut_2) * inv_6hr;
-            let u_iso = 2.0 * out0.v_gamma_aa - out0.v_gamma_ab;
-            let k_gg = if gamma_s > GAMMA_ANISO_CUTOFF {
-                let hg = 1e-5 * gamma_s;
-                let (_, u_z1) = eval_t(0.0, hg);
-                let (_, u_z2) = eval_t(0.0, 2.0 * hg);
-                2.0 * (8.0 * u_z1 - u_z2) / (6.0 * hg)
-            } else {
-                0.0
-            };
-            (k_rg, k_gg, u_iso)
+        let ud = crate::xc_ad::eval_xc_uks_derivs2(func, rho_s, rho_s, gamma_s, gamma_s, gamma_s);
+        let k_rr = ud.hess(0, 0) - ud.hess(0, 1);
+        let (k_rg, k_gg, u_iso) = if is_gga {
+            (
+                2.0 * (ud.hess(0, 2) - ud.hess(0, 4)),
+                4.0 * (ud.hess(2, 2) - ud.hess(2, 4)),
+                2.0 * ud.v_gamma_aa - ud.v_gamma_ab,
+            )
         } else {
             (0.0, 0.0, 0.0)
         };
-        (k_rr_t, k_rg_t, k_gg_t, u_iso_t)
+        (k_rr, k_rg, k_gg, u_iso)
     } else {
         (0.0, 0.0, 0.0, 0.0)
     };

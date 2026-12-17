@@ -10,7 +10,10 @@
 //!   dominant orbital transitions, and Gaussian-broadened UV-Vis molar absorption spectra $\varepsilon(\lambda)$
 
 pub mod davidson;
+pub mod soc;
 pub mod uks;
+
+pub use soc::{compute_tddft_soc, SocCouplingEntry, SocResult, HARTREE_TO_INV_CM};
 
 pub use uks::{
     run_uks_cis, run_uks_tddft, run_uks_tddft_from_scf, run_uks_tddft_from_scf_with_grid,
@@ -44,8 +47,9 @@ pub const EV_TO_INV_CM: f64 = 8065.54393734921;
 const UV_VIS_GAUSS_PREFACTOR: f64 = 2.1748105e8;
 
 /// Target excited-state spin manifold(s) from a closed-shell singlet reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SpinManifold {
+    #[default]
     Singlet,
     Triplet,
     Both,

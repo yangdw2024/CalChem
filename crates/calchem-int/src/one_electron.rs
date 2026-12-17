@@ -127,6 +127,23 @@ pub fn compute_overlap(basis: &BasisSet) -> Matrix2D {
     s_mat
 }
 
+/// Computes the rectangular AO overlap matrix $S_{AB,\mu\nu} = \langle \phi_\mu^{(A)} | \phi_\nu^{(B)} \rangle$
+/// between two arbitrary basis sets (e.g., consecutive geometry optimization steps or monomer/dimer fragments).
+pub fn compute_cross_overlap(basis_a: &BasisSet, basis_b: &BasisSet) -> Matrix2D {
+    let mut s_mat = Matrix2D::zeros(basis_a.n_ao, basis_b.n_ao);
+    for sh_a in &basis_a.shells {
+        for sh_b in &basis_b.shells {
+            let block = shell_overlap_block(sh_a, sh_b);
+            for ia in 0..block.rows {
+                for ib in 0..block.cols {
+                    s_mat.set(sh_a.ao_offset + ia, sh_b.ao_offset + ib, block.get(ia, ib));
+                }
+            }
+        }
+    }
+    s_mat
+}
+
 pub fn compute_kinetic(basis: &BasisSet) -> Matrix2D {
     let mut t_mat = Matrix2D::zeros(basis.n_ao, basis.n_ao);
     for sh_a in &basis.shells {
@@ -165,4 +182,573 @@ pub fn compute_nuclear(basis: &BasisSet, mol: &Molecule) -> Matrix2D {
         }
     }
     v_mat
+}
+
+
+/// CODATA 2018 $\alpha^2 / 2 = 1 / (2 c^2)$ relativistic fine-structure prefactor in atomic units.
+pub const ALPHA_FS_SQ_HALF: f64 = 0.5 / (137.035_999_084 * 137.035_999_084);
+
+#[inline]
+fn prim_grad_nuclear_grad(
+    ca: [u8; 3],
+    cb: [u8; 3],
+    alpha: f64,
+    beta: f64,
+    u: usize,
+    v: usize,
+    pair: &GaussianPair,
+    c_atom: [f64; 3],
+    boys_vals: &[f64],
+) -> f64 {
+    let mut ca_p = ca;
+    ca_p[u] += 1;
+    let mut cb_p = cb;
+    cb_p[v] += 1;
+    let mut sum = (-2.0 * alpha) * (-2.0 * beta) * nuclear_vrr(ca_p, cb_p, 0, pair, c_atom, boys_vals);
+    if ca[u] > 0 {
+        let mut ca_m = ca;
+        ca_m[u] -= 1;
+        sum += (ca[u] as f64) * (-2.0 * beta) * nuclear_vrr(ca_m, cb_p, 0, pair, c_atom, boys_vals);
+        if cb[v] > 0 {
+            let mut cb_m = cb;
+            cb_m[v] -= 1;
+            sum += (ca[u] as f64) * (cb[v] as f64) * nuclear_vrr(ca_m, cb_m, 0, pair, c_atom, boys_vals);
+        }
+    }
+    if cb[v] > 0 {
+        let mut cb_m = cb;
+        cb_m[v] -= 1;
+        sum += (-2.0 * alpha) * (cb[v] as f64) * nuclear_vrr(ca_p, cb_m, 0, pair, c_atom, boys_vals);
+    }
+    sum
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn prim_grad_eri_grad(
+    epd: &crate::eri::EriPairData,
+    scratch: &mut crate::eri::EriVrrScratch,
+    ca: [u8; 3],
+    cb: [u8; 3],
+    alpha: f64,
+    beta: f64,
+    cc: [u8; 3],
+    cd: [u8; 3],
+    u: usize,
+    v: usize,
+) -> f64 {
+    let mut ca_p = ca;
+    ca_p[u] += 1;
+    let mut cb_p = cb;
+    cb_p[v] += 1;
+    let mut sum = (-2.0 * alpha) * (-2.0 * beta) * epd.hrr_bra_with_scratch(scratch, ca_p, cb_p, cc, cd);
+    if ca[u] > 0 {
+        let mut ca_m = ca;
+        ca_m[u] -= 1;
+        sum += (ca[u] as f64) * (-2.0 * beta) * epd.hrr_bra_with_scratch(scratch, ca_m, cb_p, cc, cd);
+        if cb[v] > 0 {
+            let mut cb_m = cb;
+            cb_m[v] -= 1;
+            sum += (ca[u] as f64) * (cb[v] as f64) * epd.hrr_bra_with_scratch(scratch, ca_m, cb_m, cc, cd);
+        }
+    }
+    if cb[v] > 0 {
+        let mut cb_m = cb;
+        cb_m[v] -= 1;
+        sum += (-2.0 * alpha) * (cb[v] as f64) * epd.hrr_bra_with_scratch(scratch, ca_p, cb_m, cc, cd);
+    }
+    sum
+}
+
+/// Evaluates the exact 1-electron Breit-Pauli spatial spin-orbit AO matrices
+/// $[F^{(1e)}_x, F^{(1e)}_y, F^{(1e)}_z]$ (real antisymmetric, in Hartree), where
+/// $\langle \mu | \hat{h}^{(1e)}_q | \nu \rangle = -i F^{(1e)}_{q,\mu\nu}$ and
+/// $$F^{(1e)}_{q,\mu\nu} = \frac{\alpha^2}{2} \sum_A Z_{A,\text{eff}} \left\langle \mu \left| \frac{[(\mathbf{r}-\mathbf{R}_A)\times\nabla]_q}{|\mathbf{r}-\mathbf{R}_A|^3} \right| \nu \right\rangle.$$
+pub fn compute_spin_orbit_1e_with_charges(
+    basis: &BasisSet,
+    mol: &Molecule,
+    charges: &[f64],
+) -> [Matrix2D; 3] {
+    use rayon::prelude::*;
+    let n = basis.n_ao;
+    let n_shells = basis.shells.len();
+    let pairs: Vec<(usize, usize)> = (0..n_shells)
+        .flat_map(|i| (i..n_shells).map(move |j| (i, j)))
+        .collect();
+
+    let blocks: Vec<(usize, usize, [Matrix2D; 3])> = pairs
+        .par_iter()
+        .map(|&(i, j)| {
+            let sh_a = &basis.shells[i];
+            let sh_b = &basis.shells[j];
+            let comps_a = sh_a.components();
+            let comps_b = sh_b.components();
+            let na = comps_a.len();
+            let nb = comps_b.len();
+            let max_m =
+                (sh_a.shell_type.angular_momentum() + sh_b.shell_type.angular_momentum() + 2) as usize;
+            let mut boys_vals = [0.0f64; 18];
+            let mut bx = Matrix2D::zeros(na, nb);
+            let mut by = Matrix2D::zeros(na, nb);
+            let mut bz = Matrix2D::zeros(na, nb);
+
+            for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
+                let mut wa = [0.0f64; 10];
+                for (ia, &ca) in comps_a.iter().enumerate() {
+                    wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
+                }
+                for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
+                    let pair = GaussianPair::new(pa.exponent, sh_a.center, pb.exponent, sh_b.center);
+                    if pair.kab < 1e-18 {
+                        continue;
+                    }
+                    let mut wb = [0.0f64; 10];
+                    for (ib, &cb) in comps_b.iter().enumerate() {
+                        wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
+                    }
+                    for (atom, &z_eff) in mol.atoms.iter().zip(charges.iter()) {
+                        if z_eff == 0.0 {
+                            continue;
+                        }
+                        let c = atom.position_bohr;
+                        let dx = pair.p[0] - c[0];
+                        let dy = pair.p[1] - c[1];
+                        let dz = pair.p[2] - c[2];
+                        let pc2 = dx * dx + dy * dy + dz * dz;
+                        boys_batch(max_m, pair.gamma * pc2, &mut boys_vals[..=max_m]);
+                        let z_pref = ALPHA_FS_SQ_HALF * z_eff;
+                        for (ia, &ca) in comps_a.iter().enumerate() {
+                            let ib_start = if i == j { ia + 1 } else { 0 };
+                            let w_ia = z_pref * wa[ia];
+                            for (ib_rel, &cb) in comps_b[ib_start..].iter().enumerate() {
+                                let ib = ib_start + ib_rel;
+                                let w = w_ia * wb[ib];
+                                let yz = prim_grad_nuclear_grad(ca, cb, pa.exponent, pb.exponent, 1, 2, &pair, c, &boys_vals[..=max_m]);
+                                let zy = prim_grad_nuclear_grad(ca, cb, pa.exponent, pb.exponent, 2, 1, &pair, c, &boys_vals[..=max_m]);
+                                let zx = prim_grad_nuclear_grad(ca, cb, pa.exponent, pb.exponent, 2, 0, &pair, c, &boys_vals[..=max_m]);
+                                let xz = prim_grad_nuclear_grad(ca, cb, pa.exponent, pb.exponent, 0, 2, &pair, c, &boys_vals[..=max_m]);
+                                let xy = prim_grad_nuclear_grad(ca, cb, pa.exponent, pb.exponent, 0, 1, &pair, c, &boys_vals[..=max_m]);
+                                let yx = prim_grad_nuclear_grad(ca, cb, pa.exponent, pb.exponent, 1, 0, &pair, c, &boys_vals[..=max_m]);
+                                bx.add_assign_at(ia, ib, w * (yz - zy));
+                                by.add_assign_at(ia, ib, w * (zx - xz));
+                                bz.add_assign_at(ia, ib, w * (xy - yx));
+                            }
+                        }
+                    }
+                }
+            }
+            (i, j, [bx, by, bz])
+        })
+        .collect();
+
+    let mut out = [
+        Matrix2D::zeros(n, n),
+        Matrix2D::zeros(n, n),
+        Matrix2D::zeros(n, n),
+    ];
+    for (i, j, blks) in blocks {
+        let off_a = basis.shells[i].ao_offset;
+        let off_b = basis.shells[j].ao_offset;
+        for q in 0..3 {
+            let b = &blks[q];
+            for ia in 0..b.rows {
+                let ib_start = if i == j { ia + 1 } else { 0 };
+                for ib in ib_start..b.cols {
+                    let v = b.get(ia, ib);
+                    let mu = off_a + ia;
+                    let nu = off_b + ib;
+                    out[q].set(mu, nu, v);
+                    out[q].set(nu, mu, -v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Evaluates Neese's Breit-Pauli 1e + 2e Spin-Orbit Mean-Field (`SOMF(1X)`) spatial AO operator
+/// $[F^{\text{SOMF}}_x, F^{\text{SOMF}}_y, F^{\text{SOMF}}_z]$ (real antisymmetric, in Hartree;
+/// *J. Chem. Phys.* **2005**, *122*, 034107, eqs. 12–17):
+/// 1. Exact multi-center 1-electron nuclear spin-orbit attraction ($+\frac{\alpha^2}{2} Z_A$).
+/// 2. Multi-center 2-electron Coulomb spin-orbit screening ($-\frac{\alpha^2}{2} \sum_{\kappa\lambda} P_{\kappa\lambda} g^{\text{SO}}_q(\mu,\nu|\kappa,\lambda)$).
+/// 3. One-center 2-electron spin-same-orbit + spin-other-orbit exchange ($+\frac{3}{4} \frac{\alpha^2}{2}$).
+pub fn compute_somf_spin_orbit_ao(
+    mol: &Molecule,
+    basis: &BasisSet,
+    total_density: &Matrix2D,
+) -> [Matrix2D; 3] {
+    use crate::eri::{EriPairData, EriVrrScratch};
+    use crate::screening::SchwarzScreening;
+    use rayon::prelude::*;
+
+    let n = basis.n_ao;
+    assert_eq!(total_density.rows, n);
+    assert_eq!(total_density.cols, n);
+
+    let charges: Vec<f64> = (0..mol.atoms.len())
+        .map(|i| basis.effective_nuclear_charge(mol, i))
+        .collect();
+    let mut f_so = compute_spin_orbit_1e_with_charges(basis, mol, &charges);
+
+    let n_shells = basis.shells.len();
+    if n_shells == 0 {
+        return f_so;
+    }
+
+    // --- Part 2: Multi-center 2e Coulomb SO screening ---
+    let screening = SchwarzScreening::new(basis, 1e-10);
+    let mut ket_pairs: Vec<(usize, usize, f64)> = Vec::new();
+    for k in 0..n_shells {
+        let sk = &basis.shells[k];
+        for l in k..n_shells {
+            let sl = &basis.shells[l];
+            let b_kl = screening.bound(k, l);
+            if b_kl < 1e-10 {
+                continue;
+            }
+            let mut d_max = 0.0f64;
+            for c in sk.ao_offset..sk.ao_offset + sk.n_functions() {
+                for d in sl.ao_offset..sl.ao_offset + sl.n_functions() {
+                    d_max = d_max.max(total_density.get(c, d).abs());
+                }
+            }
+            if d_max * b_kl >= 1e-9 {
+                ket_pairs.push((k, l, d_max * b_kl));
+            }
+        }
+    }
+
+    let mut bra_pairs: Vec<(usize, usize, f64)> = Vec::new();
+    for i in 0..n_shells {
+        let si = &basis.shells[i];
+        let max_a = si.primitives.iter().map(|p| p.exponent).fold(0.0f64, f64::max);
+        for j in i..n_shells {
+            let sj = &basis.shells[j];
+            let b_ij = screening.bound(i, j);
+            if b_ij < 1e-10 {
+                continue;
+            }
+            let max_b = sj.primitives.iter().map(|p| p.exponent).fold(0.0f64, f64::max);
+            let grad_scale = (1.0 + 2.0 * max_a.sqrt()) * (1.0 + 2.0 * max_b.sqrt());
+            bra_pairs.push((i, j, b_ij * grad_scale));
+        }
+    }
+
+    let coul_blocks: Vec<(usize, usize, [Matrix2D; 3])> = bra_pairs
+        .par_iter()
+        .map(|&(i, j, bra_est)| {
+            let sh_a = &basis.shells[i];
+            let sh_b = &basis.shells[j];
+            let comps_a = sh_a.components();
+            let comps_b = sh_b.components();
+            let na = comps_a.len();
+            let nb = comps_b.len();
+            let la = sh_a.shell_type.angular_momentum() as usize;
+            let lb = sh_b.shell_type.angular_momentum() as usize;
+            let mut bx = Matrix2D::zeros(na, nb);
+            let mut by = Matrix2D::zeros(na, nb);
+            let mut bz = Matrix2D::zeros(na, nb);
+            let mut scratch = EriVrrScratch::default();
+
+            for &(k, l, ket_est) in &ket_pairs {
+                if bra_est * ket_est < 1e-9 {
+                    continue;
+                }
+                let sh_c = &basis.shells[k];
+                let sh_d = &basis.shells[l];
+                let comps_c = sh_c.components();
+                let comps_d = sh_d.components();
+                let lc = sh_c.shell_type.angular_momentum() as usize;
+                let ld = sh_d.shell_type.angular_momentum() as usize;
+                let mult_kl = if k == l { 1.0 } else { 2.0 };
+
+                // Precompute density slice for (k, l)
+                let nc = comps_c.len();
+                let nd = comps_d.len();
+                let mut p_cd_blk = vec![0.0f64; nc * nd];
+                let mut any_p = false;
+                for ic in 0..nc {
+                    for id in 0..nd {
+                        let pv = mult_kl * total_density.get(sh_c.ao_offset + ic, sh_d.ao_offset + id);
+                        p_cd_blk[ic * nd + id] = pv;
+                        if pv.abs() > 1e-14 {
+                            any_p = true;
+                        }
+                    }
+                }
+                if !any_p {
+                    continue;
+                }
+
+                for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
+                    let mut wa = [0.0f64; 10];
+                    for (ia, &ca) in comps_a.iter().enumerate() {
+                        wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
+                    }
+                    for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
+                        let pair_ab = GaussianPair::new(pa.exponent, sh_a.center, pb.exponent, sh_b.center);
+                        if pair_ab.kab < 1e-14 {
+                            continue;
+                        }
+                        let mut wb = [0.0f64; 10];
+                        for (ib, &cb) in comps_b.iter().enumerate() {
+                            wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
+                        }
+                        for (pc_idx, pc) in sh_c.primitives.iter().enumerate() {
+                            let mut wc = [0.0f64; 10];
+                            for (ic, &cc) in comps_c.iter().enumerate() {
+                                wc[ic] = pc.coeff * sh_c.primitive_norm_for(pc_idx, cc);
+                            }
+                            for (pd_idx, pd) in sh_d.primitives.iter().enumerate() {
+                                let pair_cd = GaussianPair::new(pc.exponent, sh_c.center, pd.exponent, sh_d.center);
+                                if pair_ab.kab * pair_cd.kab < 1e-15 {
+                                    continue;
+                                }
+                                let mut wd = [0.0f64; 10];
+                                for (id, &cd) in comps_d.iter().enumerate() {
+                                    wd[id] = pd.coeff * sh_d.primitive_norm_for(pd_idx, cd);
+                                }
+                                let epd = EriPairData::new_with_omega_scratch(
+                                    &mut scratch,
+                                    pair_ab,
+                                    pair_cd,
+                                    la + lb + 2,
+                                    lc + ld,
+                                    None,
+                                );
+                                for (ia, &ca) in comps_a.iter().enumerate() {
+                                    let ib_start = if i == j { ia + 1 } else { 0 };
+                                    for (ib_rel, &cb) in comps_b[ib_start..].iter().enumerate() {
+                                        let ib = ib_start + ib_rel;
+                                        let w_ab = -ALPHA_FS_SQ_HALF * wa[ia] * wb[ib];
+                                        let mut sx = 0.0;
+                                        let mut sy = 0.0;
+                                        let mut sz = 0.0;
+                                        for (ic, &cc) in comps_c.iter().enumerate() {
+                                            for (id, &cd) in comps_d.iter().enumerate() {
+                                                let p_w = p_cd_blk[ic * nd + id] * wc[ic] * wd[id];
+                                                if p_w.abs() < 1e-15 {
+                                                    continue;
+                                                }
+                                                let yz = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 1, 2);
+                                                let zy = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 2, 1);
+                                                let zx = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 2, 0);
+                                                let xz = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 0, 2);
+                                                let xy = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 0, 1);
+                                                let yx = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 1, 0);
+                                                sx += p_w * (yz - zy);
+                                                sy += p_w * (zx - xz);
+                                                sz += p_w * (xy - yx);
+                                            }
+                                        }
+                                        bx.add_assign_at(ia, ib, w_ab * sx);
+                                        by.add_assign_at(ia, ib, w_ab * sy);
+                                        bz.add_assign_at(ia, ib, w_ab * sz);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (i, j, [bx, by, bz])
+        })
+        .collect();
+
+    for (i, j, blks) in coul_blocks {
+        let off_a = basis.shells[i].ao_offset;
+        let off_b = basis.shells[j].ao_offset;
+        for q in 0..3 {
+            let b = &blks[q];
+            for ia in 0..b.rows {
+                let ib_start = if i == j { ia + 1 } else { 0 };
+                for ib in ib_start..b.cols {
+                    let v = b.get(ia, ib);
+                    let mu = off_a + ia;
+                    let nu = off_b + ib;
+                    f_so[q].add_assign_at(mu, nu, v);
+                    f_so[q].add_assign_at(nu, mu, -v);
+                }
+            }
+        }
+    }
+
+    // --- Part 3: One-center 2e Spin-Same-Orbit + Spin-Other-Orbit Exchange (`1X`) ---
+    let mut atom_shells: Vec<Vec<usize>> = vec![Vec::new(); mol.atoms.len()];
+    for (si, sh) in basis.shells.iter().enumerate() {
+        if sh.atom_index < atom_shells.len() {
+            atom_shells[sh.atom_index].push(si);
+        }
+    }
+
+    let exch_pref = 1.5 * ALPHA_FS_SQ_HALF;
+    let atom_exch: Vec<Vec<(usize, usize, [f64; 3])>> = atom_shells
+        .par_iter()
+        .map(|sh_list| {
+            let mut local_contribs: Vec<(usize, usize, [f64; 3])> = Vec::new();
+            if sh_list.is_empty() {
+                return local_contribs;
+            }
+            let mut scratch = EriVrrScratch::default();
+            for &i in sh_list {
+                let sh_a = &basis.shells[i];
+                let comps_a = sh_a.components();
+                let la = sh_a.shell_type.angular_momentum() as usize;
+                for &j in sh_list {
+                    if j < i {
+                        continue;
+                    }
+                    let sh_b = &basis.shells[j];
+                    let comps_b = sh_b.components();
+                    let lb = sh_b.shell_type.angular_momentum() as usize;
+                    for &k in sh_list {
+                        let sh_c = &basis.shells[k];
+                        let comps_c = sh_c.components();
+                        let lc = sh_c.shell_type.angular_momentum() as usize;
+                        for &l in sh_list {
+                            if l < k {
+                                continue;
+                            }
+                            let sh_d = &basis.shells[l];
+                            let comps_d = sh_d.components();
+                            let ld = sh_d.shell_type.angular_momentum() as usize;
+
+                            let na = comps_a.len();
+                            let nb = comps_b.len();
+                            let nc = comps_c.len();
+                            let nd = comps_d.len();
+                            let mut q_x = vec![0.0f64; na * nb * nc * nd];
+                            let mut q_y = vec![0.0f64; na * nb * nc * nd];
+                            let mut q_z = vec![0.0f64; na * nb * nc * nd];
+
+                            for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
+                                let mut wa = [0.0f64; 10];
+                                for (ia, &ca) in comps_a.iter().enumerate() {
+                                    wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
+                                }
+                                for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
+                                    let pair_ab = GaussianPair::new(pa.exponent, sh_a.center, pb.exponent, sh_b.center);
+                                    let mut wb = [0.0f64; 10];
+                                    for (ib, &cb) in comps_b.iter().enumerate() {
+                                        wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
+                                    }
+                                    for (pc_idx, pc) in sh_c.primitives.iter().enumerate() {
+                                        let mut wc = [0.0f64; 10];
+                                        for (ic, &cc) in comps_c.iter().enumerate() {
+                                            wc[ic] = pc.coeff * sh_c.primitive_norm_for(pc_idx, cc);
+                                        }
+                                        for (pd_idx, pd) in sh_d.primitives.iter().enumerate() {
+                                            let pair_cd = GaussianPair::new(pc.exponent, sh_c.center, pd.exponent, sh_d.center);
+                                            let mut wd = [0.0f64; 10];
+                                            for (id, &cd) in comps_d.iter().enumerate() {
+                                                wd[id] = pd.coeff * sh_d.primitive_norm_for(pd_idx, cd);
+                                            }
+                                            let epd = EriPairData::new_with_omega_scratch(
+                                                &mut scratch,
+                                                pair_ab,
+                                                pair_cd,
+                                                la + lb + 2,
+                                                lc + ld,
+                                                None,
+                                            );
+                                            for (ia, &ca) in comps_a.iter().enumerate() {
+                                                let ib_start = if i == j { ia + 1 } else { 0 };
+                                                for (ib_rel, &cb) in comps_b[ib_start..].iter().enumerate() {
+                                                    let ib = ib_start + ib_rel;
+                                                    let w_ab = wa[ia] * wb[ib];
+                                                    for (ic, &cc) in comps_c.iter().enumerate() {
+                                                        let id_start = if k == l { ic } else { 0 };
+                                                        for (id_rel, &cd) in comps_d[id_start..].iter().enumerate() {
+                                                            let id = id_start + id_rel;
+                                                            let w = w_ab * wc[ic] * wd[id];
+                                                            let idx = ((ia * nb + ib) * nc + ic) * nd + id;
+                                                            let yz = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 1, 2);
+                                                            let zy = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 2, 1);
+                                                            let zx = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 2, 0);
+                                                            let xz = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 0, 2);
+                                                            let xy = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 0, 1);
+                                                            let yx = prim_grad_eri_grad(&epd, &mut scratch, ca, cb, pa.exponent, pb.exponent, cc, cd, 1, 0);
+                                                            q_x[idx] += w * (yz - zy);
+                                                            q_y[idx] += w * (zx - xz);
+                                                            q_z[idx] += w * (xy - yx);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Scatter all unique AO pairs (mu, lam) from (i <= j) and (kap, nu) from (k <= l):
+                            // g(b, a | c, d) = -g(a, b | c, d); g(a, b | d, c) = +g(a, b | c, d)
+                            for ia in 0..na {
+                                let ib_start = if i == j { ia + 1 } else { 0 };
+                                for ib in ib_start..nb {
+                                    let a_ao = sh_a.ao_offset + ia;
+                                    let b_ao = sh_b.ao_offset + ib;
+                                    for ic in 0..nc {
+                                        let id_start = if k == l { ic } else { 0 };
+                                        for id in id_start..nd {
+                                            let c_ao = sh_c.ao_offset + ic;
+                                            let d_ao = sh_d.ao_offset + id;
+                                            let idx = ((ia * nb + ib) * nc + ic) * nd + id;
+                                            let g = [
+                                                exch_pref * q_x[idx],
+                                                exch_pref * q_y[idx],
+                                                exch_pref * q_z[idx],
+                                            ];
+                                            // Bra permutations: (a, b) with +g and (b, a) with -g
+                                            let bra_perms = [(a_ao, b_ao, 1.0), (b_ao, a_ao, -1.0)];
+                                            // Ket permutations: (c, d) and (if c != d) (d, c), both with +1
+                                            let n_ket = if c_ao == d_ao { 1 } else { 2 };
+                                            let ket_perms = [(c_ao, d_ao), (d_ao, c_ao)];
+                                            for &(u_ao, v_ao, sgn) in &bra_perms {
+                                                for &(r_ao, s_ao) in &ket_perms[..n_ket] {
+                                                    // g_q(u_ao, v_ao | r_ao, s_ao) = sgn * g
+                                                    // Term 1: F(u_ao, s_ao) += P(r_ao, v_ao) * sgn * g
+                                                    // Term 2: F(r_ao, v_ao) += P(u_ao, s_ao) * sgn * g
+                                                    let p1 = total_density.get(r_ao, v_ao) * sgn;
+                                                    if p1.abs() > 1e-16 {
+                                                        local_contribs.push((u_ao, s_ao, [p1 * g[0], p1 * g[1], p1 * g[2]]));
+                                                    }
+                                                    let p2 = total_density.get(u_ao, s_ao) * sgn;
+                                                    if p2.abs() > 1e-16 {
+                                                        local_contribs.push((r_ao, v_ao, [p2 * g[0], p2 * g[1], p2 * g[2]]));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            local_contribs
+        })
+        .collect();
+
+    for list in atom_exch {
+        for (mu, nu, dv) in list {
+            for q in 0..3 {
+                f_so[q].add_assign_at(mu, nu, dv[q]);
+            }
+        }
+    }
+
+    // Symmetrize antisymmetry to machine precision: F_q = 0.5 * (F_q - F_q^T)
+    for f in &mut f_so {
+        for r in 0..n {
+            f.set(r, r, 0.0);
+            for c in (r + 1)..n {
+                let v = 0.5 * (f.get(r, c) - f.get(c, r));
+                f.set(r, c, v);
+                f.set(c, r, -v);
+            }
+        }
+    }
+
+    f_so
 }

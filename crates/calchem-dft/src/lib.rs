@@ -38,9 +38,9 @@ pub use vxc::{
 };
 pub use xc::{eval_xc_spin, eval_xc_spin_mgga, XcFunctional, XcPointOut};
 pub use xc_ad::{
-    eval_gxc_matrix_rks, eval_xc_rks_derivs3, eval_xc_spin_hd3, eval_xc_spin_mgga_hd3,
-    eval_xc_uks_derivs2, tddft_xc_nuclear_gradient, HyperDual3, Jet2D3, Jet5D2, XcRksDerivs3,
-    XcUksDerivs2,
+    eval_gxc_matrix_rks, eval_gxc_matrix_spin, eval_xc_rks_derivs3, eval_xc_spin_hd3,
+    eval_xc_spin_mgga_hd3, eval_xc_uks_derivs2, tddft_xc_nuclear_gradient,
+    tddft_xc_nuclear_gradient_spin, HyperDual3, Jet2D3, Jet5D2, XcRksDerivs3, XcUksDerivs2,
 };
 pub use xc_hess::{xc_skeleton_fock_and_hessian, xc_skeleton_fock_and_hessian_with_gpu};
 
