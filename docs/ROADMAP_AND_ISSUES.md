@@ -1,7 +1,7 @@
 # CalChem 全量问题台账与分阶段推进总规划
 
-> **生效日期**：2026-11-26（`v0.3.0` Phase 3 + Tier-5 加固发布版）  
-> **Phase 4 规划状态**：`Phase 4 / v0.4.0` 蓝图已于 `2026-11-26` 冻结；在正式启动实施前，`crates/` 源码与发布基线仍冻结于 `v0.3.0`（`master 2849318` / `C9F553BB...`）。  
+> **生效日期**：2026-12-17（`v0.7.0` 封板准备版）  
+> **当前基线**：`v0.7.0`（M1~M5 全量合入：cuBLAS/cuSOLVER 线性代数与 250–300 原子扩展、T1/D1 激发态梯度与根追踪、SOMF SOC、Multiwfn NTO/空穴-电子导出、`cLR-PCM`、Marcus `V_DA`、纯 Rust + GPU `RI-MP2`/`SCS-MP2`、双杂化 `B2PLYP`/`ωB2PLYP` 与重元素 `def2-ECP`）。  
 > **强制前置约束**：本规划下的一切研发、测试、基准对比与汇报，必须无条件遵守仓库根目录最高执行铁律 [AGENTS.md](file:///E:/YDW/Trae_Gaussian/AGENTS.md)。
 
 ---

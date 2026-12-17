@@ -7,9 +7,9 @@ Pure Rust (+ optional multi-architecture CUDA) quantum chemistry CLI engine for 
 
 ![CalChem Pure-Rust B3LYP/6-31G(d) H2O SCF Live Demo (78.5 ms)](docs/media/demo.gif)
 
-> **Current Release (`v0.6.0`)**: Native pure Rust (+ optional multi-architecture CUDA `sm_80/86/89/90/120` + PTX fallback) `calchem_cli` engine paired with a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.6.0` in `npm/`).
-> - Frozen `v0.6.0` Windows Release binary (`target/release/calchem_cli.exe`, `50,289,152` bytes): SHA256 `41E3C401C75F871E8F34A1F9F235FD23B0CC952B45665D71BA75B92860200A22` (`NewerThanExeCount = 0`).
-> - All 14 `crates/*/Cargo.toml` manifests, `Cargo.lock`, `npm/package.json`, `CITATION.cff`, and `calchem_cli --version` are aligned at `0.6.0`.
+> **Current Release (`v0.7.0`)**: Native pure Rust (+ optional multi-architecture CUDA `sm_80/86/89/90/120` + PTX fallback) `calchem_cli` engine paired with a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.7.0` in `npm/`).
+> - Frozen `v0.7.0` Windows Release binary (`target/release/calchem_cli.exe`, `54,931,456` bytes): SHA256 `07730AC27799F95BE14AB98E1FCB342374504873DDE22761B21F3FD9AE655B98` (`NewerThanExeCount = 0`).
+> - All 14 `crates/*/Cargo.toml` manifests, root `Cargo.toml`, `Cargo.lock`, `npm/package.json`, `CITATION.cff`, and `calchem_cli --version` are aligned at `0.7.0`.
 
 ---
 
@@ -20,11 +20,11 @@ CalChem is organized as a 14-crate Cargo workspace:
 | Crate | Responsibility |
 |---|---|
 | `calchem-model` | Molecule, atom, SCF/UHF wavefunctions (`mo_row_stride` supporting `n_mo < n_ao`), options, diagnostics, error types |
-| `calchem-basis` | Embedded MolSSI BSE basis sets (`sto-3g`, `6-31g`, `6-31g(d)`, `6-31g(d,p)`, `6-31+g(d,p)`, `6-311g(d,p)`, `6-311+g(d,p)`, `def2-svp`, `def2-svpd`, `def2-tzvp`, `lanl2dz`, `lanl2dzdp`, `def2-universal-jfit`) & Schlegel-Frisch `5D/7F` projection |
+| `calchem-basis` | Embedded MolSSI BSE basis sets (`sto-3g`, `6-31g`, `6-31g(d)`, `6-31g(d,p)`, `6-31+g(d,p)`, `6-311g(d,p)`, `6-311+g(d,p)`, `def2-svp`, `def2-svpd`, `def2-tzvp`, `lanl2dz`, `lanl2dzdp`, `def2-universal-jfit`, `def2-svp-rifit`, `def2-tzvp-rifit`), heavy-element `def2-ECP` (`Se`, `Br`, `I`, `Sn`, `Ir`, `Pt`), & Schlegel-Frisch `5D/7F` projection |
 | `calchem-tensor` | Dense matrices, symmetric/canonical orthogonalizers, Loewner metric, eigensolvers, tensor primitives |
 | `calchem-int` | Obara-Saika & F-shell Direct-4c ERIs, range-separated ERIs, Schwarz screening, diffuse-safe spherical AutoAux RI-J (`auto-jfit` / `def2-jfit-f`), COSX semi-numerical grids & overlap fit (symmetric + antisymmetric), batched TD-DFT contractions |
-| `calchem-dft` | Stratmann-Scuseria-Frisch `SSF` Lebedev/Euler-Maclaurin grids, spin-polarized XC (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`), stack-allocated forward AD (`xc_ad`: 3-jet $v_{\text{xc}}/f_{\text{xc}}/g_{\text{xc}}$ & 5-var 2-jet UKS $f_{\text{xc}}$), CPU/GPU `FxcKernel` & `UksFxcKernel`, two-body D3(BJ)/D3(0) dispersion |
-| `calchem-scf` | RHF, UHF, RKS, UKS drivers, canonical orthogonalization (`--lindep`), Seeger-Pople stability, SAD guess, drift-bounded incremental $\Delta P$ Fock, DIIS (with disk spill), reusable 2e engines (`ScfReusableEngines`) |
+| `calchem-dft` | Stratmann-Scuseria-Frisch `SSF` Lebedev/Euler-Maclaurin grids, spin-polarized XC (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`, `r2SCAN`, `M06-2X`, `TPSS`, `TPSSh`, `B2PLYP`, `wB2PLYP`), stack-allocated forward AD (`xc_ad`), CPU/GPU `FxcKernel` & `UksFxcKernel`, D3(BJ)/D3(0)/D4 dispersion |
+| `calchem-scf` | RHF, UHF, RKS, UKS drivers, **RI-MP2 / SCS-MP2** (`RMP2`/`UMP2`, Frozen-Core default + `--full-core`, cuBLAS GPU GEMM), canonical orthogonalization (`--lindep`), Seeger-Pople stability, SAD guess, drift-bounded incremental $\Delta P$ Fock, DIIS (with disk spill) |
 | `calchem-grad` | Gas & solvated ground-state analytical gradients (`RHF`/`UHF`/`RKS`/`UKS` + ECP/RI-J/RIJCOSX/RSH/D3 + GPU) and Furche–Ahlrichs closed-shell singlet TD-DFT / TDA analytical excited-state nuclear gradients (`--root`) |
 | `calchem-vib` | Numerical harmonic Hessian, gas-phase and closed-shell liquid-phase (`--solv`) vibrational frequencies, thermochemistry, displacement checkpoints |
 | `calchem-opt` | Delocalized Internal Coordinates (`DLC`) BFGS + Cartesian fallback for ground-state and closed-shell singlet excited-state (`--root`) geometry optimization, wavefunction reuse, atomic checkpoints & `--resume` |
@@ -140,6 +140,24 @@ Hardware: AMD Ryzen 7 9700X (`8` threads, `RAYON_NUM_THREADS=8`, `OMP_NUM_THREAD
 | `O2` (`0, 3`) | `UPBE` / `UωB97X-D` LR (gas) | **`0.00046 / 0.00035 eV`** | `0.00000` | `0.0013 / 0.0019` | `0.13–0.45 s` vs `3.59–3.96 s` |
 | `C4H4S+` (`+1, 2`) | `UPBE` / `UB3LYP` / `UωB97X-D` LR (gas) | **`0.00052` / `0.00585` / `0.00641 eV`** (vs G16 `stable=opt`) | `<= 0.00019` | `0.011–0.024` | `4.34–42.74 s` vs `15.04–16.95 s` |
 | `C4H4S+` (`+1, 2`) | `UB3LYP` LR `SMD(CHCl3)` | `0.00733 eV` (states 5/6 `0.007 eV` apart cross due to `VWN3`) | `0.00028` (matched) | `0.0015` (matched) | `7.80 s` vs `21.14 s` |
+
+### 5. `v0.7.0` Wavefunction Correlation (`RI-MP2`/`SCS-MP2`), Double-Hybrids & Heavy-Element `def2-ECP` vs ORCA 6.1.1 `8T` (`M5`)
+
+| System (`n_at`) & Method (`def2-SVP`, `5D/7F`) | CalChem `v0.7.0` (`Eh`) | Same-Host ORCA 6.1.1 `8T` (`Eh`) | `ΔE` (`kcal/mol`) / Force Parity | Wall (`CalChem`) |
+|---|---|---|---|---|
+| `H2O` (`3`) `RI-MP2` | `-76.16203821` | `-76.16203819` | `-0.00001` (`-2e-8 Eh`) | `0.02 s` |
+| `CH3CN` (`6`) `RI-MP2` | `-132.24851000` | `-132.24850991` | `-0.00006` | `0.23 s` |
+| `C4H4S` (`9`) `RI-MP2` | `-551.72436330` | `-551.72436323` | `-0.00004` | `1.02 s` |
+| `CH3·` (`4`) `UMP2` | `-39.65879684` | `-39.65879686` | `+0.00001` | `0.03 s` |
+| `Benzene dimer` (`24`) `RI-MP2` π-π `E_int` | `-4.3839 kcal/mol` | `-4.3840 kcal/mol` | **`+0.0001 kcal/mol`** | `41.53 s` |
+| `1_DNTT` (`36`) `RI-MP2 --gpu` vs CPU `8T` | `-1637.395409859548` | CPU `-1637.395409859414` | **`1.34e-10 Eh`** (`1599` kernels, `fb=0`) | **`25.56 s` GPU** (`15.55×` vs `397.60 s` CPU) |
+| `H2O` (`3`) `B2PLYP-D3BJ` (`NORI`) | `-76.28940859` | `-76.28943266` | `+0.01511` | `0.04 s` |
+| `H2O` (`3`) `wB2PLYP` (`NORI`) | `-76.22227184` | `-76.22229231` | `+0.01284` | `0.05 s` |
+| `CH3CN` (`6`) `B2PLYP-D3BJ` (`NORI`) | `-132.51759290` | `-132.51761391` | `+0.01318` | `0.33 s` |
+| `CH3Br` (`5`) `B3LYP5` (`NORI`) | `-2613.57892123` | `-2613.57892042` | `-0.00051` / `max\|Δg\| = 4.56e-5` | `2.62 s` |
+| `CH3I` (`5`, `def2-ECP`) `B3LYP5` (`NORI`) | `-337.54665706` | `-337.54665732` | `+0.00016` / `max\|Δg\| = 5.21e-5` | `3.76 s` |
+| `C4H4Se` (`9`) `B3LYP5` (`NORI`) | `-2555.74969793` | `-2555.74969815` | `+0.00014` / `max\|Δg\| = 2.74e-5` | `19.04 s` |
+| `[Pt(NH3)2Cl2]` (`11`, `Pt def2-ECP`) `B3LYP5` (`NORI`) | `-1152.40327713` | `-1152.40327450` | `-0.00166` / `max\|Δg\| = 8.17e-5` | `27.69 s` |
 
 ---
 

@@ -1313,7 +1313,7 @@ mod tests {
                 -0.005110453550847137,
             ),
         ] {
-            let got = camb3lyp_x_one_spin(rho, gamma);
+            let got = ityh_b88_x_one_spin(rho, gamma, 0.19, 0.46, 0.33);
             assert!((got.0 - e).abs() < 1e-12, "energy {got:?}");
             assert!((got.1 - vr).abs() < 1e-10, "rho partial {got:?}");
             assert!((got.2 - vg).abs() < 1e-10, "gradient partial {got:?}");

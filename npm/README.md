@@ -52,9 +52,9 @@ child.on('exit', (code) => {
 });
 ```
 
-## Implemented Native Capabilities & Boundaries (`v0.6.0`)
+## Implemented Native Capabilities & Boundaries (`v0.7.0`)
 
-- **SCF & Basis Sets**: RHF, UHF, RKS, UKS (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`), Stored/Direct/RI-J (`auto-jfit` diffuse-safe spherical AutoAux / `def2-jfit-f`), **RIJCOSX** (`--rijcosx` / `--rij --cosx`) semi-numerical exchange across SCF, gradients, SCRF/LR-PCM/SMD, and TD-DFT, atomic-block SAD guess, incremental ΔP Fock, disk-backed DIIS, Cartesian `6D/10F` + spherical `5D/7F` (`--spherical`), and canonical orthogonalization (`--lindep`) with diffuse bases (`6-31+G(d,p)`, `6-311+G(d,p)`, `def2-SVPD`, `def2-TZVP`).
+- **SCF, Correlation & Basis Sets**: RHF, UHF, RKS, UKS (`SVWN5`, `BLYP`, `PBE`, `B3LYP`, `B3LYP5`, `PBE0`, `CAM-B3LYP`, `wB97X`, `wB97X-D`, `r2SCAN`, `M06-2X`, `TPSS`, `TPSSh`, `B2PLYP`, `wB2PLYP`), **RI-MP2 / SCS-MP2** (`--method rmp2|ump2`, `--scs-mp2`, `--full-core`, occupied-blocked streaming with cuBLAS GPU GEMM), heavy-element **`def2-ECP`** (`Se`, `Br`, `I`, `Sn`, `Ir`, `Pt`), Stored/Direct/RI-J (`auto-jfit` diffuse-safe spherical AutoAux / `def2-jfit-f`), **RIJCOSX** (`--rijcosx` / `--rij --cosx`) semi-numerical exchange across SCF, gradients, SCRF/LR-PCM/SMD, and TD-DFT, atomic-block SAD guess, incremental ΔP Fock, disk-backed DIIS, Cartesian `6D/10F` + spherical `5D/7F` (`--spherical`), and canonical orthogonalization (`--lindep`) with diffuse bases (`6-31+G(d,p)`, `6-311+G(d,p)`, `def2-SVPD`, `def2-TZVP`).
 - **GPU**: Optional multi-architecture CUDA acceleration (`--gpu`, `sm_80/86/89/90/120` + PTX fallback) covers Direct-4c Fock up to `L <= 3` F-shells (`def2-TZVP`), auto-FP32/FP64 RI-J 3c streaming, hybrid exact exchange (`Direct-K`), GPU-resident `RIJCOSX` Fock & gradients, GPU-resident DFT $V_{\text{xc}}$ & $F_{\text{xc}}$ kernels, batched TD-DFT response contractions, and analytical nuclear gradients.
 - **Excited States, Solvation, Frequencies & Wavefunction Export**:
   - Closed-shell (`RHF`/`RKS`) **and open-shell (`UHF`/`UKS`)** TDA and Full LR-TDDFT (`--task tddft`) in gas phase and solution (`--solv <cpcm|iefpcm|pcm|smd> [--solv-eq]`) with spin-resolved transitions and $\langle S^2 \rangle$ diagnostics.
