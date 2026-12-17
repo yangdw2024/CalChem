@@ -1,6 +1,7 @@
 pub mod diis;
 pub mod fock_builder;
 pub mod guess;
+pub mod mp2;
 pub mod rhf;
 pub mod rks;
 pub mod stability;
@@ -12,6 +13,7 @@ pub use fock_builder::{
     CosxStageEngines, RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder,
 };
 pub use guess::{sad_guess, sad_guess_uhf, InitialGuess};
+pub use mp2::{default_frozen_core_orbitals, ri_rmp2, ri_ump2, RiMp2Result};
 pub use rhf::{rhf, rhf_with_guess, rhf_with_guess_with_engines};
 pub use rks::{rks, rks_with_grid, rks_with_grid_and_guess, rks_with_grid_and_guess_with_engines};
 pub use stability::{check_uhf_internal_stability, check_uks_internal_stability, StabilityResult};

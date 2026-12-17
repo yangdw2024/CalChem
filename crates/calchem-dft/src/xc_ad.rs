@@ -1538,6 +1538,9 @@ pub(crate) fn eval_xc_closed_shell_ad<T: AdScalar>(func: XcFunctional, rs: T, gs
                 + vwn_c_closed_shell_ad(rs, &VWN5_PARAMS).scale(0.19)
                 + lyp_c_ad(rs, rs, gs, gs, gs).scale(0.81)
         }
+        XcFunctional::B2plyp | XcFunctional::Wb2plyp => {
+            panic!("Double-hybrid XC AD derivatives are not supported (single-point energy only)")
+        }
         XcFunctional::Wb97x => wb97_xc_closed_shell_ad(rs, gs, &WB97X),
         XcFunctional::Wb97xd => wb97_xc_closed_shell_ad(rs, gs, &WB97XD),
         XcFunctional::R2scan
@@ -1597,6 +1600,9 @@ fn eval_xc_spin_ad<T: AdScalar>(
                 + camb3lyp_x_one_spin_ad(rb, gbb)
                 + vwn_c_spin_ad(ra, rb, &VWN5_PARAMS).scale(0.19)
                 + lyp_c_ad(ra, rb, gaa, gab, gbb).scale(0.81)
+        }
+        XcFunctional::B2plyp | XcFunctional::Wb2plyp => {
+            panic!("Double-hybrid XC AD derivatives are not supported (single-point energy only)")
         }
         XcFunctional::Wb97x => wb97_xc_spin_ad(ra, rb, gaa, gbb, &WB97X),
         XcFunctional::Wb97xd => wb97_xc_spin_ad(ra, rb, gaa, gbb, &WB97XD),

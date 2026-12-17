@@ -160,6 +160,18 @@ impl D3Model {
                 a1: 0.4298,
                 a2: 4.2359,
             },
+            "b2plyp" => DampingScheme::BeckeJohnson {
+                s6: 0.64,
+                s8: 0.9147,
+                a1: 0.3065,
+                a2: 5.0570,
+            },
+            "wb2plyp" => DampingScheme::BeckeJohnson {
+                s6: 0.64,
+                s8: 0.9147,
+                a1: 0.3065,
+                a2: 5.0570,
+            },
             "bp86" => DampingScheme::BeckeJohnson {
                 s6: 1.0,
                 s8: 3.2822,

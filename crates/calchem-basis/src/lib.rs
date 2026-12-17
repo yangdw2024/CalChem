@@ -23,6 +23,8 @@ const LANL2DZ_JSON: &str = include_str!("../data/lanl2dz.json");
 const LANL2DZDP_JSON: &str = include_str!("../data/lanl2dzdp.json");
 const DEF2_UNIVERSAL_JFIT_JSON: &str = include_str!("../data/def2-universal-jfit.json");
 const DEF2_MTZVPP_J_JSON: &str = include_str!("../data/def2-mtzvpp-j.json");
+const DEF2_SVP_RIFIT_JSON: &str = include_str!("../data/def2-svp-rifit.json");
+const DEF2_TZVP_RIFIT_JSON: &str = include_str!("../data/def2-tzvp-rifit.json");
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawAuxShellData {
@@ -78,6 +80,36 @@ pub fn load_def2_mtzvpp_jfit_for_element(
         parsed.elements
     });
     lookup_aux_shells(map, atomic_number).or_else(|| load_def2_jfit_for_element(atomic_number))
+}
+
+/// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
+/// MolSSI BSE `def2-SVP-RIFIT` (`def2-SVP/C`, Weigend et al. 1998/2005) up to F-shells (`l <= 3`).
+pub fn load_def2_svp_rifit_for_element(
+    atomic_number: u8,
+) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<String, Vec<RawAuxShellData>>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let parsed: RawAuxBasisFile =
+            serde_json::from_str(DEF2_SVP_RIFIT_JSON).expect("valid def2-svp-rifit.json");
+        parsed.elements
+    });
+    lookup_aux_shells(map, atomic_number)
+}
+
+/// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
+/// MolSSI BSE `def2-TZVP-RIFIT` (`def2-TZVP/C`, Weigend et al. 1998/2005) up to F-shells (`l <= 3`).
+pub fn load_def2_tzvp_rifit_for_element(
+    atomic_number: u8,
+) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<String, Vec<RawAuxShellData>>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let parsed: RawAuxBasisFile =
+            serde_json::from_str(DEF2_TZVP_RIFIT_JSON).expect("valid def2-tzvp-rifit.json");
+        parsed.elements
+    });
+    lookup_aux_shells(map, atomic_number).or_else(|| load_def2_svp_rifit_for_element(atomic_number))
 }
 
 #[derive(Debug, Clone, Deserialize)]

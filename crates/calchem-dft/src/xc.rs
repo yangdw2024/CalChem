@@ -40,6 +40,10 @@ pub enum XcFunctional {
     Tpss,
     /// Staroverov-Scuseria-Tao-Perdew (2003) hybrid meta-GGA with 10% exact exchange (`TPSSh`).
     Tpssh,
+    /// Grimme (2006) double-hybrid: `0.53 HF + 0.47 B88_X + 0.73 LYP_C + 0.27 PT2_C` (`B2PLYP`).
+    B2plyp,
+    /// Casanova-Paez et al. (2019) range-separated double-hybrid (`ωB2PLYP`, `α=0.53, β=0.47, ω=0.30`).
+    Wb2plyp,
 }
 
 impl XcFunctional {
@@ -61,6 +65,8 @@ impl XcFunctional {
         "m062x",
         "tpss",
         "tpssh",
+        "b2plyp",
+        "wb2plyp",
     ];
 
     pub fn from_name(name: &str) -> Result<Self, CalcError> {
@@ -84,8 +90,10 @@ impl XcFunctional {
             "m062x" => Ok(Self::M062x),
             "tpss" | "tpsstpss" => Ok(Self::Tpss),
             "tpssh" => Ok(Self::Tpssh),
+            "b2plyp" => Ok(Self::B2plyp),
+            "wb2plyp" | "omegab2plyp" => Ok(Self::Wb2plyp),
             _ => Err(CalcError::UnsupportedMethod(format!(
-                "Unsupported DFT XC functional '{name}' (supported: SVWN5, BLYP, PBE, B3LYP, B3LYP5, PBE0, CAM-B3LYP, wB97X-D, r2SCAN, M06-2X, TPSS, TPSSh)"
+                "Unsupported DFT XC functional '{name}' (supported: SVWN5, BLYP, PBE, B3LYP, B3LYP5, PBE0, CAM-B3LYP, wB97X-D, r2SCAN, M06-2X, TPSS, TPSSh, B2PLYP, wB2PLYP)"
             ))),
         }
     }
@@ -105,6 +113,8 @@ impl XcFunctional {
             Self::M062x => "m06-2x",
             Self::Tpss => "tpss",
             Self::Tpssh => "tpssh",
+            Self::B2plyp => "b2plyp",
+            Self::Wb2plyp => "wb2plyp",
         }
     }
 
@@ -116,7 +126,22 @@ impl XcFunctional {
     /// Whether this functional employs range-separated exchange (CAM-B3LYP, wB97X-D).
     #[inline]
     pub fn is_range_separated(self) -> bool {
-        matches!(self, Self::CamB3lyp | Self::Wb97x | Self::Wb97xd)
+        matches!(self, Self::CamB3lyp | Self::Wb97x | Self::Wb97xd | Self::Wb2plyp)
+    }
+
+    /// Whether this functional is a double-hybrid requiring a post-SCF MP2 correlation term.
+    #[inline]
+    pub fn is_double_hybrid(self) -> bool {
+        matches!(self, Self::B2plyp | Self::Wb2plyp)
+    }
+
+    /// Fraction of RI-MP2 correlation energy added post-SCF (`0.27` for B2PLYP/wB2PLYP).
+    #[inline]
+    pub fn pt2_correlation_fraction(self) -> f64 {
+        match self {
+            Self::B2plyp | Self::Wb2plyp => 0.27,
+            _ => 0.0,
+        }
     }
 
     /// Returns range-separation parameters `(alpha, beta, omega)` if range-separated.
@@ -130,6 +155,7 @@ impl XcFunctional {
             Self::CamB3lyp => Some((0.19, 0.46, 0.33)),
             Self::Wb97x => Some((0.157706, 0.842294, 0.30)),
             Self::Wb97xd => Some((0.222036, 0.777964, 0.20)),
+            Self::Wb2plyp => Some((0.53, 0.47, 0.30)),
             _ => None,
         }
     }
@@ -143,6 +169,7 @@ impl XcFunctional {
             Self::B3lyp | Self::B3lyp5 => 0.20,
             Self::Pbe0 => 0.25,
             Self::M062x => 0.54,
+            Self::B2plyp | Self::Wb2plyp => 0.53,
             Self::CamB3lyp => 0.19,
             Self::Wb97x => 0.157706,
             Self::Wb97xd => 0.222036,
@@ -177,6 +204,8 @@ impl XcFunctional {
             Self::M062x => 10,
             Self::Tpss => 11,
             Self::Tpssh => 12,
+            Self::B2plyp => 13,
+            Self::Wb2plyp => 14,
         }
     }
 }
@@ -289,6 +318,18 @@ pub fn eval_xc_spin_mgga(
             let mut out = camb3lyp_x(ra, rb, gaa, gbb);
             out.add_scaled(0.19, vwn_c(ra, rb, &VWN5_PARAMS));
             out.add_scaled(0.81, lyp_c(ra, rb, gaa, gamma_ab, gbb));
+            out
+        }
+        XcFunctional::B2plyp => {
+            let mut out = XcPointOut::default();
+            out.add_scaled(0.47, slater_x(ra, rb));
+            out.add_scaled(0.47, becke88_delta_x(ra, rb, gaa, gbb));
+            out.add_scaled(0.73, lyp_c(ra, rb, gaa, gamma_ab, gbb));
+            out
+        }
+        XcFunctional::Wb2plyp => {
+            let mut out = ityh_b88_x(ra, rb, gaa, gbb, 0.53, 0.47, 0.30);
+            out.add_scaled(0.73, lyp_c(ra, rb, gaa, gamma_ab, gbb));
             out
         }
         XcFunctional::Wb97x => wb97_xc(ra, rb, gaa, gbb, &WB97X),
@@ -1045,7 +1086,7 @@ fn camb3lyp_attenuation(a: f64) -> (f64, f64) {
 }
 
 #[inline]
-fn camb3lyp_x_one_spin(rho_s: f64, gamma_ss: f64) -> (f64, f64, f64) {
+fn ityh_b88_x_one_spin(rho_s: f64, gamma_ss: f64, alpha: f64, beta: f64, mu: f64) -> (f64, f64, f64) {
     if rho_s < RHO_CUTOFF {
         return (0.0, 0.0, 0.0);
     }
@@ -1057,18 +1098,13 @@ fn camb3lyp_x_one_spin(rho_s: f64, gamma_ss: f64) -> (f64, f64, f64) {
     let v_rho_tot = vra_slater + vra_b88;
     let v_gam_tot = vgaa_b88;
 
-    // ITYH uses the gradient-dependent B88 enhancement K=-f_x/rho^(4/3),
-    // not the LDA Fermi wave vector. Differentiate its dependence on both rho and gamma.
     let k_b88 = -fx_tot / rho_s.powf(4.0 / 3.0);
     let k_f = (9.0 * PI / (2.0 * k_b88)).sqrt() * rho_s.cbrt();
-    let mu = 0.33;
     let a = mu / (2.0 * k_f);
     let (f_atten, df_da) = camb3lyp_attenuation(a);
 
-    // Alpha = 0.19, Beta = 0.46
-    // W(a) = 0.35 + 0.46 * F_atten(a)
-    let w = 0.35 + 0.46 * f_atten;
-    let dw_da = 0.46 * df_da;
+    let w = (1.0 - (alpha + beta)) + beta * f_atten;
+    let dw_da = beta * df_da;
     let da_drho = a * (0.5 * v_rho_tot / fx_tot - 1.0 / rho_s);
     let da_dgamma = 0.5 * a * v_gam_tot / fx_tot;
     let dw_drho = dw_da * da_drho;
@@ -1081,9 +1117,9 @@ fn camb3lyp_x_one_spin(rho_s: f64, gamma_ss: f64) -> (f64, f64, f64) {
 }
 
 #[inline]
-fn camb3lyp_x(ra: f64, rb: f64, gaa: f64, gbb: f64) -> XcPointOut {
-    let (fa, vra, vgaa) = camb3lyp_x_one_spin(ra, gaa);
-    let (fb, vrb, vgbb) = camb3lyp_x_one_spin(rb, gbb);
+fn ityh_b88_x(ra: f64, rb: f64, gaa: f64, gbb: f64, alpha: f64, beta: f64, mu: f64) -> XcPointOut {
+    let (fa, vra, vgaa) = ityh_b88_x_one_spin(ra, gaa, alpha, beta, mu);
+    let (fb, vrb, vgbb) = ityh_b88_x_one_spin(rb, gbb, alpha, beta, mu);
     XcPointOut {
         f_xc: fa + fb,
         v_rho_a: vra,
@@ -1093,6 +1129,11 @@ fn camb3lyp_x(ra: f64, rb: f64, gaa: f64, gbb: f64) -> XcPointOut {
         v_gamma_bb: vgbb,
         ..Default::default()
     }
+}
+
+#[inline]
+fn camb3lyp_x(ra: f64, rb: f64, gaa: f64, gbb: f64) -> XcPointOut {
+    ityh_b88_x(ra, rb, gaa, gbb, 0.19, 0.46, 0.33)
 }
 
 // ============================================================================

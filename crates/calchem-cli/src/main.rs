@@ -27,6 +27,8 @@ enum Method {
     Uks,
     Rhf,
     Uhf,
+    Rmp2,
+    Ump2,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +69,8 @@ struct CliArgs {
     root_track: bool,
     soc: bool,
     hole_electron: bool,
+    scs_mp2: bool,
+    full_core: bool,
     frag_split: Option<usize>,
     counterpoise: bool,
     threads: Option<usize>,
@@ -92,7 +96,9 @@ fn print_usage() {
          Task Selection:\n\
          \t--task <energy|grad|opt|ts|freq|tddft|coupling> (default: energy)\n\n\
          Electronic Structure Options:\n\
-         \t--method <rks|uks|rhf|uhf>           (default: rks)\n\
+         \t--method <rks|uks|rhf|uhf|rmp2|ump2> (default: rks)\n\
+         \t--scs-mp2                            Use Grimme SCS-MP2 scaling (c_OS=6/5, c_SS=1/3)\n\
+         \t--full-core                          Correlate all core orbitals in RI-MP2/double-hybrids\n\
          \t--xc <functional>                    (default: b3lyp; supports r2scan, m06-2x, tpss, tpssh, r2scan-3c)\n\
          \t--basis <basis>                      (default: sto-3g; supports 6-31G(d,p), 6-31+G(d,p), 6-311G(d,p), 6-311+G(d,p), def2-SVP, def2-SVPD, def2-TZVP, def2-mTZVPP, LANL2DZ)\n\
          \t--spherical                          Use pure spherical harmonic 5D/7F AO basis\n\
@@ -217,6 +223,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut root_track = false;
     let mut soc = false;
     let mut hole_electron = false;
+    let mut scs_mp2 = false;
+    let mut full_core = false;
     let mut frag_split: Option<usize> = None;
     let mut counterpoise = false;
     let mut nstates_set = false;
@@ -267,6 +275,8 @@ fn parse_args() -> Result<CliArgs, String> {
                     "uks" => Method::Uks,
                     "rhf" => Method::Rhf,
                     "uhf" => Method::Uhf,
+                    "rmp2" | "mp2" => Method::Rmp2,
+                    "ump2" => Method::Ump2,
                     _ => return Err(format!("Unsupported method '{v}'")),
                 };
             }
@@ -494,6 +504,8 @@ fn parse_args() -> Result<CliArgs, String> {
             "--root-track" => root_track = true,
             "--soc" => soc = true,
             "--hole-electron" => hole_electron = true,
+            "--scs-mp2" => scs_mp2 = true,
+            "--full-core" => full_core = true,
             "--frag-split" => frag_split = Some(positive_count(&next_val(&mut i, "--frag-split")?, "--frag-split")?),
             "--cp" | "--counterpoise" => counterpoise = true,
             s if s.starts_with('-') => return Err(format!("Unknown option flag '{s}'")),
@@ -708,7 +720,7 @@ fn parse_args() -> Result<CliArgs, String> {
         solv_neq,
         solv_clr,
         dispersion,
-        tda, spin, root, root_track, soc, hole_electron, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume,
+        tda, spin, root, root_track, soc, hole_electron, scs_mp2, full_core, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume,
         nstates,
         opt_max_cycles,
         json,
@@ -1194,10 +1206,27 @@ fn run() -> Result<(), String> {
     }
 
     let reference = match cli.method {
-        Method::Rhf => Reference::Rhf, Method::Uhf => Reference::Uhf,
-        Method::Rks => Reference::Rks(xc), Method::Uks => Reference::Uks(xc),
+        Method::Rhf | Method::Rmp2 => Reference::Rhf,
+        Method::Uhf | Method::Ump2 => Reference::Uhf,
+        Method::Rks => Reference::Rks(xc),
+        Method::Uks => Reference::Uks(xc),
     };
     let is_dft = matches!(cli.method, Method::Rks | Method::Uks);
+    let is_mp2 = matches!(cli.method, Method::Rmp2 | Method::Ump2);
+    let is_dh = is_dft && xc.is_double_hybrid();
+    if (is_mp2 || is_dh) && cli.task != Task::Energy {
+        return Err(format!(
+            "Method '{}' / XC '{}' currently supports single-point energy (--task energy) only; gradients, optimization, frequencies, TD-DFT, and coupling are not yet implemented",
+            if is_mp2 { "ri-mp2" } else { xc.canonical_name() },
+            xc.canonical_name()
+        ));
+    }
+    if (is_mp2 || is_dh) && cli.solv_model.is_some() {
+        return Err("RI-MP2 and double-hybrid DFT do not currently support implicit solvation (--solv)".into());
+    }
+    if cli.scs_mp2 && !is_mp2 {
+        return Err("--scs-mp2 requires --method rmp2 or --method ump2".into());
+    }
     let functional = if cli.is_r2scan3c {
         "r2scan-3c"
     } else if is_dft {
@@ -1293,7 +1322,7 @@ fn run() -> Result<(), String> {
     let mut fchk_payload: Option<(Molecule, BasisSet, OwnedFchkWfn)> = None;
     let mut fchk_ci_total_density: Option<Vec<f64>> = None;
     let mut fchk_ci_spin_density: Option<Vec<f64>> = None;
-    let final_energy;
+    let mut final_energy;
     let e_disp;
     let e_gcp;
     match cli.task {
@@ -1742,8 +1771,8 @@ fn run() -> Result<(), String> {
                 unreachable!("solv.is_some() guarantees resolved_solvent");
             };
             let method_str = match cli.method {
-                Method::Rhf => "rhf",
-                Method::Uhf => "uhf",
+                Method::Rhf | Method::Rmp2 => "rhf",
+                Method::Uhf | Method::Ump2 => "uhf",
                 Method::Rks => "rks",
                 Method::Uks => "uks",
             };
@@ -2071,6 +2100,86 @@ fn run() -> Result<(), String> {
             e_disp = d_val;
             e_gcp = g_val;
             final_energy = point.energy() + corr_tot;
+            if (is_mp2 || is_dh) && cli.task == Task::Energy {
+                let mp2_res = match &point {
+                    GasPoint::Restricted(wfn, _, _) => {
+                        let stride = wfn.mo_row_stride().unwrap_or(wfn.n_ao);
+                        let mut c_mat = calchem_tensor::Matrix2D::zeros(wfn.n_ao, wfn.n_mo);
+                        for mu in 0..wfn.n_ao {
+                            for i in 0..wfn.n_mo {
+                                c_mat.set(mu, i, wfn.mo_coefficients[mu * stride + i]);
+                            }
+                        }
+                        calchem_scf::ri_rmp2(
+                            &mol,
+                            &basis,
+                            &c_mat,
+                            &wfn.mo_energies,
+                            wfn.mo_occupations.iter().filter(|&&occ| occ > 0.5).count(),
+                            !cli.full_core,
+                            opts.use_gpu,
+                        )
+                    }
+                    GasPoint::Unrestricted(wfn, _, _) => {
+                        let n_mo = wfn.n_mo();
+                        let stride = wfn.mo_coefficients_alpha.len() / wfn.n_ao.max(1);
+                        let mut ca = calchem_tensor::Matrix2D::zeros(wfn.n_ao, n_mo);
+                        let mut cb = calchem_tensor::Matrix2D::zeros(wfn.n_ao, n_mo);
+                        for mu in 0..wfn.n_ao {
+                            for i in 0..n_mo {
+                                ca.set(mu, i, wfn.mo_coefficients_alpha[mu * stride + i]);
+                                cb.set(mu, i, wfn.mo_coefficients_beta[mu * stride + i]);
+                            }
+                        }
+                        calchem_scf::ri_ump2(
+                            &mol,
+                            &basis,
+                            &ca,
+                            &wfn.mo_energies_alpha,
+                            wfn.n_alpha,
+                            &cb,
+                            &wfn.mo_energies_beta,
+                            wfn.n_beta,
+                            !cli.full_core,
+                            opts.use_gpu,
+                        )
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+                let pt2_frac = if is_dh {
+                    xc.pt2_correlation_fraction()
+                } else {
+                    1.0
+                };
+                let e_pt2_applied = if is_mp2 && cli.scs_mp2 {
+                    mp2_res.e_scs_mp2
+                } else {
+                    pt2_frac * mp2_res.e_mp2
+                };
+                let e_scf_only = point.energy();
+                final_energy = e_scf_only + e_pt2_applied + corr_tot;
+                extra_gpu_kernels += mp2_res.gpu_kernel_invocations;
+                extra_gpu_fallbacks += mp2_res.gpu_fallback_invocations;
+                settings = serde_json::json!({
+                    "correlation": if is_dh { "double_hybrid_pt2" } else if cli.scs_mp2 { "ri_scs_mp2" } else { "ri_mp2" },
+                    "e_scf_hartree": e_scf_only,
+                    "e_mp2_hartree": mp2_res.e_mp2,
+                    "e_os_hartree": mp2_res.e_os,
+                    "e_ss_hartree": mp2_res.e_ss,
+                    "e_aa_hartree": mp2_res.e_aa,
+                    "e_bb_hartree": mp2_res.e_bb,
+                    "e_scs_mp2_hartree": mp2_res.e_scs_mp2,
+                    "pt2_fraction": pt2_frac,
+                    "e_pt2_applied_hartree": e_pt2_applied,
+                    "frozen_core": !cli.full_core,
+                    "n_core": mp2_res.n_core,
+                    "aux_basis": mp2_res.aux_basis_name,
+                    "n_aux_cart": mp2_res.n_aux_cart,
+                    "n_aux_eff": mp2_res.n_aux_eff,
+                    "mp2_gpu_kernel_invocations": mp2_res.gpu_kernel_invocations,
+                    "mp2_gpu_fallback_invocations": mp2_res.gpu_fallback_invocations
+                });
+            }
             if cli.task == Task::Gradient {
                 let g_res = point
                     .gradient_with_telemetry(&mol, &basis, opts.use_gpu)
@@ -2523,9 +2632,9 @@ fn run() -> Result<(), String> {
             };
             let vib_method = match cli.method {
                 Method::Rks => calchem_vib::VibMethod::Rks(xc),
-                Method::Rhf => calchem_vib::VibMethod::Rhf,
+                Method::Rhf | Method::Rmp2 => calchem_vib::VibMethod::Rhf,
                 Method::Uks => calchem_vib::VibMethod::Uks(xc),
-                Method::Uhf => calchem_vib::VibMethod::Uhf,
+                Method::Uhf | Method::Ump2 => calchem_vib::VibMethod::Uhf,
             };
             let _planned_mode = calchem_vib::resolve_hessian_mode(&mol, vib_method, &freq_opts)
                 .map_err(|e| e.to_string())?;
@@ -2598,8 +2707,8 @@ fn run() -> Result<(), String> {
             Task::Coupling => "SP",
         };
         let spin_prefix = match cli.method {
-            Method::Rhf | Method::Rks => "R",
-            Method::Uhf | Method::Uks => "U",
+            Method::Rhf | Method::Rks | Method::Rmp2 => "R",
+            Method::Uhf | Method::Uks | Method::Ump2 => "U",
         };
         let method_label = format!("{spin_prefix}{}", functional.to_ascii_uppercase());
         let meta = calchem_prop::FchkMetadata {

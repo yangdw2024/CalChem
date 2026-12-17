@@ -16,8 +16,9 @@ use crate::primitive::GaussianPair;
 use crate::screening::shell_pair_bounds;
 use calchem_basis::spherical::shell_cart_to_sph;
 use calchem_basis::{
-    load_def2_jfit_for_element, load_def2_mtzvpp_jfit_for_element, primitive_norm, BasisSet, Shell,
-    ShellType,
+    load_def2_jfit_for_element, load_def2_mtzvpp_jfit_for_element,
+    load_def2_svp_rifit_for_element, load_def2_tzvp_rifit_for_element, primitive_norm, BasisSet,
+    Shell, ShellType,
 };
 use calchem_model::{CalcError, Molecule};
 use calchem_tensor::{gemm_nn_into, gemm_nt_into, Matrix2D, SpdFactor};
@@ -349,6 +350,28 @@ impl AuxiliaryBasisSet {
     /// for elements beyond Ar/Fe, falling back to `auto-jfit` if still missing).
     pub fn build_def2_mtzvpp_jfit(mol: &Molecule, primary: &BasisSet) -> Self {
         Self::build_from_loader(mol, primary, "def2-mtzvpp-j", load_def2_mtzvpp_jfit_for_element)
+    }
+
+    /// Constructs the contracted MolSSI BSE `def2-SVP-RIFIT` (`def2-SVP/C`) auxiliary basis set
+    /// up to F-shells (`l <= 3`), falling back to `auto-jfit` for unsupported elements.
+    pub fn build_def2_svp_rifit(mol: &Molecule, primary: &BasisSet) -> Self {
+        Self::build_from_loader(mol, primary, "def2-svp-rifit", load_def2_svp_rifit_for_element)
+    }
+
+    /// Constructs the contracted MolSSI BSE `def2-TZVP-RIFIT` (`def2-TZVP/C`) auxiliary basis set
+    /// up to F-shells (`l <= 3`), falling back to `def2-svp-rifit` / `auto-jfit` if missing.
+    pub fn build_def2_tzvp_rifit(mol: &Molecule, primary: &BasisSet) -> Self {
+        Self::build_from_loader(mol, primary, "def2-tzvp-rifit", load_def2_tzvp_rifit_for_element)
+    }
+
+    /// Auto-selects the RI-MP2 correlation fitting auxiliary basis matching `primary.name`.
+    pub fn build_def2_rifit_for_primary(mol: &Molecule, primary: &BasisSet) -> Self {
+        let nm = primary.name.to_ascii_lowercase();
+        if nm.contains("tz") || nm.contains("mtzvpp") {
+            Self::build_def2_tzvp_rifit(mol, primary)
+        } else {
+            Self::build_def2_svp_rifit(mol, primary)
+        }
     }
 }
 
@@ -1146,7 +1169,7 @@ pub fn shell_3center_block(p_shell: &AuxiliaryShell, i_shell: &Shell, j_shell: &
 
 /// Projects a Cartesian 2-center Coulomb metric $V_{\text{cart}}$ (`n_aux x n_aux`)
 /// into the pure spherical harmonic (`5D/7F`) auxiliary subspace: $V_{\text{sph}} = T_{\text{aux}}^T V_{\text{cart}} T_{\text{aux}}$.
-fn project_aux_metric_to_spherical(aux: &AuxiliaryBasisSet, v_cart: &Matrix2D) -> Matrix2D {
+pub fn project_aux_metric_to_spherical(aux: &AuxiliaryBasisSet, v_cart: &Matrix2D) -> Matrix2D {
     let n_cart = aux.n_aux;
     let mut sph_offsets = Vec::with_capacity(aux.shells.len());
     let mut n_sph = 0usize;

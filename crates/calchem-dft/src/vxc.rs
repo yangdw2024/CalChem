@@ -1429,8 +1429,9 @@ impl RksVxcEngine {
     ) -> (f64, Matrix2D) {
         let n = self.n_ao;
         let is_mgga = func.is_meta_gga();
+        let skip_gpu_xc = func.is_double_hybrid();
         if let Some(ref gpu_state) = self.gpu {
-            if gpu_state.weights_resident {
+            if gpu_state.weights_resident && !skip_gpu_xc {
                 let mut v_lower = vec![0.0f64; n * n];
                 if let Some(e_xc) = gpu_state.grid.eval_rks_vxc(
                     &density_total.data,
