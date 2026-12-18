@@ -9,7 +9,8 @@ use calchem_dft::grid::{
     becke_weight_first_and_second_derivs_into, BeckeDerivScratch, BeckeWeightDerivs,
 };
 use calchem_dft::{
-    wb97xd_chg_d2_hessian, xc_skeleton_fock_and_hessian_uks, xc_skeleton_fock_and_hessian_with_gpu,
+    wb97xd_chg_d2_hessian, xc_skeleton_fock_and_hessian_accum_with_gpu,
+    xc_skeleton_fock_and_hessian_uks,
     EmpiricalCorrection, MolecularGrid, XcFunctional,
 };
 use calchem_grad::{
@@ -321,25 +322,20 @@ pub(crate) fn compute_analytic_hessian_with_telemetry(
     let mut xc_gpu_kernels = 0usize;
     let mut xc_gpu_fallbacks = 0usize;
     if let (Some(func), Some(ref g)) = (xc_opt, grid_opt.as_ref()) {
-        let (vxc_skel, h_xc, xck, xcfb) = xc_skeleton_fock_and_hessian_with_gpu(
+        let (h_xc, xck, xcfb) = xc_skeleton_fock_and_hessian_accum_with_gpu(
             mol,
             &basis,
             g,
             func,
             &p_tot,
+            &mut f_skel,
             tight_scf.use_gpu,
         );
         xc_gpu_kernels += xck;
         xc_gpu_fallbacks += xcfb;
-        for x in 0..dim {
-            for idx in 0..(n_ao * n_ao) {
-                f_skel[x].data[idx] += vxc_skel[x].data[idx];
-            }
-        }
         for i in 0..hess.data.len() {
             hess.data[i] += h_xc.data[i];
         }
-        drop(vxc_skel);
         drop(h_xc);
     }
 

@@ -43,7 +43,10 @@ pub use xc_ad::{
     eval_xc_spin_mgga_hd3, eval_xc_uks_derivs2, tddft_xc_nuclear_gradient,
     tddft_xc_nuclear_gradient_spin, HyperDual3, Jet2D3, Jet5D2, XcRksDerivs3, XcUksDerivs2,
 };
-pub use xc_hess::{xc_skeleton_fock_and_hessian, xc_skeleton_fock_and_hessian_with_gpu};
+pub use xc_hess::{
+    xc_skeleton_fock_and_hessian, xc_skeleton_fock_and_hessian_accum_with_gpu,
+    xc_skeleton_fock_and_hessian_with_gpu,
+};
 pub use xc_hess_uks::xc_skeleton_fock_and_hessian_uks;
 
 use calchem_model::{Atom, CalcError};

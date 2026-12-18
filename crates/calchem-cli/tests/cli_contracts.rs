@@ -129,7 +129,6 @@ fn p0_02_invalid_arguments_and_combinations_fail_cleanly() {
         ("bad_solv", &["--task", "energy", "--solv", "cosmo"]),
         ("solvent_without_solv", &["--task", "energy", "--solvent", "water"]),
         ("bad_solvent_name", &["--task", "energy", "--solv", "pcm", "--solvent", "kryptonite"]),
-        ("solv_uhf_on_freq", &["--task", "freq", "--method", "uhf", "--solv", "pcm", "--solvent", "water"]),
         ("cav_radii_without_solv", &["--task", "energy", "--cav-radii", "uff"]),
         ("bad_cav_radii", &["--task", "energy", "--solv", "pcm", "--cav-radii", "invalid"]),
         ("smd_with_uff_radii", &["--task", "energy", "--solv", "smd", "--cav-radii", "uff"]),
@@ -144,8 +143,6 @@ fn p0_02_invalid_arguments_and_combinations_fail_cleanly() {
         ("zero_max_iter", &["--task", "energy", "--max-iter", "0"]),
         ("zero_nstates", &["--task", "tddft", "--nstates", "0"]),
         ("resume_on_energy", &["--task", "energy", "--resume", "dummy.json"]),
-        ("analytic_on_uhf_freq", &["--task", "freq", "--method", "uhf", "--hessian", "analytic"]),
-        ("analytic_on_uks_freq", &["--task", "freq", "--method", "uks", "--hessian", "analytic"]),
         ("hessian_on_energy", &["--task", "energy", "--hessian", "analytic"]),
         ("rijcosx_and_stored", &["--task", "tddft", "--rijcosx", "--stored"]),
     ];

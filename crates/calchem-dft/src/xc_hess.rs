@@ -25,6 +25,8 @@ use crate::xc::XcFunctional;
 use crate::xc_ad::RHO_CUTOFF;
 
 const BATCH_SIZE: usize = 128;
+const GPU_STAGING_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const GPU_VOUT_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 /// Upper-triangular Hessian index for Cartesian axis pair `(q, p)` in `[hxx, hxy, hxz, hyy, hyz, hzz]`.
 #[inline(always)]
@@ -287,23 +289,41 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
     p_tot: &Matrix2D,
     use_gpu: bool,
 ) -> (Vec<Matrix2D>, Matrix2D, usize, usize) {
+    let dim = 3 * mol.atoms.len();
+    let n = basis.n_ao;
+    let mut v_skel: Vec<Matrix2D> = (0..dim).map(|_| Matrix2D::zeros(n, n)).collect();
+    let (h, gk, fb) = xc_skeleton_fock_and_hessian_accum_with_gpu(
+        mol, basis, grid, func, p_tot, &mut v_skel, use_gpu,
+    );
+    (v_skel, h, gk, fb)
+}
+
+/// Accumulate XC skeleton Fock derivatives directly into `f_skel_out` in-place
+/// (avoiding a second `3 * N_atoms * N_ao^2` host allocation for large systems).
+#[allow(clippy::type_complexity)]
+pub fn xc_skeleton_fock_and_hessian_accum_with_gpu(
+    mol: &Molecule,
+    basis: &BasisSet,
+    grid: &MolecularGrid,
+    func: XcFunctional,
+    p_tot: &Matrix2D,
+    f_skel_out: &mut [Matrix2D],
+    use_gpu: bool,
+) -> (Matrix2D, usize, usize) {
     let timers = XcHessTimers::new();
     let n_atoms = mol.atoms.len();
     let dim = 3 * n_atoms;
     let n = basis.n_ao;
+    debug_assert_eq!(f_skel_out.len(), dim);
     if n_atoms == 0 || n == 0 || (grid.points.is_empty() && grid.streaming.is_none()) {
-        return (
-            (0..dim).map(|_| Matrix2D::zeros(n, n)).collect(),
-            Matrix2D::zeros(dim, dim),
-            0,
-            0,
-        );
+        return (Matrix2D::zeros(dim, dim), 0, 0);
     }
 
     let shells = PrecomputedAoShell::from_basis(basis);
     let p_slice = &p_tot.data;
-    let v_skel_locks: Vec<Mutex<Matrix2D>> = (0..dim)
-        .map(|_| Mutex::new(Matrix2D::zeros(n, n)))
+    let v_skel_locks: Vec<Mutex<Matrix2D>> = f_skel_out
+        .iter_mut()
+        .map(|m| Mutex::new(std::mem::replace(m, Matrix2D::zeros(0, 0))))
         .collect();
     let hess_lock = Mutex::new(Matrix2D::zeros(dim, dim));
 
@@ -393,6 +413,7 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
                             local_v,
                             None,
                             None,
+                            Some(&v_skel_locks),
                             local_h,
                             &timers,
                             false,
@@ -403,7 +424,10 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
             );
             timers.print();
             let (vs, h) = finalize_shared(v_skel_locks, hess_lock);
-            return (vs, h, 0, 0);
+            for (dst, src) in f_skel_out.iter_mut().zip(vs) {
+                *dst = src;
+            }
+            return (h, 0, 0);
         }
     }
 
@@ -423,7 +447,10 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
     }
     if active_indices.is_empty() {
         let (vs, h) = finalize_shared(v_skel_locks, hess_lock);
-        return (vs, h, 0, 0);
+        for (dst, src) in f_skel_out.iter_mut().zip(vs) {
+            *dst = src;
+        }
+        return (h, 0, 0);
     }
     let active_len = active_indices.len();
     let use_f32_gemm = active_len >= 40_000;
@@ -455,7 +482,9 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
 
     let nn = n * n;
     let use_chunk_v = dim.saturating_mul(nn).saturating_mul(std::mem::size_of::<f64>()) <= 192 * 1024 * 1024;
-    let use_gpu_part_a = use_gpu && use_f32_gemm && calchem_cuda::is_cuda_available();
+    let gpu_vout_bytes = dim.saturating_mul(nn).saturating_mul(std::mem::size_of::<f32>());
+    let use_gpu_part_a =
+        use_gpu && use_f32_gemm && gpu_vout_bytes <= GPU_VOUT_MAX_BYTES && calchem_cuda::is_cuda_available();
     let gpu_kernels = AtomicUsize::new(0);
     let gpu_fallbacks = AtomicUsize::new(0);
     if use_chunk_v || use_gpu_part_a {
@@ -473,7 +502,7 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
         } else {
             None
         };
-        chunks.into_par_iter().for_each(|batch_chunk| {
+        let run_chunks = || chunks.into_par_iter().for_each(|batch_chunk| {
             let mut ws = XcHessBatchWs::new(n_atoms);
             let mut cand_shells = Vec::with_capacity(shells.len());
             let mut local_v = Vec::new();
@@ -488,6 +517,112 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
                 None
             };
             let mut local_h = vec![0.0f64; dim * dim];
+            let is_mgga = func.is_meta_gga();
+            let mut local_v_out = if use_local_gpu_vout {
+                vec![0.0f32; dim * nn]
+            } else {
+                Vec::new()
+            };
+            let flush_gpu_st = |st: &mut XcHessGpuStaging, local_v_out: &mut [f32]| {
+                if st.metas.is_empty() {
+                    return;
+                }
+                let gpu_ok = if use_local_gpu_vout {
+                    let ok = calchem_cuda::cuda_xc_hess_part_a_f32(
+                        &st.metas,
+                        &st.tiles,
+                        &st.ao_mu,
+                        &st.phi,
+                        &st.gx,
+                        &st.gy,
+                        &st.gz,
+                        &st.cw_coords,
+                        &st.cw_hw,
+                        &st.cw_wx,
+                        &st.cw_wy,
+                        &st.cw_wz,
+                        if is_mgga { Some(&st.cw_tau) } else { None },
+                        local_v_out,
+                        dim,
+                        n,
+                    );
+                    if ok {
+                        gpu_kernels.fetch_add(1, Ordering::Relaxed);
+                        for coord in 0..dim {
+                            let src = &local_v_out[coord * nn..(coord + 1) * nn];
+                            if !src.iter().any(|&v| v != 0.0) {
+                                continue;
+                            }
+                            if let Ok(mut mat) = v_skel_locks[coord].lock() {
+                                let dst = &mut mat.data;
+                                for i in 0..n {
+                                    let row_off = i * n;
+                                    dst[row_off + i] += src[row_off + i] as f64;
+                                    for j in 0..i {
+                                        let v = src[row_off + j] as f64;
+                                        if v != 0.0 {
+                                            dst[row_off + j] += v;
+                                            dst[j * n + i] += v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ok
+                } else if let Some(ref v_lk) = v_out_gpu_lock {
+                    let mut v_out = v_lk.lock().expect("v_out gpu lock");
+                    let ok = calchem_cuda::cuda_xc_hess_part_a_f32(
+                        &st.metas,
+                        &st.tiles,
+                        &st.ao_mu,
+                        &st.phi,
+                        &st.gx,
+                        &st.gy,
+                        &st.gz,
+                        &st.cw_coords,
+                        &st.cw_hw,
+                        &st.cw_wx,
+                        &st.cw_wy,
+                        &st.cw_wz,
+                        if is_mgga { Some(&st.cw_tau) } else { None },
+                        &mut v_out,
+                        dim,
+                        n,
+                    );
+                    if ok {
+                        gpu_kernels.fetch_add(1, Ordering::Relaxed);
+                        for coord in 0..dim {
+                            let src = &v_out[coord * nn..(coord + 1) * nn];
+                            if !src.iter().any(|&v| v != 0.0) {
+                                continue;
+                            }
+                            if let Ok(mut mat) = v_skel_locks[coord].lock() {
+                                let dst = &mut mat.data;
+                                for i in 0..n {
+                                    let row_off = i * n;
+                                    dst[row_off + i] += src[row_off + i] as f64;
+                                    for j in 0..i {
+                                        let v = src[row_off + j] as f64;
+                                        if v != 0.0 {
+                                            dst[row_off + j] += v;
+                                            dst[j * n + i] += v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ok
+                } else {
+                    false
+                };
+                if !gpu_ok {
+                    gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    accum_part_a_cpu_from_staging(st, is_mgga, n, &v_skel_locks);
+                }
+                st.clear();
+            };
             for &(host, s_idx, e_idx) in batch_chunk {
                 ws.clear_points();
                 for &(_, _, pt_idx) in &keyed[s_idx..e_idx] {
@@ -505,12 +640,22 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
                     &mut local_v,
                     chunk_v.as_deref_mut(),
                     gpu_st.as_mut(),
+                    Some(&v_skel_locks),
                     &mut local_h,
                     &timers,
                     use_f32_gemm,
                 );
                 if chunk_v.is_none() && (!local_v.is_empty() || local_h.iter().any(|&v| v != 0.0)) {
                     flush_to_shared(&mut local_v, &ws.ao_indices, &mut local_h);
+                }
+                if let Some(ref mut st) = gpu_st {
+                    if st.byte_len() >= GPU_STAGING_BUDGET_BYTES {
+                        let tf = if timers.enabled { Some(std::time::Instant::now()) } else { None };
+                        flush_gpu_st(st, &mut local_v_out);
+                        if let Some(t) = tf {
+                            timers.flush_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
             let tf = if timers.enabled { Some(std::time::Instant::now()) } else { None };
@@ -539,113 +684,21 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
                 }
             }
             if let Some(ref mut st) = gpu_st {
-                if !st.metas.is_empty() {
-                    let is_mgga = func.is_meta_gga();
-                    let mut local_v_out = if use_local_gpu_vout {
-                        vec![0.0f32; dim * nn]
-                    } else {
-                        Vec::new()
-                    };
-                    let gpu_ok = if use_local_gpu_vout {
-                        let ok = calchem_cuda::cuda_xc_hess_part_a_f32(
-                            &st.metas,
-                            &st.tiles,
-                            &st.ao_mu,
-                            &st.phi,
-                            &st.gx,
-                            &st.gy,
-                            &st.gz,
-                            &st.cw_coords,
-                            &st.cw_hw,
-                            &st.cw_wx,
-                            &st.cw_wy,
-                            &st.cw_wz,
-                            if is_mgga { Some(&st.cw_tau) } else { None },
-                            &mut local_v_out,
-                            dim,
-                            n,
-                        );
-                        if ok {
-                            gpu_kernels.fetch_add(1, Ordering::Relaxed);
-                            for coord in 0..dim {
-                                let src = &local_v_out[coord * nn..(coord + 1) * nn];
-                                if !src.iter().any(|&v| v != 0.0) {
-                                    continue;
-                                }
-                                if let Ok(mut mat) = v_skel_locks[coord].lock() {
-                                    let dst = &mut mat.data;
-                                    for i in 0..n {
-                                        let row_off = i * n;
-                                        dst[row_off + i] += src[row_off + i] as f64;
-                                        for j in 0..i {
-                                            let v = src[row_off + j] as f64;
-                                            if v != 0.0 {
-                                                dst[row_off + j] += v;
-                                                dst[j * n + i] += v;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ok
-                    } else if let Some(ref v_lk) = v_out_gpu_lock {
-                        let mut v_out = v_lk.lock().expect("v_out gpu lock");
-                        let ok = calchem_cuda::cuda_xc_hess_part_a_f32(
-                            &st.metas,
-                            &st.tiles,
-                            &st.ao_mu,
-                            &st.phi,
-                            &st.gx,
-                            &st.gy,
-                            &st.gz,
-                            &st.cw_coords,
-                            &st.cw_hw,
-                            &st.cw_wx,
-                            &st.cw_wy,
-                            &st.cw_wz,
-                            if is_mgga { Some(&st.cw_tau) } else { None },
-                            &mut v_out,
-                            dim,
-                            n,
-                        );
-                        if ok {
-                            gpu_kernels.fetch_add(1, Ordering::Relaxed);
-                            for coord in 0..dim {
-                                let src = &v_out[coord * nn..(coord + 1) * nn];
-                                if !src.iter().any(|&v| v != 0.0) {
-                                    continue;
-                                }
-                                if let Ok(mut mat) = v_skel_locks[coord].lock() {
-                                    let dst = &mut mat.data;
-                                    for i in 0..n {
-                                        let row_off = i * n;
-                                        dst[row_off + i] += src[row_off + i] as f64;
-                                        for j in 0..i {
-                                            let v = src[row_off + j] as f64;
-                                            if v != 0.0 {
-                                                dst[row_off + j] += v;
-                                                dst[j * n + i] += v;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ok
-                    } else {
-                        false
-                    };
-                    if !gpu_ok {
-                        gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
-                        accum_part_a_cpu_from_staging(st, is_mgga, n, &v_skel_locks);
-                    }
-                }
+                flush_gpu_st(st, &mut local_v_out);
             }
             if let Some(t) = tf {
                 timers.flush_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         });
+        if !use_local_gpu_vout && use_gpu_part_a {
+            if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(2).build() {
+                pool.install(run_chunks);
+            } else {
+                run_chunks();
+            }
+        } else {
+            run_chunks();
+        }
     } else {
         host_batches.into_par_iter().for_each_init(
             || {
@@ -673,6 +726,7 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
                     local_v,
                     None,
                     None,
+                    Some(&v_skel_locks),
                     local_h,
                     &timers,
                     use_f32_gemm,
@@ -684,8 +738,10 @@ pub fn xc_skeleton_fock_and_hessian_with_gpu(
 
     timers.print();
     let (vs, h) = finalize_shared(v_skel_locks, hess_lock);
+    for (dst, src) in f_skel_out.iter_mut().zip(vs) {
+        *dst = src;
+    }
     (
-        vs,
         h,
         gpu_kernels.load(Ordering::Relaxed),
         gpu_fallbacks.load(Ordering::Relaxed),
@@ -707,6 +763,42 @@ struct XcHessGpuStaging {
     cw_wy: Vec<f32>,
     cw_wz: Vec<f32>,
     cw_tau: Vec<f32>,
+}
+
+impl XcHessGpuStaging {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.metas.len() * std::mem::size_of::<XcHessMetaGpu>()
+            + self.tiles.len() * std::mem::size_of::<XcHessTileGpu>()
+            + (self.ao_mu.len() + self.cw_coords.len()) * std::mem::size_of::<i32>()
+            + (self.phi.len()
+                + self.gx.len()
+                + self.gy.len()
+                + self.gz.len()
+                + self.cw_hw.len()
+                + self.cw_wx.len()
+                + self.cw_wy.len()
+                + self.cw_wz.len()
+                + self.cw_tau.len())
+                * std::mem::size_of::<f32>()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.metas.clear();
+        self.tiles.clear();
+        self.ao_mu.clear();
+        self.phi.clear();
+        self.gx.clear();
+        self.gy.clear();
+        self.gz.clear();
+        self.cw_coords.clear();
+        self.cw_hw.clear();
+        self.cw_wx.clear();
+        self.cw_wy.clear();
+        self.cw_wz.clear();
+        self.cw_tau.clear();
+    }
 }
 
 fn accum_part_a_cpu_from_staging(
@@ -832,6 +924,7 @@ fn process_host_batch<'a>(
     local_v: &mut Vec<(usize, Vec<f64>)>,
     mut chunk_v: Option<&mut [f64]>,
     mut gpu_part_a: Option<&mut XcHessGpuStaging>,
+    v_skel_locks: Option<&[Mutex<Matrix2D>]>,
     local_h: &mut [f64],
     timers: &XcHessTimers,
     use_f32_gemm: bool,
@@ -1777,6 +1870,52 @@ fn process_host_batch<'a>(
                         let idx1 = row_off + nu;
                         cv[mat_a_off + idx1] += val;
                         cv[mat_h_off + idx1] -= val;
+                    }
+                }
+            } else if let Some(locks) = v_skel_locks {
+                let a_coord = a * 3 + q;
+                let h_coord = host * 3 + q;
+                let mut any_nz = false;
+                for r in 0..m {
+                    if ws.ao_atoms[r] == a {
+                        any_nz = true;
+                        break;
+                    }
+                }
+                if any_nz {
+                    if let Ok(mut mat_a) = locks[a_coord].lock() {
+                        let d = &mut mat_a.data;
+                        for r in 0..m {
+                            if ws.ao_atoms[r] != a {
+                                continue;
+                            }
+                            let mu = ws.ao_indices[r];
+                            let row_off = mu * n;
+                            let row = &ws.ao_mat[(r * 3 + q) * m..(r * 3 + q + 1) * m];
+                            for c in 0..m {
+                                let nu = ws.ao_indices[c];
+                                let val = row[c];
+                                d[row_off + nu] += val;
+                                d[nu * n + mu] += val;
+                            }
+                        }
+                    }
+                    if let Ok(mut mat_h) = locks[h_coord].lock() {
+                        let d = &mut mat_h.data;
+                        for r in 0..m {
+                            if ws.ao_atoms[r] != a {
+                                continue;
+                            }
+                            let mu = ws.ao_indices[r];
+                            let row_off = mu * n;
+                            let row = &ws.ao_mat[(r * 3 + q) * m..(r * 3 + q + 1) * m];
+                            for c in 0..m {
+                                let nu = ws.ao_indices[c];
+                                let val = row[c];
+                                d[row_off + nu] -= val;
+                                d[nu * n + mu] -= val;
+                            }
+                        }
                     }
                 }
             } else {

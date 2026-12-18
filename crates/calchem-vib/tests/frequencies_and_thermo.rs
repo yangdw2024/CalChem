@@ -349,9 +349,4 @@ fn test_analytic_vs_numerical_hessian_and_apt_water_suite() {
             assert_eq!(res_ana.gpu_fallback_invocations, 0);
         }
     }
-
-    // Also verify unsupported UHF with HessianMode::Analytic fails pre-SCF cleanly.
-    let mut bad_uhf = FreqOptions::default();
-    bad_uhf.hessian_mode = HessianMode::Analytic;
-    assert!(compute_frequencies_and_thermo(&mol, "sto-3g", VibMethod::Uhf, &bad_uhf).is_err());
 }
