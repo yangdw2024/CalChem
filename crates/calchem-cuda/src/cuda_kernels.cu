@@ -4113,7 +4113,9 @@ extern "C" __global__ void xc_hess_part_a_f32_kernel(
     float* __restrict__ v_skel_out,
     int n_tiles,
     int n_ao,
-    int has_tau
+    int has_tau,
+    int coord_start,
+    int batch_dim
 ) {
     const int tid_blk = (int)blockIdx.x;
     if (tid_blk >= n_tiles) return;
@@ -4259,7 +4261,9 @@ extern "C" __global__ void xc_hess_part_a_f32_kernel(
             for (int c = 0; c < cur_c; ++c) {
                 if (acc[c] != 0.0f) {
                     const int coord = cw_coords[meta.coord_offset + c0 + c];
-                    atomicAdd(&v_skel_out[(size_t)coord * nn + rc], acc[c]);
+                    if (coord >= coord_start && coord < coord_start + batch_dim) {
+                        atomicAdd(&v_skel_out[(size_t)(coord - coord_start) * nn + rc], acc[c]);
+                    }
                 }
             }
         }
@@ -19173,7 +19177,8 @@ int calchem_cuda_xc_hess_part_a_f32(
     const float* h_cw_tau,
     size_t n_cw_elems,
     float* h_v_skel_out,
-    int dim,
+    int coord_start,
+    int batch_dim,
     int n_ao,
     int has_tau,
     size_t memory_limit_bytes
@@ -19182,7 +19187,7 @@ int calchem_cuda_xc_hess_part_a_f32(
     if (!h_metas || n_cb <= 0 || !h_tiles || n_tiles <= 0 || !h_ao_mu || n_ao_mu <= 0
         || !h_phi || !h_gx || !h_gy || !h_gz || n_mat_elems == 0
         || !h_cw_coords || n_cw_coords <= 0 || !h_cw_hw || !h_cw_wx || !h_cw_wy || !h_cw_wz
-        || (has_tau && !h_cw_tau) || n_cw_elems == 0 || !h_v_skel_out || dim <= 0 || n_ao <= 0) {
+        || (has_tau && !h_cw_tau) || n_cw_elems == 0 || !h_v_skel_out || coord_start < 0 || batch_dim <= 0 || n_ao <= 0) {
         return -1;
     }
 #ifdef _WIN32
@@ -19195,7 +19200,7 @@ int calchem_cuda_xc_hess_part_a_f32(
     size_t mat_b = n_mat_elems * sizeof(float);
     size_t coords_b = (size_t)n_cw_coords * sizeof(int);
     size_t cw_b = n_cw_elems * sizeof(float);
-    size_t out_elems = (size_t)dim * (size_t)n_ao * (size_t)n_ao;
+    size_t out_elems = (size_t)batch_dim * (size_t)n_ao * (size_t)n_ao;
     size_t out_b = out_elems * sizeof(float);
     size_t peak_b = metas_b + tiles_b + aomu_b + 4 * mat_b + coords_b + (has_tau ? 5 : 4) * cw_b + out_b;
     int budget_err = -3;
@@ -19264,11 +19269,11 @@ int calchem_cuda_xc_hess_part_a_f32(
     if (g_drv.cuLaunchKernel(g_drv.fn_zero_floats, z_grd, 1, 1, z_blk, 1, 1, 0, nullptr, z_p, nullptr) != 0) return -5;
 
     uint64_t tau_ptr = has_tau ? ws.d_tau : 0;
-    void* params[17] = {
+    void* params[19] = {
         &ws.d_metas, &ws.d_tiles, &ws.d_aomu,
         &ws.d_phi, &ws.d_gx, &ws.d_gy, &ws.d_gz,
         &ws.d_coords, &ws.d_hw, &ws.d_wx, &ws.d_wy, &ws.d_wz, &tau_ptr,
-        &ws.d_out, &n_tiles, &n_ao, &has_tau
+        &ws.d_out, &n_tiles, &n_ao, &has_tau, &coord_start, &batch_dim
     };
     if (g_drv.cuLaunchKernel(g_drv.fn_xc_hess_part_a_f32, (unsigned int)n_tiles, 1, 1, 16, 16, 1, 0, nullptr, params, nullptr) != 0) {
         return -5;

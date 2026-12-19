@@ -547,7 +547,8 @@ extern "C" {
         h_cw_tau: *const f32,
         n_cw_elems: usize,
         h_v_skel_out: *mut f32,
-        dim: i32,
+        coord_start: i32,
+        batch_dim: i32,
         n_ao: i32,
         has_tau: i32,
         memory_limit_bytes: usize,
@@ -2137,7 +2138,8 @@ pub fn cuda_xc_hess_part_a_f32(
     cw_wz: &[f32],
     cw_tau: Option<&[f32]>,
     v_skel_out: &mut [f32],
-    dim: usize,
+    coord_start: usize,
+    batch_dim: usize,
     n_ao: usize,
 ) -> bool {
     if !is_cuda_available()
@@ -2154,9 +2156,9 @@ pub fn cuda_xc_hess_part_a_f32(
         || cw_wy.len() != cw_hw.len()
         || cw_wz.len() != cw_hw.len()
         || cw_tau.is_some_and(|t| t.len() != cw_hw.len())
-        || dim == 0
+        || batch_dim == 0
         || n_ao == 0
-        || v_skel_out.len() != dim * n_ao * n_ao
+        || v_skel_out.len() != batch_dim * n_ao * n_ao
     {
         return false;
     }
@@ -2183,7 +2185,8 @@ pub fn cuda_xc_hess_part_a_f32(
             cw_tau.map_or(std::ptr::null(), |t| t.as_ptr()),
             cw_hw.len(),
             v_skel_out.as_mut_ptr(),
-            dim as i32,
+            coord_start as i32,
+            batch_dim as i32,
             n_ao as i32,
             if cw_tau.is_some() { 1 } else { 0 },
             resolve_gpu_memory_limit(),

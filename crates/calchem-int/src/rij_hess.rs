@@ -523,6 +523,28 @@ impl RiJEngine {
         primary: &BasisSet,
         density: &Matrix2D,
     ) -> Result<(Vec<Matrix2D>, Matrix2D), CalcError> {
+        let dim = 3 * mol.atoms.len();
+        let n_ao = primary.n_ao;
+        let mut j_skel: Vec<Matrix2D> = (0..dim).map(|_| Matrix2D::zeros(n_ao, n_ao)).collect();
+        let hess_ri = self.compute_coulomb_skeleton_and_hessian_accum(
+            mol,
+            primary,
+            density,
+            &mut j_skel,
+        )?;
+        Ok((j_skel, hess_ri))
+    }
+
+    /// Accumulates exact analytical RI-J Coulomb skeleton Fock derivatives $J_{\text{RI}}^{[x]}[P]$
+    /// directly into `f_skel_out` (avoiding a separate `3N x n_ao x n_ao` allocation) and returns
+    /// the explicit 2nd nuclear derivatives $E_{J,\text{RI}}^{(xy)}[P]$.
+    pub fn compute_coulomb_skeleton_and_hessian_accum(
+        &self,
+        mol: &Molecule,
+        primary: &BasisSet,
+        density: &Matrix2D,
+        f_skel_out: &mut [Matrix2D],
+    ) -> Result<Matrix2D, CalcError> {
         if self.metric_truncated_modes > 0 {
             return Err(CalcError::LinearAlgebra(format!(
                 "Analytical RI-J Hessian is undefined when Coulomb metric inversion truncated {} near-singular eigenmode(s); full-rank metric required",
@@ -533,11 +555,15 @@ impl RiJEngine {
         let dim = 3 * n_atoms;
         let n_ao = primary.n_ao;
         let n_aux = self.aux_basis.n_aux;
+        if f_skel_out.len() != dim {
+            return Err(CalcError::Internal(format!(
+                "RI-J Hessian f_skel_out length {} does not match 3N={}",
+                f_skel_out.len(),
+                dim
+            )));
+        }
         if n_atoms <= 1 || n_ao == 0 || n_aux == 0 {
-            return Ok((
-                (0..dim).map(|_| Matrix2D::zeros(n_ao, n_ao)).collect(),
-                Matrix2D::zeros(dim, dim),
-            ));
+            return Ok(Matrix2D::zeros(dim, dim));
         }
 
         // 1. Solve V x = v for the reference SCF density.
@@ -1361,19 +1387,20 @@ impl RiJEngine {
         }
 
         let j_resp = self.build_coulomb_from_aux_batch(primary, &dx_vecs);
-        let mut j_skel: Vec<Matrix2D> = j_deriv_locks
+        for ((lk, jr), dst_mat) in j_deriv_locks
             .into_iter()
             .zip(j_resp.into_iter())
-            .map(|(lk, jr)| {
-                let mut m = lk.into_inner().expect("j_deriv inner");
-                for (d, s) in m.data.iter_mut().zip(jr.data.iter()) {
-                    *d += *s;
-                }
-                symmetrize_matrix(&mut m);
-                m
-            })
-            .collect();
-        let _ = &mut j_skel;
+            .zip(f_skel_out.iter_mut())
+        {
+            let mut m = lk.into_inner().expect("j_deriv inner");
+            for (d, s) in m.data.iter_mut().zip(jr.data.iter()) {
+                *d += *s;
+            }
+            symmetrize_matrix(&mut m);
+            for (d, s) in dst_mat.data.iter_mut().zip(m.data.iter()) {
+                *d += *s;
+            }
+        }
 
         let mut hess_ri = Matrix2D::zeros(dim, dim);
         for row in 0..dim {
@@ -1389,7 +1416,7 @@ impl RiJEngine {
             }
         }
 
-        Ok((j_skel, hess_ri))
+        Ok(hess_ri)
     }
 }
 

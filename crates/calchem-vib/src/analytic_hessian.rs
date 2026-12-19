@@ -209,19 +209,13 @@ pub(crate) fn compute_analytic_hessian_with_telemetry(
         let rij = engines.rij.as_ref().ok_or_else(|| {
             CalcError::UnsupportedMethod("RI-J Hessian requires initialized RiJEngine".into())
         })?;
-        let (j_skel, h_j) = rij.compute_coulomb_skeleton_and_hessian(mol, &basis, &p_tot)?;
+        let h_j = rij.compute_coulomb_skeleton_and_hessian_accum(mol, &basis, &p_tot, &mut f_skel)?;
         if profile {
             eprintln!("[hess_stage] 2e_rij={:.3}s", t_rij0.elapsed().as_secs_f64());
-        }
-        for x in 0..dim {
-            for idx in 0..(n_ao * n_ao) {
-                f_skel[x].data[idx] += j_skel[x].data[idx];
-            }
         }
         for i in 0..hess.data.len() {
             hess.data[i] += h_j.data[i];
         }
-        drop(j_skel);
         drop(h_j);
 
         if need_exx {
