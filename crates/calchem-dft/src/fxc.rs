@@ -1474,7 +1474,7 @@ impl FxcKernel {
             let max_vecs_gpu = if n <= 500 {
                 ((168usize << 20) / (nn.saturating_mul(16).max(1))).clamp(1, 112)
             } else {
-                ((96usize << 20) / (nn.saturating_mul(16).max(1))).clamp(1, 48)
+                ((256usize << 20) / (nn.saturating_mul(16).max(1))).clamp(1, 48)
             }
             .min(d_sym_list.len());
             let mut results = Vec::with_capacity(d_sym_list.len());

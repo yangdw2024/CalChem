@@ -26,7 +26,7 @@ use crate::xc_ad::RHO_CUTOFF;
 
 const BATCH_SIZE: usize = 128;
 const GPU_STAGING_BUDGET_BYTES: usize = 16 * 1024 * 1024;
-const GPU_STAGING_BUDGET_BATCHED_BYTES: usize = 8 * 1024 * 1024;
+const GPU_STAGING_BUDGET_BATCHED_BYTES: usize = 64 * 1024 * 1024;
 const GPU_VOUT_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 /// Upper-triangular Hessian index for Cartesian axis pair `(q, p)` in `[hxx, hxy, hxz, hyy, hyz, hzz]`.
@@ -731,6 +731,13 @@ pub fn xc_skeleton_fock_and_hessian_accum_with_gpu(
     }
 
     timers.print();
+    if timers.enabled {
+        eprintln!(
+            "[xc_hess_mode] n={n} dim={dim} active={active_len} use_chunk_v={use_chunk_v} use_gpu_part_a={use_gpu_part_a} use_batched={use_batched_gpu} eff_batch={effective_batch_dim} gpu_kernels={} gpu_fallbacks={}",
+            gpu_kernels.load(Ordering::Relaxed),
+            gpu_fallbacks.load(Ordering::Relaxed),
+        );
+    }
     let (vs, h) = finalize_shared(v_skel_locks, hess_lock);
     for (dst, src) in f_skel_out.iter_mut().zip(vs) {
         *dst = src;

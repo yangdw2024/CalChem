@@ -18787,51 +18787,6 @@ int calchem_cuda_fxc_contract_batch(
 
     int n_batches = (int)entry.batch_ao_counts.size();
     struct FxcChunk { int b0, b1, n_tiles_rho, n_tiles_acc, n_ao_sum, pt0, pt1; size_t mat_elems; };
-    std::vector<FxcChunk> chunks;
-    int b = 0;
-    while (b < n_batches) {
-        FxcChunk ch{b, b, 0, 0, 0, entry.batch_pt_offsets[(size_t)b], entry.batch_pt_offsets[(size_t)b], 0};
-        size_t ch_b = 0;
-        while (b < n_batches) {
-            int pt_cnt = entry.batch_pt_offsets[(size_t)b + 1] - entry.batch_pt_offsets[(size_t)b];
-            int m_ao = entry.batch_ao_counts[(size_t)b];
-            int nt_r = (m_ao + 15) / 16;
-            int nt_a = nt_r * (nt_r + 1) / 2;
-            size_t m_el = (size_t)m_ao * (size_t)pt_cnt;
-            size_t add_b = sizeof(VxcBatchAccumMeta)
-                         + (size_t)(nt_r + nt_a) * sizeof(VxcTileItem)
-                         + (size_t)m_ao * sizeof(int)
-                         + 5 * m_el * elem_sz;
-            if (ch.b1 > ch.b0 && ch_b + add_b > ws_cap) break;
-            if (ch.b1 == ch.b0 && add_b > ws_cap) return -3;
-            ch.b1++;
-            ch.n_tiles_rho += nt_r;
-            ch.n_tiles_acc += nt_a;
-            ch.n_ao_sum += m_ao;
-            ch.pt1 = entry.batch_pt_offsets[(size_t)b + 1];
-            ch.mat_elems += m_el;
-            ch_b += add_b;
-            b++;
-        }
-        chunks.push_back(ch);
-    }
-    if (chunks.empty()) return -3;
-
-    int max_cb = 0, max_tr = 0, max_ta = 0, max_aos = 0, max_ch_pts = 0;
-    size_t max_mat = 0;
-    for (const auto& ch : chunks) {
-        if (ch.b1 - ch.b0 > max_cb) max_cb = ch.b1 - ch.b0;
-        if (ch.n_tiles_rho > max_tr) max_tr = ch.n_tiles_rho;
-        if (ch.n_tiles_acc > max_ta) max_ta = ch.n_tiles_acc;
-        if (ch.n_ao_sum > max_aos) max_aos = ch.n_ao_sum;
-        if (ch.mat_elems > max_mat) max_mat = ch.mat_elems;
-        if (ch.pt1 - ch.pt0 > max_ch_pts) max_ch_pts = ch.pt1 - ch.pt0;
-    }
-    size_t metas_b = (size_t)max_cb * sizeof(VxcBatchAccumMeta);
-    size_t tr_b = (size_t)max_tr * sizeof(VxcTileItem);
-    size_t ta_b = (size_t)max_ta * sizeof(VxcTileItem);
-    size_t aomu_b = (size_t)max_aos * sizeof(int);
-    size_t buf_b = max_mat * elem_sz;
     const bool want_multi = (!use_fp64 && n_vecs >= 2
         && (is_mgga
             ? (g_drv.fn_vxc_contract_rho_tau_batch_f32_multi
@@ -18842,22 +18797,119 @@ int calchem_cuda_fxc_contract_batch(
         && g_drv.fn_vxc_accum_batch_f32_multi
         && g_drv.fn_zero_floats
         && g_drv.fn_cast_f32_to_f64);
-    int bv_cap = want_multi ? ((n_vecs < 8) ? n_vecs : 8) : 1;
     size_t v_all_elems_est = (size_t)n_vecs * nn;
-    size_t v_f32_b = (bv_cap > 1) ? (v_all_elems_est * sizeof(float)) : 0;
     size_t rg_m_stride_pt = is_mgga ? 5 : 4;
-    size_t rg_m_b = (bv_cap > 1) ? ((size_t)bv_cap * (size_t)max_ch_pts * (rg_m_stride_pt + (is_mgga ? 1 : 0)) * sizeof(float)) : 0;
-    size_t z_all_b = (size_t)bv_cap * buf_b;
-    size_t peak_b = all_mat_b_in + all_mat_b_out + v_f32_b + metas_b + tr_b + ta_b + aomu_b + 4 * buf_b + z_all_b + rg_m_b;
+    auto build_chunks = [&](int bv_try, size_t ws_cap_use, std::vector<FxcChunk>& out_chunks,
+                            int& o_max_cb, int& o_max_tr, int& o_max_ta, int& o_max_aos,
+                            int& o_max_ch_pts, size_t& o_max_mat) -> bool {
+        out_chunks.clear();
+        int b = 0;
+        size_t mult_buf = (size_t)(4 + bv_try);
+        while (b < n_batches) {
+            FxcChunk ch{b, b, 0, 0, 0, entry.batch_pt_offsets[(size_t)b], entry.batch_pt_offsets[(size_t)b], 0};
+            size_t ch_b = 0;
+            while (b < n_batches) {
+                int pt_cnt = entry.batch_pt_offsets[(size_t)b + 1] - entry.batch_pt_offsets[(size_t)b];
+                int m_ao = entry.batch_ao_counts[(size_t)b];
+                int nt_r = (m_ao + 15) / 16;
+                int nt_a = nt_r * (nt_r + 1) / 2;
+                size_t m_el = (size_t)m_ao * (size_t)pt_cnt;
+                size_t add_b = sizeof(VxcBatchAccumMeta)
+                             + (size_t)(nt_r + nt_a) * sizeof(VxcTileItem)
+                             + (size_t)m_ao * sizeof(int)
+                             + mult_buf * m_el * elem_sz;
+                if (bv_try > 1) {
+                    add_b += (size_t)bv_try * (size_t)pt_cnt * (rg_m_stride_pt + (is_mgga ? 1 : 0)) * sizeof(float);
+                }
+                if (ch.b1 > ch.b0 && ch_b + add_b > ws_cap_use) break;
+                if (ch.b1 == ch.b0 && add_b > ws_cap_use) return false;
+                ch.b1++;
+                ch.n_tiles_rho += nt_r;
+                ch.n_tiles_acc += nt_a;
+                ch.n_ao_sum += m_ao;
+                ch.pt1 = entry.batch_pt_offsets[(size_t)b + 1];
+                ch.mat_elems += m_el;
+                ch_b += add_b;
+                b++;
+            }
+            out_chunks.push_back(ch);
+        }
+        if (out_chunks.empty()) return false;
+        o_max_cb = 0; o_max_tr = 0; o_max_ta = 0; o_max_aos = 0; o_max_ch_pts = 0; o_max_mat = 0;
+        for (const auto& ch : out_chunks) {
+            if (ch.b1 - ch.b0 > o_max_cb) o_max_cb = ch.b1 - ch.b0;
+            if (ch.n_tiles_rho > o_max_tr) o_max_tr = ch.n_tiles_rho;
+            if (ch.n_tiles_acc > o_max_ta) o_max_ta = ch.n_tiles_acc;
+            if (ch.n_ao_sum > o_max_aos) o_max_aos = ch.n_ao_sum;
+            if (ch.mat_elems > o_max_mat) o_max_mat = ch.mat_elems;
+            if (ch.pt1 - ch.pt0 > o_max_ch_pts) o_max_ch_pts = ch.pt1 - ch.pt0;
+        }
+        return true;
+    };
+
+    std::vector<FxcChunk> chunks;
+    int max_cb = 0, max_tr = 0, max_ta = 0, max_aos = 0, max_ch_pts = 0;
+    size_t max_mat = 0;
+    size_t metas_b = 0, tr_b = 0, ta_b = 0, aomu_b = 0, buf_b = 0;
+    size_t v_f32_b = 0, rg_m_b = 0, z_all_b = 0, peak_b = 0;
+    int bv_cap = 1;
     int budget_err = -3;
-    if (bv_cap > 1 && !g_drv.check_budget_and_free(peak_b, entry.memory_limit_bytes, &budget_err)) {
-        bv_cap = 1;
-        v_f32_b = 0;
-        rg_m_b = 0;
-        z_all_b = buf_b;
-        peak_b = all_mat_b_in + all_mat_b_out + metas_b + tr_b + ta_b + aomu_b + 5 * buf_b;
+    bool plan_ok = false;
+
+    const int bv_max = want_multi ? ((n_vecs < 8) ? n_vecs : 8) : 1;
+    std::vector<int> bv_candidates;
+    if (want_multi) {
+        bv_candidates.push_back(bv_max);
+        if (bv_max > 4) bv_candidates.push_back(4);
+        if (bv_max > 2) bv_candidates.push_back(2);
     }
-    if (!g_drv.check_budget_and_free(peak_b, entry.memory_limit_bytes, &budget_err)) {
+    bv_candidates.push_back(1);
+
+    size_t last_pb = 0;
+    for (int bv_try : bv_candidates) {
+        size_t vf = (bv_try > 1) ? (v_all_elems_est * sizeof(float)) : 0;
+        if (avail <= all_mat_b_in + all_mat_b_out + vf) continue;
+        size_t ws_base = avail - (all_mat_b_in + all_mat_b_out + vf);
+        if (ws_base > ws_cap) ws_base = ws_cap;
+        size_t ws_try = (ws_base * 85) / 100;
+        while (ws_try >= 1024ULL * 1024ULL) {
+            if (build_chunks(bv_try, ws_try, chunks, max_cb, max_tr, max_ta, max_aos, max_ch_pts, max_mat)) {
+                size_t mb = (size_t)max_cb * sizeof(VxcBatchAccumMeta);
+                size_t tb = (size_t)max_tr * sizeof(VxcTileItem);
+                size_t tab = (size_t)max_ta * sizeof(VxcTileItem);
+                size_t ab = (size_t)max_aos * sizeof(int);
+                size_t bb = max_mat * elem_sz;
+                size_t rmb = (bv_try > 1) ? ((size_t)bv_try * (size_t)max_ch_pts * (rg_m_stride_pt + (is_mgga ? 1 : 0)) * sizeof(float)) : 0;
+                size_t zb = (size_t)bv_try * bb;
+                size_t pb = all_mat_b_in + all_mat_b_out + vf + mb + tb + tab + ab + 4 * bb + zb + rmb;
+                last_pb = pb;
+                if (g_drv.check_budget_and_free(pb, entry.memory_limit_bytes, &budget_err)) {
+                    bv_cap = bv_try;
+                    metas_b = mb; tr_b = tb; ta_b = tab; aomu_b = ab; buf_b = bb;
+                    v_f32_b = vf; rg_m_b = rmb; z_all_b = zb; peak_b = pb;
+                    plan_ok = true;
+                    break;
+                }
+            }
+            if (ws_try <= 8ULL * 1024ULL * 1024ULL) break;
+            ws_try /= 2;
+        }
+        if (plan_ok) break;
+    }
+    if (!plan_ok) {
+        char prof_buf[8] = {};
+        if (cuda_prof || GetEnvironmentVariableA("CALCHEM_PROFILE", prof_buf, sizeof(prof_buf)) > 0) {
+            fprintf(stderr,
+                "[cuda_fxc_budget_err] err=%d cur=%.1fMB lim=%.1fMB free=%.1fMB in=%.1fMB out=%.1fMB last_pb=%.1fMB vecs=%d pts=%d\n",
+                budget_err,
+                (double)cur_alloc / 1048576.0,
+                (double)entry.memory_limit_bytes / 1048576.0,
+                (double)free_mem / 1048576.0,
+                (double)all_mat_b_in / 1048576.0,
+                (double)all_mat_b_out / 1048576.0,
+                (double)last_pb / 1048576.0,
+                n_vecs, n_pts);
+        }
         return budget_err;
     }
 
