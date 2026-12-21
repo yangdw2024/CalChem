@@ -78,7 +78,7 @@ pub fn default_frozen_core_orbitals(mol: &Molecule, basis: &BasisSet) -> usize {
 
 /// Builds the combined spherical-lift + inverse-sqrt Coulomb metric matrix:
 /// `M = V_sph^{-1/2} * T_aux^T` of shape `(n_aux_eff, n_aux_cart)` in row-major order.
-fn build_spherical_metric_inv_sqrt(
+pub fn build_spherical_metric_inv_sqrt(
     aux: &AuxiliaryBasisSet,
     eig_thresh: f64,
 ) -> Result<(Vec<f64>, usize), CalcError> {
@@ -161,7 +161,7 @@ fn build_spherical_metric_inv_sqrt(
 
 /// Dispatches row-major `C = alpha * A * B + beta * C` to cuBLAS when `use_gpu` is true
 /// and problem size warrants GPU offload, falling back cleanly to CPU `gemm_nn_into`.
-fn matmul_nn_maybe_gpu(
+pub fn matmul_nn_maybe_gpu(
     m: usize,
     n: usize,
     k: usize,
@@ -195,7 +195,7 @@ fn matmul_nn_maybe_gpu(
 
 /// Dispatches row-major `C = A * B^T` (`m x k` times `n x k`) to cuBLAS when `use_gpu` is true,
 /// falling back cleanly to CPU `gemm_nt_into`.
-fn matmul_nt_maybe_gpu(
+pub fn matmul_nt_maybe_gpu(
     m: usize,
     n: usize,
     k: usize,
@@ -230,7 +230,7 @@ fn matmul_nt_maybe_gpu(
 /// Computes the transformed 3-center MO tensor `B[i_local][a][Q]` of shape
 /// `(occ_blk, n_vir, n_aux_eff)` in row-major order for a block of occupied orbitals.
 #[allow(clippy::too_many_arguments)]
-fn build_b_occ_block(
+pub fn build_b_occ_block(
     primary: &BasisSet,
     aux: &AuxiliaryBasisSet,
     m_inv_sqrt: &[f64], // (n_aux_eff, n_aux_cart)
@@ -355,7 +355,7 @@ fn build_b_occ_block(
     Ok(b_ia_q)
 }
 
-fn active_shell_pairs(primary: &BasisSet) -> Vec<(usize, usize)> {
+pub fn active_shell_pairs(primary: &BasisSet) -> Vec<(usize, usize)> {
     let n_sh = primary.shells.len();
     let bounds = shell_pair_bounds(primary);
     let mut pairs = Vec::with_capacity(n_sh * (n_sh + 1) / 2);

@@ -9,10 +9,14 @@
 //! - Length-gauge transition electric dipole moments $\boldsymbol{\mu}_{0k}$, oscillator strengths $f_k$,
 //!   dominant orbital transitions, and Gaussian-broadened UV-Vis molar absorption spectra $\varepsilon(\lambda)$
 
+pub mod adc2;
 pub mod davidson;
+pub mod ris;
 pub mod soc;
 pub mod uks;
 
+pub use adc2::{run_ri_adc2_from_scf, Adc2Options, Adc2Result, Adc2State, SOS_ADC2_OS_SCALE};
+pub use ris::{run_tddft_ris_from_scf, RisOptions};
 pub use soc::{compute_tddft_soc, SocCouplingEntry, SocResult, HARTREE_TO_INV_CM};
 
 pub use uks::{

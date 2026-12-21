@@ -21,6 +21,7 @@ enum Task {
     Polar,
     Nmr,
     Vibronic,
+    Adc2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,8 @@ struct CliArgs {
     solv_clr: bool,
     dispersion: Option<String>,
     tda: bool,
+    td_approx: String,
+    adc2_sos: bool,
     spin: SpinManifold,
     root: Option<usize>,
     root_track: bool,
@@ -228,6 +231,10 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut solv_clr = false;
     let mut dispersion = None;
     let mut tda = true;
+    let mut td_approx = String::from("exact");
+    let mut td_approx_set = false;
+    let mut adc2_sos = false;
+    let mut adc2_mode_requested = false;
     let mut spin = SpinManifold::Singlet;
     let mut root: Option<usize> = None;
     let mut root_track = false;
@@ -285,6 +292,8 @@ fn parse_args() -> Result<CliArgs, String> {
                     "polar" | "polarizability" => Task::Polar,
                     "vibronic" | "fc" => Task::Vibronic,
                     "nmr" | "giao" => Task::Nmr,
+                    "adc2" | "ri-adc2" | "riadc2" => { adc2_mode_requested = true; Task::Adc2 }
+                    "sos-adc2" | "sosadc2" => { adc2_mode_requested = true; adc2_sos = true; Task::Adc2 }
                     _ => return Err(format!("Unsupported task '{v}'")),
                 };
             }
@@ -449,12 +458,25 @@ fn parse_args() -> Result<CliArgs, String> {
             "--td-mode" => {
                 td_set = true;
                 let v = next_val(&mut i, arg)?.to_ascii_lowercase();
-                tda = match v.as_str() {
-                    "tda" => true,
-                    "lr" | "rpa" => false,
-                    _ => return Err(format!("Invalid TD mode '{v}'")),
-                };
+                match v.as_str() {
+                    "tda" => tda = true,
+                    "lr" | "rpa" => tda = false,
+                    "adc2" | "ri-adc2" | "riadc2" => { adc2_mode_requested = true; }
+                    "sos-adc2" | "sosadc2" => { adc2_mode_requested = true; adc2_sos = true; }
+                    _ => return Err(format!("Invalid TD mode '{v}'; expected tda, lr, rpa, adc2, or sos-adc2")),
+                }
             }
+            "--td-approx" => {
+                td_set = true;
+                td_approx_set = true;
+                let v = next_val(&mut i, arg)?.to_ascii_lowercase();
+                match v.as_str() {
+                    "exact" | "full" => td_approx = "exact".to_string(),
+                    "ris" | "tddft-ris" | "tda-ris" => td_approx = "ris".to_string(),
+                    _ => return Err(format!("Invalid --td-approx '{v}'; expected exact or ris")),
+                }
+            }
+            "--frozen-core" => { full_core = false; }
             "--spin" => {
                 td_set = true;
                 spin_set = true;
@@ -658,7 +680,27 @@ fn parse_args() -> Result<CliArgs, String> {
     if matches!(method, Method::Rhf | Method::Uhf) && (xc_set || grid_set) {
         return Err("--xc/--grid cannot be used with Hartree-Fock methods (rhf/uhf)".into());
     }
-    if task != Task::TdDft && td_set && root.is_none() {
+    if adc2_mode_requested {
+        if matches!(task, Task::Gradient | Task::Opt | Task::Ts | Task::Freq) {
+            return Err("Analytic gradients/opt/freq are not supported for RI-ADC(2)/SOS-ADC(2)".into());
+        }
+        if task == Task::TdDft {
+            task = Task::Adc2;
+        }
+        if matches!(method, Method::Uhf | Method::Uks | Method::Ump2) {
+            return Err("RI-ADC(2)/SOS-ADC(2) currently supports closed-shell singlet RHF references only (open-shell uhf/uks/ump2 rejected)".into());
+        }
+        method = Method::Rhf;
+    }
+    if td_approx_set && td_approx == "ris" {
+        if task != Task::TdDft {
+            return Err("--td-approx ris requires --task tddft".into());
+        }
+        if matches!(method, Method::Uhf | Method::Uks | Method::Ump2) {
+            return Err("--td-approx ris currently supports closed-shell singlet references (rhf/rks) only".into());
+        }
+    }
+    if task != Task::TdDft && task != Task::Adc2 && td_set && root.is_none() {
         return Err("--td-mode/--spin/--nstates require --task tddft (or --root with --task grad/opt)".into());
     }
     if task == Task::TdDft && spin_set && matches!(method, Method::Uhf | Method::Uks) {
@@ -759,7 +801,7 @@ fn parse_args() -> Result<CliArgs, String> {
         solv_neq,
         solv_clr,
         dispersion,
-        tda, spin, root, root_track, soc, hole_electron, scs_mp2, full_core, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume,
+        tda, td_approx, adc2_sos, spin, root, root_track, soc, hole_electron, scs_mp2, full_core, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume,
         nstates,
         opt_max_cycles,
         json,
@@ -1018,6 +1060,10 @@ struct ExcitedStateJson {
     rotatory_strength_len_cgs: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rotatory_strength_vel_cgs: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    doubles_weight_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cis_energy_ev: Option<f64>,
 }
 
 impl From<&calchem_tddft::ExcitedState> for ExcitedStateJson {
@@ -1036,6 +1082,30 @@ impl From<&calchem_tddft::ExcitedState> for ExcitedStateJson {
             magnetic_transition_dipole_au: state.magnetic_transition_dipole_au,
             rotatory_strength_len_cgs: state.rotatory_strength_len_cgs,
             rotatory_strength_vel_cgs: state.rotatory_strength_vel_cgs,
+            doubles_weight_percent: None,
+            cis_energy_ev: None,
+        }
+    }
+}
+
+impl From<&calchem_tddft::Adc2State> for ExcitedStateJson {
+    fn from(state: &calchem_tddft::Adc2State) -> Self {
+        Self {
+            state: state.state_index,
+            label: state.label.clone(),
+            residual_norm_hartree: Some(state.residual_norm_hartree),
+            multiplicity: state.multiplicity,
+            s_squared: None,
+            dominant_transitions: state.dominant_transitions.clone(),
+            energy_ev: state.excitation_energy_ev,
+            wavelength_nm: state.wavelength_nm,
+            oscillator_strength: state.oscillator_strength,
+            velocity_transition_dipole_au: None,
+            magnetic_transition_dipole_au: None,
+            rotatory_strength_len_cgs: None,
+            rotatory_strength_vel_cgs: None,
+            doubles_weight_percent: Some(state.doubles_weight_percent),
+            cis_energy_ev: Some(state.cis_energy_ev),
         }
     }
 }
@@ -1236,7 +1306,7 @@ fn run() -> Result<(), String> {
     if cli.resume.is_some()
         && !matches!(
             cli.task,
-            Task::Opt | Task::Energy | Task::Gradient | Task::TdDft | Task::Polar | Task::Nmr
+            Task::Opt | Task::Energy | Task::Gradient | Task::TdDft | Task::Adc2 | Task::Polar | Task::Nmr
         )
     {
         return Err("--resume requires --task opt, energy, grad, tddft, polar, or nmr".into());
@@ -1244,7 +1314,7 @@ fn run() -> Result<(), String> {
     if cli.checkpoint.is_some()
         && !matches!(
             cli.task,
-            Task::Opt | Task::Freq | Task::Energy | Task::Gradient | Task::TdDft | Task::Polar | Task::Nmr
+            Task::Opt | Task::Freq | Task::Energy | Task::Gradient | Task::TdDft | Task::Adc2 | Task::Polar | Task::Nmr
         )
     {
         return Err("--checkpoint requires --task opt, freq, energy, grad, tddft, polar, or nmr".into());
@@ -2200,7 +2270,7 @@ fn run() -> Result<(), String> {
                 excited_states_out = Some(res.tddft.states.iter().map(ExcitedStateJson::from).collect());
             }
         }
-        Task::Energy | Task::Gradient | Task::TdDft => {
+        Task::Energy | Task::Gradient | Task::TdDft | Task::Adc2 => {
             let start = Instant::now();
             let model_fp = if cli.checkpoint.is_some() || cli.resume.is_some() {
                 Some(checkpoint::scf_model_fingerprint(&cli, &mol, basis.n_ao)?)
@@ -2430,7 +2500,57 @@ fn run() -> Result<(), String> {
             rms_g_val = Some(rms_g);
             grad_out = Some(g);
             }
-            if cli.task == Task::TdDft {
+            if cli.task == Task::Adc2 {
+                let adc_t0 = Instant::now();
+                match &point {
+                    GasPoint::Restricted(wfn, _, _) => {
+                        let adc_opts = calchem_tddft::Adc2Options {
+                            n_states: cli.nstates,
+                            manifold: cli.spin,
+                            sos: cli.adc2_sos,
+                            frozen_core: !cli.full_core,
+                            use_gpu: opts.use_gpu,
+                            ..Default::default()
+                        };
+                        let adc_res = calchem_tddft::run_ri_adc2_from_scf(&mol, &basis, wfn, &adc_opts)
+                            .map_err(|e| e.to_string())?;
+                        let post_scf_sec = adc_t0.elapsed().as_secs_f64();
+                        task_converged = adc_res.all_converged;
+                        extra_gpu_kernels += adc_res.gpu_kernel_invocations;
+                        extra_gpu_fallbacks += adc_res.gpu_fallback_invocations;
+                        settings = serde_json::json!({
+                            "td_mode": if cli.adc2_sos { "sos-adc2" } else { "adc2" },
+                            "method": adc_res.method,
+                            "sos": adc_res.sos,
+                            "manifold": cli.spin,
+                            "roots_per_manifold": cli.nstates,
+                            "frozen_core": !cli.full_core,
+                            "n_core": adc_res.n_core,
+                            "occupied_active": adc_res.n_occ_active,
+                            "virtual": adc_res.n_vir,
+                            "n_aux_cart": adc_res.n_aux_cart,
+                            "n_aux_eff": adc_res.n_aux_eff,
+                            "aux_basis_name": adc_res.aux_basis_name,
+                            "rhf_energy_hartree": adc_res.rhf_energy_hartree,
+                            "mp2_corr_energy_hartree": adc_res.mp2_corr_energy_hartree,
+                            "mp2_os_energy_hartree": adc_res.mp2_os_energy_hartree,
+                            "mp2_ss_energy_hartree": adc_res.mp2_ss_energy_hartree,
+                            "ground_energy_hartree": adc_res.ground_energy_hartree,
+                            "optical_gap_ev": adc_res.optical_gap_ev,
+                            "lowest_triplet_ev": adc_res.lowest_triplet_ev,
+                            "delta_est_ev": adc_res.delta_est_ev,
+                            "post_scf_wall_sec": post_scf_sec,
+                            "tddft_gpu_kernel_invocations": adc_res.gpu_kernel_invocations,
+                            "tddft_gpu_fallback_invocations": adc_res.gpu_fallback_invocations,
+                        });
+                        excited_states_out = Some(adc_res.states.iter().map(ExcitedStateJson::from).collect());
+                    }
+                    GasPoint::Unrestricted(_, _, _) => {
+                        return Err("RI-ADC(2)/SOS-ADC(2) currently supports closed-shell singlet RHF references only".into());
+                    }
+                }
+            } else if cli.task == Task::TdDft {
+                let td_t0 = Instant::now();
                 let td_opts = calchem_tddft::TddftOptions {
                     n_states: cli.nstates,
                     tda: cli.tda,
@@ -2441,16 +2561,33 @@ fn run() -> Result<(), String> {
                 };
                 match &point {
                     GasPoint::Restricted(wfn, xc_grid, engines) => {
-                        let td_res = calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
-                            &mol,
-                            &basis,
-                            wfn,
-                            xc_grid.as_ref().map(|(f, g)| (*f, g)),
-                            &td_opts,
-                            None,
-                            Some(engines),
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let td_res = if cli.td_approx == "ris" {
+                            let ris_opts = calchem_tddft::RisOptions {
+                                use_gpu: opts.use_gpu,
+                                ..Default::default()
+                            };
+                            calchem_tddft::run_tddft_ris_from_scf(
+                                &mol,
+                                &basis,
+                                wfn.clone(),
+                                xc_grid.as_ref().map(|(f, _)| *f),
+                                &td_opts,
+                                &ris_opts,
+                            )
+                            .map_err(|e| e.to_string())?
+                        } else {
+                            calchem_tddft::run_tddft_from_scf_with_grid_and_engines(
+                                &mol,
+                                &basis,
+                                wfn,
+                                xc_grid.as_ref().map(|(f, g)| (*f, g)),
+                                &td_opts,
+                                None,
+                                Some(engines),
+                            )
+                            .map_err(|e| e.to_string())?
+                        };
+                        let _td_post_scf_sec = td_t0.elapsed().as_secs_f64();
                         let required = if cli.spin == SpinManifold::Both { 2 } else { 1 };
                         if td_res.states.len() / required != cli.nstates {
                             return Err(format!(
@@ -2463,6 +2600,8 @@ fn run() -> Result<(), String> {
                         extra_gpu_fallbacks += td_res.gpu_fallback_invocations;
                         settings = serde_json::json!({
                             "td_mode": if cli.tda { "tda" } else { "lr" },
+                            "td_approx": cli.td_approx,
+                            "post_scf_wall_sec": _td_post_scf_sec,
                             "manifold": cli.spin,
                             "roots_per_manifold": cli.nstates,
                             "occupied": td_res.n_occ,
@@ -3248,6 +3387,7 @@ fn run() -> Result<(), String> {
             Task::Opt => "FOpt",
             Task::Ts => "TS",
             Task::TdDft => "TD",
+            Task::Adc2 => "ADC(2)",
             Task::Freq => "Freq",
             Task::Coupling => "SP",
             Task::Polar => "Polar",

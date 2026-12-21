@@ -7,6 +7,7 @@ pub mod eri;
 pub mod giao;
 pub mod one_electron;
 pub mod primitive;
+pub mod ris_aux;
 pub mod screening;
 pub mod symmetry;
 
@@ -47,6 +48,10 @@ pub use one_electron::{
     shell_nuclear_block, shell_nuclear_block_with_charges, shell_overlap_block, ALPHA_FS_SQ_HALF,
 };
 pub use primitive::{kinetic_primitive, nuclear_vrr, overlap_1d, overlap_primitive, GaussianPair};
+pub use ris_aux::{
+    build_ris_auxiliary_basis, build_ris_metric_inv_sqrt, compute_ris_3center_mo_raw,
+    ris_atomic_radius_bohr, RisAuxParams, RIS_DEFAULT_N_S, RIS_DEFAULT_THETA,
+};
 pub use screening::{shell_pair_bounds, SchwarzScreening};
 pub use symmetry::{eri_permutations, unique_shell_quartets};
 
