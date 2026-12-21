@@ -372,12 +372,33 @@ pub fn compute_giao_nmr_from_wfn(
     mol: &Molecule,
     basis: &BasisSet,
     wf: &ScfWavefunction,
+    scf_opts: &ScfOptions,
+    method: VibMethod,
+    grid: Option<&MolecularGrid>,
+    engines: &ScfReusableEngines,
+    tol: f64,
+    max_iter: usize,
+) -> Result<(NmrResult, usize, f64, usize, usize), CalcError> {
+    compute_giao_nmr_from_wfn_with_cpks_hooks(
+        mol, basis, wf, scf_opts, method, grid, engines, tol, max_iter, None, None,
+    )
+}
+
+/// Variant of `compute_giao_nmr_from_wfn` accepting optional imaginary-CPKS warm-start `seed_u`
+/// and periodic checkpoint callback `on_iter(iter, max_residual_inf, u_vecs)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wf: &ScfWavefunction,
     _scf_opts: &ScfOptions,
     method: VibMethod,
     grid: Option<&MolecularGrid>,
     _engines: &ScfReusableEngines,
     tol: f64,
     max_iter: usize,
+    seed_u: Option<&[Vec<f64>]>,
+    mut on_iter: Option<&mut dyn FnMut(usize, f64, &[Vec<f64>])>,
 ) -> Result<(NmrResult, usize, f64, usize, usize), CalcError> {
     let xc = match method {
         VibMethod::Rhf => None,
@@ -531,9 +552,19 @@ pub fn compute_giao_nmr_from_wfn(
         vec![0.0f64; n_vo],
         vec![0.0f64; n_vo],
     ];
-    for q in 0..3 {
-        for idx in 0..n_vo {
-            u_vo[q][idx] = -q_rhs[q][idx] / denom[idx];
+    let seeded = seed_u.is_some_and(|s| s.len() == 3 && s.iter().all(|v| v.len() == n_vo));
+    if let Some(seed) = seed_u {
+        if seeded {
+            for q in 0..3 {
+                u_vo[q].copy_from_slice(&seed[q]);
+            }
+        }
+    }
+    if !seeded {
+        for q in 0..3 {
+            for idx in 0..n_vo {
+                u_vo[q][idx] = -q_rhs[q][idx] / denom[idx];
+            }
         }
     }
 
@@ -623,10 +654,18 @@ pub fn compute_giao_nmr_from_wfn(
                 }
             }
 
-            if converged.iter().all(|&c| c) {
+            let all_conv = converged.iter().all(|&c| c);
+            if let Some(ref mut cb) = on_iter {
+                if it % 5 == 0 || all_conv {
+                    cb(it, max_res_inf, &u_vo);
+                }
+            }
+            if all_conv {
                 break;
             }
         }
+    } else if let Some(ref mut cb) = on_iter {
+        cb(iterations, max_res_inf, &u_vo);
     }
 
     // Total first-order antisymmetric density P^(B_q) = P_oo + P_vo

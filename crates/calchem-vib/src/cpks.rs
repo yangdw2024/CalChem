@@ -1856,6 +1856,29 @@ pub(crate) fn solve_closed_shell_cpks_no_overlap(
     tol: f64,
     max_iter: usize,
 ) -> Result<CpksNoOverlapResult, CalcError> {
+    solve_closed_shell_cpks_no_overlap_with_seed(
+        mol, basis, wf, scf_opts, xc, grid, engines, lr_kernel, f_skel, tol, max_iter, None, None,
+    )
+}
+
+/// Variant of `solve_closed_shell_cpks_no_overlap` supporting warm-start `seed_u` and
+/// optional periodic checkpoint callback `on_iter(iter, max_residual_inf, u_vecs)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_closed_shell_cpks_no_overlap_with_seed(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wf: &ScfWavefunction,
+    scf_opts: &ScfOptions,
+    xc: Option<XcFunctional>,
+    grid: Option<&MolecularGrid>,
+    engines: &ScfReusableEngines,
+    lr_kernel: Option<&LrPcmKernel>,
+    f_skel: &[Matrix2D],
+    tol: f64,
+    max_iter: usize,
+    seed_u: Option<&[Vec<f64>]>,
+    mut on_iter: Option<&mut dyn FnMut(usize, f64, &[Vec<f64>])>,
+) -> Result<CpksNoOverlapResult, CalcError> {
     let dim = f_skel.len();
     let n_ao = basis.n_ao;
     let n_mo = wf.n_mo;
@@ -1905,7 +1928,18 @@ pub(crate) fn solve_closed_shell_cpks_no_overlap(
         mol, basis, &p_tot, scf_opts, xc, grid, engines, lr_kernel,
     )?;
 
-    let mut u_vecs: Vec<Vec<f64>> = vec![vec![0.0f64; n_ov]; dim];
+    let mut u_vecs: Vec<Vec<f64>> = if let Some(seed) = seed_u {
+        if seed.len() == dim && seed.iter().all(|v| v.len() == n_ov) {
+            seed.to_vec()
+        } else {
+            vec![vec![0.0f64; n_ov]; dim]
+        }
+    } else {
+        vec![vec![0.0f64; n_ov]; dim]
+    };
+    let has_nonzero_seed = seed_u
+        .is_some_and(|s| s.len() == dim && s.iter().all(|v| v.len() == n_ov))
+        && u_vecs.iter().any(|v| v.iter().any(|&x| x != 0.0));
     let mut iters_used = 0usize;
     let mut final_max_r_inf = 0.0f64;
 
@@ -1923,10 +1957,39 @@ pub(crate) fn solve_closed_shell_cpks_no_overlap(
         }
         let inf_norm = |v: &[f64]| -> f64 { v.iter().fold(0.0f64, |m, &x| m.max(x.abs())) };
 
-        let mut r_vecs: Vec<Vec<f64>> = q_rhs
-            .iter()
-            .map(|q| q.iter().map(|&v| -v).collect())
-            .collect();
+        let mut r_vecs: Vec<Vec<f64>> = if has_nonzero_seed {
+            let d_sym_seed: Vec<Matrix2D> = u_vecs
+                .par_iter()
+                .map(|u| {
+                    let co_u = gemm_nn(n_ao, n_virt, n_occ, &c_occ, u);
+                    let mut asym = gemm_nt(n_ao, n_virt, n_ao, &co_u, &c_virt);
+                    for mu in 0..n_ao {
+                        for nu in (mu + 1)..n_ao {
+                            let s = 0.5 * (asym[mu * n_ao + nu] + asym[nu * n_ao + mu]);
+                            asym[mu * n_ao + nu] = s;
+                            asym[nu * n_ao + mu] = s;
+                        }
+                    }
+                    Matrix2D { rows: n_ao, cols: n_ao, data: asym }
+                })
+                .collect();
+            let hp_seed = op.apply_batch(&d_sym_seed);
+            (0..dim)
+                .into_par_iter()
+                .map(|col| {
+                    let hp_cv = gemm_nn(n_ao, n_virt, n_ao, &hp_seed[col].data, &c_virt);
+                    let ov = gemm_tn(n_ao, n_occ, n_virt, &c_occ, &hp_cv);
+                    (0..n_ov)
+                        .map(|idx| -q_rhs[col][idx] - (delta_eps[idx] * u_vecs[col][idx] + 4.0 * ov[idx]))
+                        .collect()
+                })
+                .collect()
+        } else {
+            q_rhs
+                .iter()
+                .map(|q| q.iter().map(|&v| -v).collect())
+                .collect()
+        };
         let mut z_vecs: Vec<Vec<f64>> = r_vecs
             .par_iter()
             .map(|r| r.iter().zip(&inv_diag).map(|(&rv, &id)| rv * id).collect())
@@ -2011,8 +2074,19 @@ pub(crate) fn solve_closed_shell_cpks_no_overlap(
                 }
             }
             active = next_active;
+            if let Some(ref mut cb) = on_iter {
+                if iter % 5 == 0 || active.is_empty() {
+                    let cur_max = r_inf.iter().copied().fold(0.0f64, f64::max);
+                    cb(iter, cur_max, &u_vecs);
+                }
+            }
         }
         final_max_r_inf = r_inf.iter().copied().fold(0.0f64, f64::max);
+        if iters_used == 0 {
+            if let Some(ref mut cb) = on_iter {
+                cb(0, final_max_r_inf, &u_vecs);
+            }
+        }
         let hard_fail_tol = tol.max(1e-6);
         if !final_max_r_inf.is_finite() || final_max_r_inf > hard_fail_tol {
             return Err(CalcError::NotConverged {

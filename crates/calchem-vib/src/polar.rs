@@ -16,7 +16,7 @@ use calchem_scf::{
 };
 use calchem_solv::{run_scrf_solvated_only_with_grid_and_engines, LrPcmKernel, SolvationOptions};
 
-use crate::cpks::solve_closed_shell_cpks_no_overlap;
+use crate::cpks::{solve_closed_shell_cpks_no_overlap_with_seed};
 use crate::hessian::VibMethod;
 
 /// Output of an analytic static dipole polarizability calculation.
@@ -45,6 +45,28 @@ pub fn compute_static_polarizability_from_wfn(
     tol: f64,
     max_iter: usize,
 ) -> Result<(PolarizabilityResult, usize, f64, usize, usize), CalcError> {
+    compute_static_polarizability_from_wfn_with_cpks_hooks(
+        mol, basis, wf, scf_opts, method, grid, engines, lr_kernel, tol, max_iter, None, None,
+    )
+}
+
+/// Variant of `compute_static_polarizability_from_wfn` accepting optional CPKS warm-start `seed_u`
+/// and periodic checkpoint callback `on_iter(iter, max_residual_inf, u_vecs)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_static_polarizability_from_wfn_with_cpks_hooks(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wf: &ScfWavefunction,
+    scf_opts: &ScfOptions,
+    method: VibMethod,
+    grid: Option<&MolecularGrid>,
+    engines: &ScfReusableEngines,
+    lr_kernel: Option<&LrPcmKernel>,
+    tol: f64,
+    max_iter: usize,
+    seed_u: Option<&[Vec<f64>]>,
+    on_iter: Option<&mut dyn FnMut(usize, f64, &[Vec<f64>])>,
+) -> Result<(PolarizabilityResult, usize, f64, usize, usize), CalcError> {
     let xc = match method {
         VibMethod::Rhf => None,
         VibMethod::Rks(f) => Some(f),
@@ -56,8 +78,9 @@ pub fn compute_static_polarizability_from_wfn(
     };
     let origin = [0.0, 0.0, 0.0];
     let dip_mats = compute_dipole_ao(basis, origin);
-    let cpks = solve_closed_shell_cpks_no_overlap(
-        mol, basis, wf, scf_opts, xc, grid, engines, lr_kernel, &dip_mats, tol, max_iter,
+    let cpks = solve_closed_shell_cpks_no_overlap_with_seed(
+        mol, basis, wf, scf_opts, xc, grid, engines, lr_kernel, &dip_mats, tol, max_iter, seed_u,
+        on_iter,
     )?;
     let mut raw = [[0.0f64; 3]; 3];
     for a in 0..3 {

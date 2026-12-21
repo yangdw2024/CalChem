@@ -1233,11 +1233,21 @@ fn run() -> Result<(), String> {
             return Err("--write-fchk path must be separate from input and --out files".into());
         }
     }
-    if cli.resume.is_some() && cli.task != Task::Opt {
-        return Err("--resume requires --task opt".into());
+    if cli.resume.is_some()
+        && !matches!(
+            cli.task,
+            Task::Opt | Task::Energy | Task::Gradient | Task::TdDft | Task::Polar | Task::Nmr
+        )
+    {
+        return Err("--resume requires --task opt, energy, grad, tddft, polar, or nmr".into());
     }
-    if cli.checkpoint.is_some() && !matches!(cli.task, Task::Opt | Task::Freq) {
-        return Err("--checkpoint requires --task opt or --task freq".into());
+    if cli.checkpoint.is_some()
+        && !matches!(
+            cli.task,
+            Task::Opt | Task::Freq | Task::Energy | Task::Gradient | Task::TdDft | Task::Polar | Task::Nmr
+        )
+    {
+        return Err("--checkpoint requires --task opt, freq, energy, grad, tddft, polar, or nmr".into());
     }
     if let Some(n) = cli.threads {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().map_err(|e| e.to_string())?;
@@ -2192,7 +2202,97 @@ fn run() -> Result<(), String> {
         }
         Task::Energy | Task::Gradient | Task::TdDft => {
             let start = Instant::now();
-            let point = GasPoint::solve(&mol, &basis, reference, grid_level, &opts).map_err(|e|e.to_string())?;
+            let model_fp = if cli.checkpoint.is_some() || cli.resume.is_some() {
+                Some(checkpoint::scf_model_fingerprint(&cli, &mol, basis.n_ao)?)
+            } else {
+                None
+            };
+            let scf_ckpt_save = cli
+                .checkpoint
+                .as_deref()
+                .map(|b| checkpoint::resolve_ckpt_path(b, "scf.checkpoint.json"));
+            let scf_ckpt_load = cli
+                .resume
+                .as_deref()
+                .map(|b| checkpoint::resolve_ckpt_path(b, "scf.checkpoint.json"));
+            let point = if let (Some(ref lp), Some(ref fp)) = (&scf_ckpt_load, &model_fp) {
+                let ckpt = checkpoint::load_scf_checkpoint(lp, fp, &initial_geom_hash)?;
+                let xc_grid = if matches!(reference, Reference::Rks(_) | Reference::Uks(_)) {
+                    Some((xc, calchem_dft::MolecularGrid::build_for_basis(&mol, &basis, grid_level)))
+                } else {
+                    None
+                };
+                if ckpt.converged {
+                    if let Some(wf) = ckpt.restricted_wfn {
+                        eprintln!("SCF checkpoint hit (converged, iter={}, E={:.12} Ha): skipping redundant SCF", wf.iterations, wf.total_energy_hartree);
+                        GasPoint::Restricted(wf, xc_grid, calchem_scf::ScfReusableEngines::default())
+                    } else if let Some(wf) = ckpt.unrestricted_wfn {
+                        eprintln!("SCF checkpoint hit (converged, iter={}, E={:.12} Ha): skipping redundant SCF", wf.iterations, wf.total_energy_hartree);
+                        GasPoint::Unrestricted(wf, xc_grid, calchem_scf::ScfReusableEngines::default())
+                    } else {
+                        let guess = ckpt.to_initial_guess();
+                        match reference {
+                            Reference::Rhf => {
+                                let (wf, eng) = calchem_scf::rhf_with_guess_with_engines(&mol, &basis, &opts, guess.as_ref()).map_err(|e| e.to_string())?;
+                                GasPoint::Restricted(wf, None, eng)
+                            }
+                            Reference::Rks(_) => {
+                                let g = calchem_dft::MolecularGrid::build_for_basis(&mol, &basis, grid_level);
+                                let (wf, eng) = calchem_scf::rks_with_grid_and_guess_with_engines(&mol, &basis, xc, &g, &opts, guess.as_ref()).map_err(|e| e.to_string())?;
+                                GasPoint::Restricted(wf, Some((xc, g)), eng)
+                            }
+                            Reference::Uhf => {
+                                let (wf, eng) = calchem_scf::uhf_with_guess_with_engines(&mol, &basis, &opts, guess.as_ref()).map_err(|e| e.to_string())?;
+                                GasPoint::Unrestricted(wf, None, eng)
+                            }
+                            Reference::Uks(_) => {
+                                let g = calchem_dft::MolecularGrid::build_for_basis(&mol, &basis, grid_level);
+                                let (wf, eng) = calchem_scf::uks_with_grid_and_guess_with_engines(&mol, &basis, xc, &g, &opts, guess.as_ref()).map_err(|e| e.to_string())?;
+                                GasPoint::Unrestricted(wf, Some((xc, g)), eng)
+                            }
+                            _ => GasPoint::solve(&mol, &basis, reference, grid_level, &opts).map_err(|e| e.to_string())?,
+                        }
+                    }
+                } else {
+                    let guess = ckpt.to_initial_guess();
+                    eprintln!("SCF checkpoint warm-start (partial, iter={}, E={:.12} Ha)", ckpt.iteration, ckpt.energy_hartree);
+                    match reference {
+                        Reference::Rhf => {
+                            let (wf, eng) = calchem_scf::rhf_with_guess_with_engines(&mol, &basis, &opts, guess.as_ref()).map_err(|e| e.to_string())?;
+                            GasPoint::Restricted(wf, None, eng)
+                        }
+                        Reference::Rks(_) => {
+                            let g = calchem_dft::MolecularGrid::build_for_basis(&mol, &basis, grid_level);
+                            let (wf, eng) = calchem_scf::rks_with_grid_and_guess_with_engines(&mol, &basis, xc, &g, &opts, guess.as_ref()).map_err(|e| e.to_string())?;
+                            GasPoint::Restricted(wf, Some((xc, g)), eng)
+                        }
+                        Reference::Uhf => {
+                            let (wf, eng) = calchem_scf::uhf_with_guess_with_engines(&mol, &basis, &opts, guess.as_ref()).map_err(|e| e.to_string())?;
+                            GasPoint::Unrestricted(wf, None, eng)
+                        }
+                        Reference::Uks(_) => {
+                            let g = calchem_dft::MolecularGrid::build_for_basis(&mol, &basis, grid_level);
+                            let (wf, eng) = calchem_scf::uks_with_grid_and_guess_with_engines(&mol, &basis, xc, &g, &opts, guess.as_ref()).map_err(|e| e.to_string())?;
+                            GasPoint::Unrestricted(wf, Some((xc, g)), eng)
+                        }
+                        _ => GasPoint::solve(&mol, &basis, reference, grid_level, &opts).map_err(|e| e.to_string())?,
+                    }
+                }
+            } else {
+                GasPoint::solve(&mol, &basis, reference, grid_level, &opts).map_err(|e| e.to_string())?
+            };
+            if let (Some(ref sp), Some(ref fp)) = (&scf_ckpt_save, &model_fp) {
+                let method_str = format!("{:?}", cli.method).to_ascii_lowercase();
+                let scf_ckpt = match &point {
+                    GasPoint::Restricted(w, _, _) => checkpoint::ScfCheckpoint::from_restricted(
+                        fp.clone(), initial_geom_hash.clone(), method_str, functional.to_string(), cli.basis.clone(), w,
+                    ),
+                    GasPoint::Unrestricted(w, _, _) => checkpoint::ScfCheckpoint::from_unrestricted(
+                        fp.clone(), initial_geom_hash.clone(), method_str, functional.to_string(), cli.basis.clone(), w,
+                    ),
+                };
+                checkpoint::write_json_atomic(sp, &scf_ckpt)?;
+            }
             scf_time = start.elapsed();
             scf = point.summary();
             if cli.write_fchk.is_some() {
@@ -2433,7 +2533,23 @@ fn run() -> Result<(), String> {
                                 }
                             }
                         }
-                        excited_states_out = Some(td_res.states.iter().map(ExcitedStateJson::from).collect());
+                        let es: Vec<ExcitedStateJson> = td_res.states.iter().map(ExcitedStateJson::from).collect();
+                        if let (Some(ref base), Some(ref fp)) = (&cli.checkpoint, &model_fp) {
+                            let td_path = checkpoint::resolve_ckpt_path(base, "tddft.checkpoint.json");
+                            let td_ckpt = checkpoint::TddftCheckpoint {
+                                schema_version: checkpoint::CKPT_SCHEMA_VERSION,
+                                model_fingerprint: fp.clone(),
+                                geometry_sha256: initial_geom_hash.clone(),
+                                n_states: cli.nstates,
+                                tda: cli.tda,
+                                converged: true,
+                                energies_ev: es.iter().map(|s| s.energy_ev).collect(),
+                                oscillator_strengths: es.iter().map(|s| s.oscillator_strength).collect(),
+                                states_json: serde_json::to_value(&es).map_err(|e| e.to_string())?,
+                            };
+                            checkpoint::write_json_atomic(&td_path, &td_ckpt)?;
+                        }
+                        excited_states_out = Some(es);
                     }
                     GasPoint::Unrestricted(wfn, xc_grid, engines) => {
                         let td_res = calchem_tddft::run_uks_tddft_from_scf_with_grid_and_engines(
@@ -2877,7 +2993,95 @@ fn run() -> Result<(), String> {
                 Method::Rhf => calchem_vib::VibMethod::Rhf,
                 _ => return Err("--task polar currently supports closed-shell RHF/RKS only".into()),
             };
-            let p_res = calchem_vib::compute_static_polarizability(&mol, &cli.basis, vib_method, &opts, grid_level, solv_opts_opt.as_ref()).map_err(|e| e.to_string())?;
+            let p_res = if cli.checkpoint.is_some() || cli.resume.is_some() {
+                let model_fp = checkpoint::scf_model_fingerprint(&cli, &mol, basis.n_ao)?;
+                let xc_opt = vib_method.xc_functional();
+                let grid_opt = xc_opt.map(|_| calchem_dft::MolecularGrid::build_for_basis(&mol, &basis, grid_level));
+                let mut tight_scf = opts.clone();
+                tight_scf.conv_energy = tight_scf.conv_energy.min(1e-11);
+                tight_scf.conv_density = tight_scf.conv_density.min(1e-10);
+                if tight_scf.max_iter >= 10 && tight_scf.max_iter <= 100 { tight_scf.max_iter = 150; }
+                let (wf, engines) = if let Some(ref base) = cli.resume {
+                    let sp = checkpoint::resolve_ckpt_path(base, "scf.checkpoint.json");
+                    let ckpt = checkpoint::load_scf_checkpoint(&sp, &model_fp, &initial_geom_hash)?;
+                    if ckpt.converged {
+                        if let Some(wf) = ckpt.restricted_wfn {
+                            eprintln!("Polar SCF checkpoint hit (converged, E={:.12} Ha): skipping redundant SCF", wf.total_energy_hartree);
+                            (wf, calchem_scf::ScfReusableEngines::default())
+                        } else {
+                            let guess = ckpt.to_initial_guess();
+                            match xc_opt {
+                                None => calchem_scf::rhf_with_guess_with_engines(&mol, &basis, &tight_scf, guess.as_ref()).map_err(|e| e.to_string())?,
+                                Some(func) => calchem_scf::rks_with_grid_and_guess_with_engines(&mol, &basis, func, grid_opt.as_ref().unwrap(), &tight_scf, guess.as_ref()).map_err(|e| e.to_string())?,
+                            }
+                        }
+                    } else {
+                        let guess = ckpt.to_initial_guess();
+                        match xc_opt {
+                            None => calchem_scf::rhf_with_guess_with_engines(&mol, &basis, &tight_scf, guess.as_ref()).map_err(|e| e.to_string())?,
+                            Some(func) => calchem_scf::rks_with_grid_and_guess_with_engines(&mol, &basis, func, grid_opt.as_ref().unwrap(), &tight_scf, guess.as_ref()).map_err(|e| e.to_string())?,
+                        }
+                    }
+                } else {
+                    match xc_opt {
+                        None => calchem_scf::rhf_with_guess_with_engines(&mol, &basis, &tight_scf, None).map_err(|e| e.to_string())?,
+                        Some(func) => calchem_scf::rks_with_grid_and_guess_with_engines(&mol, &basis, func, grid_opt.as_ref().unwrap(), &tight_scf, None).map_err(|e| e.to_string())?,
+                    }
+                };
+                if let Some(ref base) = cli.checkpoint {
+                    let sp = checkpoint::resolve_ckpt_path(base, "scf.checkpoint.json");
+                    let scf_ckpt = checkpoint::ScfCheckpoint::from_restricted(
+                        model_fp.clone(), initial_geom_hash.clone(), format!("{:?}", cli.method).to_ascii_lowercase(), functional.to_string(), cli.basis.clone(), &wf,
+                    );
+                    checkpoint::write_json_atomic(&sp, &scf_ckpt)?;
+                }
+                let seed_u: Option<Vec<Vec<f64>>> = if let Some(ref base) = cli.resume {
+                    let cp = checkpoint::resolve_ckpt_path(base, "cpks_polar.checkpoint.json");
+                    checkpoint::load_cpks_checkpoint(&cp, &model_fp, &initial_geom_hash, "polar")?.map(|c| {
+                        eprintln!("Polar CPKS checkpoint loaded (iter={}, max_res={:.3e})", c.iteration, c.max_residual_inf);
+                        c.u_vecs
+                    })
+                } else {
+                    None
+                };
+                let cpks_save_path = cli.checkpoint.as_deref().map(|b| checkpoint::resolve_ckpt_path(b, "cpks_polar.checkpoint.json"));
+                let fp_cb = model_fp.clone();
+                let gh_cb = initial_geom_hash.clone();
+                let n_ao_cb = wf.n_ao;
+                let n_mo_cb = wf.n_mo;
+                let mut cb = |iter: usize, max_r: f64, u_vecs: &[Vec<f64>]| {
+                    if let Some(ref path) = cpks_save_path {
+                        let c = checkpoint::CpksCheckpoint {
+                            schema_version: checkpoint::CKPT_SCHEMA_VERSION,
+                            model_fingerprint: fp_cb.clone(),
+                            geometry_sha256: gh_cb.clone(),
+                            kind: "polar".into(),
+                            n_ao: n_ao_cb,
+                            n_mo: n_mo_cb,
+                            iteration: iter,
+                            max_residual_inf: max_r,
+                            converged: max_r <= 1e-9,
+                            u_vecs: u_vecs.to_vec(),
+                        };
+                        let _ = checkpoint::write_json_atomic(path, &c);
+                    }
+                };
+                let (polar, cpks_iterations, max_residual_inf, gpu_kernel_invocations, gpu_fallback_invocations) =
+                    calchem_vib::compute_static_polarizability_from_wfn_with_cpks_hooks(
+                        &mol, &basis, &wf, &tight_scf, vib_method, grid_opt.as_ref(), &engines, None, 1e-9, 120,
+                        seed_u.as_deref(), Some(&mut cb),
+                    ).map_err(|e| e.to_string())?;
+                calchem_vib::StaticPolarizabilityOutput {
+                    polarizability: polar,
+                    scf_summary: ScfSummary::from(&wf),
+                    cpks_iterations,
+                    max_residual_inf,
+                    gpu_kernel_invocations,
+                    gpu_fallback_invocations,
+                }
+            } else {
+                calchem_vib::compute_static_polarizability(&mol, &cli.basis, vib_method, &opts, grid_level, solv_opts_opt.as_ref()).map_err(|e| e.to_string())?
+            };
             final_energy = p_res.scf_summary.total_energy_hartree;
             scf = p_res.scf_summary;
             total_gpu_kernels_override = Some(p_res.gpu_kernel_invocations);
@@ -2914,7 +3118,97 @@ fn run() -> Result<(), String> {
                 Method::Rhf => calchem_vib::VibMethod::Rhf,
                 _ => return Err("--task nmr currently supports closed-shell RHF/RKS only".into()),
             };
-            let n_res = calchem_vib::compute_giao_nmr(&mol, &cli.basis, vib_method, &opts, grid_level, solv_opts_opt.as_ref()).map_err(|e| e.to_string())?;
+            let n_res = if cli.checkpoint.is_some() || cli.resume.is_some() {
+                let model_fp = checkpoint::scf_model_fingerprint(&cli, &mol, basis.n_ao)?;
+                let xc_opt = vib_method.xc_functional();
+                let grid_opt = xc_opt.map(|_| calchem_dft::MolecularGrid::build_for_basis(&mol, &basis, grid_level));
+                let mut tight_scf = opts.clone();
+                tight_scf.conv_energy = tight_scf.conv_energy.min(1e-11);
+                tight_scf.conv_density = tight_scf.conv_density.min(1e-10);
+                if tight_scf.max_iter >= 10 && tight_scf.max_iter <= 100 { tight_scf.max_iter = 150; }
+                let (wf, engines) = if let Some(ref base) = cli.resume {
+                    let sp = checkpoint::resolve_ckpt_path(base, "scf.checkpoint.json");
+                    let ckpt = checkpoint::load_scf_checkpoint(&sp, &model_fp, &initial_geom_hash)?;
+                    if ckpt.converged {
+                        if let Some(wf) = ckpt.restricted_wfn {
+                            eprintln!("NMR SCF checkpoint hit (converged, E={:.12} Ha): skipping redundant SCF", wf.total_energy_hartree);
+                            (wf, calchem_scf::ScfReusableEngines::default())
+                        } else {
+                            let guess = ckpt.to_initial_guess();
+                            match xc_opt {
+                                None => calchem_scf::rhf_with_guess_with_engines(&mol, &basis, &tight_scf, guess.as_ref()).map_err(|e| e.to_string())?,
+                                Some(func) => calchem_scf::rks_with_grid_and_guess_with_engines(&mol, &basis, func, grid_opt.as_ref().unwrap(), &tight_scf, guess.as_ref()).map_err(|e| e.to_string())?,
+                            }
+                        }
+                    } else {
+                        let guess = ckpt.to_initial_guess();
+                        match xc_opt {
+                            None => calchem_scf::rhf_with_guess_with_engines(&mol, &basis, &tight_scf, guess.as_ref()).map_err(|e| e.to_string())?,
+                            Some(func) => calchem_scf::rks_with_grid_and_guess_with_engines(&mol, &basis, func, grid_opt.as_ref().unwrap(), &tight_scf, guess.as_ref()).map_err(|e| e.to_string())?,
+                        }
+                    }
+                } else {
+                    match xc_opt {
+                        None => calchem_scf::rhf_with_guess_with_engines(&mol, &basis, &tight_scf, None).map_err(|e| e.to_string())?,
+                        Some(func) => calchem_scf::rks_with_grid_and_guess_with_engines(&mol, &basis, func, grid_opt.as_ref().unwrap(), &tight_scf, None).map_err(|e| e.to_string())?,
+                    }
+                };
+                if let Some(ref base) = cli.checkpoint {
+                    let sp = checkpoint::resolve_ckpt_path(base, "scf.checkpoint.json");
+                    let scf_ckpt = checkpoint::ScfCheckpoint::from_restricted(
+                        model_fp.clone(), initial_geom_hash.clone(), format!("{:?}", cli.method).to_ascii_lowercase(), functional.to_string(), cli.basis.clone(), &wf,
+                    );
+                    checkpoint::write_json_atomic(&sp, &scf_ckpt)?;
+                }
+                let seed_u: Option<Vec<Vec<f64>>> = if let Some(ref base) = cli.resume {
+                    let cp = checkpoint::resolve_ckpt_path(base, "cpks_nmr.checkpoint.json");
+                    checkpoint::load_cpks_checkpoint(&cp, &model_fp, &initial_geom_hash, "nmr")?.map(|c| {
+                        eprintln!("NMR CPKS checkpoint loaded (iter={}, max_res={:.3e})", c.iteration, c.max_residual_inf);
+                        c.u_vecs
+                    })
+                } else {
+                    None
+                };
+                let cpks_save_path = cli.checkpoint.as_deref().map(|b| checkpoint::resolve_ckpt_path(b, "cpks_nmr.checkpoint.json"));
+                let fp_cb = model_fp.clone();
+                let gh_cb = initial_geom_hash.clone();
+                let n_ao_cb = wf.n_ao;
+                let n_mo_cb = wf.n_mo;
+                let mut cb = |iter: usize, max_r: f64, u_vecs: &[Vec<f64>]| {
+                    if let Some(ref path) = cpks_save_path {
+                        let c = checkpoint::CpksCheckpoint {
+                            schema_version: checkpoint::CKPT_SCHEMA_VERSION,
+                            model_fingerprint: fp_cb.clone(),
+                            geometry_sha256: gh_cb.clone(),
+                            kind: "nmr".into(),
+                            n_ao: n_ao_cb,
+                            n_mo: n_mo_cb,
+                            iteration: iter,
+                            max_residual_inf: max_r,
+                            converged: max_r <= 1e-9,
+                            u_vecs: u_vecs.to_vec(),
+                        };
+                        let _ = checkpoint::write_json_atomic(path, &c);
+                    }
+                };
+                let (mut nmr, cpks_iterations, max_residual_inf, gpu_kernel_invocations, gpu_fallback_invocations) =
+                    calchem_vib::compute_giao_nmr_from_wfn_with_cpks_hooks(
+                        &mol, &basis, &wf, &tight_scf, vib_method, grid_opt.as_ref(), &engines, 1e-9, 100,
+                        seed_u.as_deref(), Some(&mut cb),
+                    ).map_err(|e| e.to_string())?;
+                nmr.gpu_kernel_invocations = gpu_kernel_invocations;
+                nmr.gpu_fallback_invocations = gpu_fallback_invocations;
+                calchem_vib::NmrOutput {
+                    nmr,
+                    scf_summary: ScfSummary::from(&wf),
+                    cpks_iterations,
+                    max_residual_inf,
+                    gpu_kernel_invocations,
+                    gpu_fallback_invocations,
+                }
+            } else {
+                calchem_vib::compute_giao_nmr(&mol, &cli.basis, vib_method, &opts, grid_level, solv_opts_opt.as_ref()).map_err(|e| e.to_string())?
+            };
             final_energy = n_res.scf_summary.total_energy_hartree;
             scf = n_res.scf_summary;
             total_gpu_kernels_override = Some(n_res.gpu_kernel_invocations);

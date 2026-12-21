@@ -1,6 +1,7 @@
 use super::CliArgs;
-use calchem_model::{CalcError, Molecule, ScfSummary};
+use calchem_model::{CalcError, Molecule, ScfSummary, ScfWavefunction, UhfWavefunction};
 use calchem_opt::{OptCheckpoint, OptObserver, OptOptions, OptStep};
+use calchem_scf::InitialGuess;
 use calchem_tensor::Matrix2D;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -213,5 +214,425 @@ impl OptObserver for Progress {
             ),
             Err(e) => eprintln!("opt step={step} trial={attempt} alpha={alpha:.4e} error={e}"),
         }
+    }
+}
+
+pub const CKPT_SCHEMA_VERSION: u32 = 1;
+
+/// Deterministic model fingerprint for SCF / CPKS / TDDFT checkpoints (excludes step budget & GPU flag
+/// so a Colab/workstation disconnect can seamlessly resume on a different GPU or thread count).
+pub(super) fn scf_model_fingerprint(
+    cli: &CliArgs,
+    mol: &Molecule,
+    n_ao: usize,
+) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    hash.update(
+        serde_json::to_vec(&(
+            (
+                CKPT_SCHEMA_VERSION,
+                geometry_sha256(mol),
+                n_ao,
+                &cli.method,
+                &cli.xc,
+                &cli.basis,
+                &cli.grid,
+                cli.spherical,
+                cli.is_r2scan3c,
+            ),
+            (
+                cli.rij,
+                cli.cosx,
+                cli.cosx_grid.as_str(),
+                &cli.jfit_basis,
+                cli.direct,
+                &cli.solv_model,
+                &cli.solvent,
+                &cli.cav_radii,
+                &cli.dispersion,
+            ),
+        ))
+        .map_err(|e| e.to_string())?,
+    );
+    hash_env_overrides(&mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Resolves a checkpoint file path from either a directory or a `.json` file path.
+pub fn resolve_ckpt_path(base: &str, filename: &str) -> PathBuf {
+    let p = Path::new(base);
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        if filename == "scf.checkpoint.json" {
+            p.to_path_buf()
+        } else {
+            p.with_file_name(format!(
+                "{}.{}",
+                p.file_stem().unwrap_or_default().to_string_lossy(),
+                filename
+            ))
+        }
+    } else {
+        p.join(filename)
+    }
+}
+
+/// Atomically writes a JSON checkpoint via temp file + `sync_all()` + `rename()`.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create checkpoint dir {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let file = fs::File::create(&tmp)?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Cannot write checkpoint {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Reusable SCF checkpoint payload supporting both partial warm-start and full post-SCF skip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScfCheckpoint {
+    pub schema_version: u32,
+    pub model_fingerprint: String,
+    pub geometry_sha256: String,
+    pub method: String,
+    pub xc: String,
+    pub basis: String,
+    pub n_ao: usize,
+    pub n_mo: usize,
+    pub converged: bool,
+    pub iteration: usize,
+    pub energy_hartree: f64,
+    pub electronic_energy_hartree: f64,
+    pub nuclear_repulsion_hartree: f64,
+    pub density_alpha: Vec<f64>,
+    #[serde(default)]
+    pub density_beta: Option<Vec<f64>>,
+    #[serde(default)]
+    pub mo_coefficients: Option<Vec<f64>>,
+    #[serde(default)]
+    pub mo_energies: Option<Vec<f64>>,
+    #[serde(default)]
+    pub mo_occupations: Option<Vec<f64>>,
+    #[serde(default)]
+    pub restricted_wfn: Option<ScfWavefunction>,
+    #[serde(default)]
+    pub unrestricted_wfn: Option<UhfWavefunction>,
+}
+
+impl ScfCheckpoint {
+    pub fn from_restricted(
+        model_fingerprint: String,
+        geometry_sha256: String,
+        method: String,
+        xc: String,
+        basis: String,
+        wf: &ScfWavefunction,
+    ) -> Self {
+        Self {
+            schema_version: CKPT_SCHEMA_VERSION,
+            model_fingerprint,
+            geometry_sha256,
+            method,
+            xc,
+            basis,
+            n_ao: wf.n_ao,
+            n_mo: wf.n_mo,
+            converged: wf.converged,
+            iteration: wf.iterations,
+            energy_hartree: wf.total_energy_hartree,
+            electronic_energy_hartree: wf.electronic_energy_hartree,
+            nuclear_repulsion_hartree: wf.nuclear_repulsion_hartree,
+            density_alpha: wf.density_alpha.clone(),
+            density_beta: wf.density_beta.clone(),
+            mo_coefficients: Some(wf.mo_coefficients.clone()),
+            mo_energies: Some(wf.mo_energies.clone()),
+            mo_occupations: Some(wf.mo_occupations.clone()),
+            restricted_wfn: Some(wf.clone()),
+            unrestricted_wfn: None,
+        }
+    }
+
+    pub fn from_unrestricted(
+        model_fingerprint: String,
+        geometry_sha256: String,
+        method: String,
+        xc: String,
+        basis: String,
+        wf: &UhfWavefunction,
+    ) -> Self {
+        Self {
+            schema_version: CKPT_SCHEMA_VERSION,
+            model_fingerprint,
+            geometry_sha256,
+            method,
+            xc,
+            basis,
+            n_ao: wf.n_ao,
+            n_mo: wf.n_mo(),
+            converged: wf.converged,
+            iteration: wf.iterations,
+            energy_hartree: wf.total_energy_hartree,
+            electronic_energy_hartree: wf.electronic_energy_hartree,
+            nuclear_repulsion_hartree: wf.nuclear_repulsion_hartree,
+            density_alpha: wf.density_alpha.clone(),
+            density_beta: Some(wf.density_beta.clone()),
+            mo_coefficients: Some(wf.mo_coefficients_alpha.clone()),
+            mo_energies: Some(wf.mo_energies_alpha.clone()),
+            mo_occupations: None,
+            restricted_wfn: None,
+            unrestricted_wfn: Some(wf.clone()),
+        }
+    }
+
+    pub fn to_initial_guess(&self) -> Option<InitialGuess> {
+        if let Some(ref wf) = self.unrestricted_wfn {
+            return Some(InitialGuess::Unrestricted {
+                n_ao: wf.n_ao,
+                mo_alpha: wf.mo_coefficients_alpha.clone(),
+                mo_beta: wf.mo_coefficients_beta.clone(),
+            });
+        }
+        if let Some(ref c) = self.mo_coefficients {
+            if self.density_beta.is_none() {
+                return Some(InitialGuess::Restricted {
+                    n_ao: self.n_ao,
+                    mo_coefficients: c.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn summary(&self) -> Option<ScfSummary> {
+        if let Some(ref wf) = self.restricted_wfn {
+            return Some(ScfSummary::from(wf));
+        }
+        if let Some(ref wf) = self.unrestricted_wfn {
+            return Some(ScfSummary::from(wf));
+        }
+        None
+    }
+}
+
+pub fn load_scf_checkpoint(
+    path: &Path,
+    expected_model: &str,
+    expected_geom: &str,
+) -> Result<ScfCheckpoint, String> {
+    let f = fs::File::open(path)
+        .map_err(|e| format!("Cannot open SCF checkpoint {}: {e}", path.display()))?;
+    let ckpt: ScfCheckpoint = serde_json::from_reader(BufReader::new(f))
+        .map_err(|e| format!("Invalid SCF checkpoint {}: {e}", path.display()))?;
+    if ckpt.schema_version != CKPT_SCHEMA_VERSION {
+        return Err(format!(
+            "SCF checkpoint schema mismatch: got {}, expected {}",
+            ckpt.schema_version, CKPT_SCHEMA_VERSION
+        ));
+    }
+    if ckpt.geometry_sha256 != expected_geom {
+        return Err(format!(
+            "SCF checkpoint geometry_sha256 mismatch (ckpt={}, current={})",
+            ckpt.geometry_sha256, expected_geom
+        ));
+    }
+    if ckpt.model_fingerprint != expected_model {
+        return Err(format!(
+            "SCF checkpoint model_fingerprint mismatch (ckpt={}, current={})",
+            ckpt.model_fingerprint, expected_model
+        ));
+    }
+    Ok(ckpt)
+}
+
+/// Atomic checkpoint for closed-shell CPKS linear response (`polar` / `nmr`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpksCheckpoint {
+    pub schema_version: u32,
+    pub model_fingerprint: String,
+    pub geometry_sha256: String,
+    pub kind: String,
+    pub n_ao: usize,
+    pub n_mo: usize,
+    pub iteration: usize,
+    pub max_residual_inf: f64,
+    pub converged: bool,
+    pub u_vecs: Vec<Vec<f64>>,
+}
+
+pub fn load_cpks_checkpoint(
+    path: &Path,
+    expected_model: &str,
+    expected_geom: &str,
+    expected_kind: &str,
+) -> Result<Option<CpksCheckpoint>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let f = fs::File::open(path)
+        .map_err(|e| format!("Cannot open CPKS checkpoint {}: {e}", path.display()))?;
+    let ckpt: CpksCheckpoint = serde_json::from_reader(BufReader::new(f))
+        .map_err(|e| format!("Invalid CPKS checkpoint {}: {e}", path.display()))?;
+    if ckpt.schema_version != CKPT_SCHEMA_VERSION {
+        return Err(format!(
+            "CPKS checkpoint schema mismatch: got {}, expected {}",
+            ckpt.schema_version, CKPT_SCHEMA_VERSION
+        ));
+    }
+    if ckpt.geometry_sha256 != expected_geom {
+        return Err(format!(
+            "CPKS checkpoint geometry_sha256 mismatch (ckpt={}, current={})",
+            ckpt.geometry_sha256, expected_geom
+        ));
+    }
+    if ckpt.model_fingerprint != expected_model {
+        return Err(format!(
+            "CPKS checkpoint model_fingerprint mismatch (ckpt={}, current={})",
+            ckpt.model_fingerprint, expected_model
+        ));
+    }
+    if ckpt.kind != expected_kind {
+        return Err(format!(
+            "CPKS checkpoint kind mismatch (ckpt={}, current={})",
+            ckpt.kind, expected_kind
+        ));
+    }
+    Ok(Some(ckpt))
+}
+
+/// Atomic checkpoint for converged/partial TDDFT excitation spectra.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TddftCheckpoint {
+    pub schema_version: u32,
+    pub model_fingerprint: String,
+    pub geometry_sha256: String,
+    pub n_states: usize,
+    pub tda: bool,
+    pub converged: bool,
+    pub energies_ev: Vec<f64>,
+    pub oscillator_strengths: Vec<f64>,
+    pub states_json: serde_json::Value,
+}
+
+pub fn load_tddft_checkpoint(
+    path: &Path,
+    expected_model: &str,
+    expected_geom: &str,
+    expected_n_states: usize,
+    expected_tda: bool,
+) -> Result<Option<TddftCheckpoint>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let f = fs::File::open(path)
+        .map_err(|e| format!("Cannot open TDDFT checkpoint {}: {e}", path.display()))?;
+    let ckpt: TddftCheckpoint = serde_json::from_reader(BufReader::new(f))
+        .map_err(|e| format!("Invalid TDDFT checkpoint {}: {e}", path.display()))?;
+    if ckpt.schema_version != CKPT_SCHEMA_VERSION {
+        return Err(format!(
+            "TDDFT checkpoint schema mismatch: got {}, expected {}",
+            ckpt.schema_version, CKPT_SCHEMA_VERSION
+        ));
+    }
+    if ckpt.geometry_sha256 != expected_geom {
+        return Err(format!(
+            "TDDFT checkpoint geometry_sha256 mismatch (ckpt={}, current={})",
+            ckpt.geometry_sha256, expected_geom
+        ));
+    }
+    if ckpt.model_fingerprint != expected_model {
+        return Err(format!(
+            "TDDFT checkpoint model_fingerprint mismatch (ckpt={}, current={})",
+            ckpt.model_fingerprint, expected_model
+        ));
+    }
+    if ckpt.n_states != expected_n_states || ckpt.tda != expected_tda {
+        return Err(format!(
+            "TDDFT checkpoint options mismatch (ckpt n_states={} tda={}, current n_states={} tda={})",
+            ckpt.n_states, ckpt.tda, expected_n_states, expected_tda
+        ));
+    }
+    Ok(Some(ckpt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scf_checkpoint_roundtrip_and_mismatch_rejection() {
+        let dir = std::env::temp_dir().join(format!("calchem_ckpt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = resolve_ckpt_path(dir.to_str().unwrap(), "scf.checkpoint.json");
+        let ckpt = ScfCheckpoint {
+            schema_version: CKPT_SCHEMA_VERSION,
+            model_fingerprint: "abc123".into(),
+            geometry_sha256: "geom999".into(),
+            method: "rks".into(),
+            xc: "b3lyp".into(),
+            basis: "6-31g(d,p)".into(),
+            n_ao: 2,
+            n_mo: 2,
+            converged: true,
+            iteration: 7,
+            energy_hartree: -76.419,
+            electronic_energy_hartree: -85.0,
+            nuclear_repulsion_hartree: 8.581,
+            density_alpha: vec![1.0, 0.0, 0.0, 1.0],
+            density_beta: None,
+            mo_coefficients: Some(vec![1.0, 0.0, 0.0, 1.0]),
+            mo_energies: Some(vec![-0.5, 0.5]),
+            mo_occupations: Some(vec![2.0, 0.0]),
+            restricted_wfn: None,
+            unrestricted_wfn: None,
+        };
+        write_json_atomic(&path, &ckpt).unwrap();
+        let loaded = load_scf_checkpoint(&path, "abc123", "geom999").unwrap();
+        assert_eq!(loaded.iteration, 7);
+        assert!((loaded.energy_hartree - (-76.419)).abs() < 1e-12);
+        assert!(load_scf_checkpoint(&path, "WRONG", "geom999").is_err());
+        assert!(load_scf_checkpoint(&path, "abc123", "WRONG").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cpks_checkpoint_roundtrip_and_kind_rejection() {
+        let dir = std::env::temp_dir().join(format!("calchem_cpks_ckpt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = resolve_ckpt_path(dir.to_str().unwrap(), "cpks_polar.checkpoint.json");
+        let ckpt = CpksCheckpoint {
+            schema_version: CKPT_SCHEMA_VERSION,
+            model_fingerprint: "fp1".into(),
+            geometry_sha256: "g1".into(),
+            kind: "polar".into(),
+            n_ao: 3,
+            n_mo: 3,
+            iteration: 5,
+            max_residual_inf: 1e-6,
+            converged: false,
+            u_vecs: vec![vec![0.1, 0.2], vec![0.3, 0.4], vec![0.5, 0.6]],
+        };
+        write_json_atomic(&path, &ckpt).unwrap();
+        let loaded = load_cpks_checkpoint(&path, "fp1", "g1", "polar").unwrap().unwrap();
+        assert_eq!(loaded.u_vecs.len(), 3);
+        assert!(!loaded.converged);
+        assert!(load_cpks_checkpoint(&path, "fp1", "g1", "nmr").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
