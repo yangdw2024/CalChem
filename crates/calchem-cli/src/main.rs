@@ -18,6 +18,9 @@ enum Task {
     Freq,
     TdDft,
     Coupling,
+    Polar,
+    Nmr,
+    Vibronic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +90,13 @@ struct CliArgs {
     write_fchk: Option<String>,
     write_nto_fchk: Option<String>,
     write_g16_log: Option<String>,
+    state_init: Option<String>,
+    state_final: Option<String>,
+    soc_json: Option<String>,
+    vibronic_kind: Option<calchem_prop::vibronic::VibronicKind>,
+    temp_k: f64,
+    spectrum_csv: Option<String>,
+    raman: bool,
 }
 
 fn print_usage() {
@@ -94,7 +104,7 @@ fn print_usage() {
         "CalChem Native Quantum Chemistry Engine\n\
          Usage: calchem [options] <input.gjf|input.xyz>\n\n\
          Task Selection:\n\
-         \t--task <energy|grad|opt|ts|freq|tddft|coupling> (default: energy)\n\n\
+         \t--task <energy|grad|opt|ts|freq|tddft|coupling|polar|vibronic|nmr> (default: energy)\n\n\
          Electronic Structure Options:\n\
          \t--method <rks|uks|rhf|uhf|rmp2|ump2> (default: rks)\n\
          \t--scs-mp2                            Use Grimme SCS-MP2 scaling (c_OS=6/5, c_SS=1/3)\n\
@@ -243,6 +253,13 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut write_fchk = None;
     let mut write_nto_fchk = None;
     let mut write_g16_log = None;
+    let mut state_init = None;
+    let mut state_final = None;
+    let mut soc_json = None;
+    let mut vibronic_kind = None;
+    let mut temp_k = 298.15_f64;
+    let mut spectrum_csv = None;
+    let mut raman = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -265,6 +282,9 @@ fn parse_args() -> Result<CliArgs, String> {
                     "freq" | "frequency" | "thermo" => Task::Freq,
                     "tddft" | "uvvis" | "excited" => Task::TdDft,
                     "coupling" | "marcus" | "vda" => Task::Coupling,
+                    "polar" | "polarizability" => Task::Polar,
+                    "vibronic" | "fc" => Task::Vibronic,
+                    "nmr" | "giao" => Task::Nmr,
                     _ => return Err(format!("Unsupported task '{v}'")),
                 };
             }
@@ -508,6 +528,21 @@ fn parse_args() -> Result<CliArgs, String> {
             "--full-core" => full_core = true,
             "--frag-split" => frag_split = Some(positive_count(&next_val(&mut i, "--frag-split")?, "--frag-split")?),
             "--cp" | "--counterpoise" => counterpoise = true,
+            "--state-init" => state_init = Some(next_val(&mut i, "--state-init")?),
+            "--state-final" => state_final = Some(next_val(&mut i, "--state-final")?),
+            "--soc-json" => soc_json = Some(next_val(&mut i, "--soc-json")?),
+            "--vibronic-kind" => {
+                let v = next_val(&mut i, "--vibronic-kind")?.to_ascii_lowercase();
+                vibronic_kind = Some(match v.as_str() {
+                    "absorption" | "abs" => calchem_prop::vibronic::VibronicKind::Absorption,
+                    "fluorescence" | "fl" | "em" | "emission" => calchem_prop::vibronic::VibronicKind::Fluorescence,
+                    "phosphorescence" | "ph" | "phos" => calchem_prop::vibronic::VibronicKind::Phosphorescence,
+                    _ => return Err(format!("Unsupported --vibronic-kind '{v}'")),
+                });
+            }
+            "--temp" => { let v = next_val(&mut i, "--temp")?; temp_k = positive_float(&v, "--temp")?; }
+            "--spectrum-csv" => spectrum_csv = Some(next_val(&mut i, "--spectrum-csv")?),
+            "--raman" => raman = true,
             s if s.starts_with('-') => return Err(format!("Unknown option flag '{s}'")),
             pos => {
                 if input_path.is_some() {
@@ -629,6 +664,9 @@ fn parse_args() -> Result<CliArgs, String> {
     if task == Task::TdDft && spin_set && matches!(method, Method::Uhf | Method::Uks) {
         return Err("--spin (singlet/triplet/both) is only valid for closed-shell rhf/rks TD-DFT; unrestricted uhf/uks TD-DFT solves the full spin-orbital manifold automatically".into());
     }
+    if raman && task != Task::Freq {
+        return Err("--raman requires --task freq".into());
+    }
     if task != Task::Freq && freq_set {
         return Err("--freq-step/--freq-jobs require --task freq".into());
     }
@@ -688,7 +726,14 @@ fn parse_args() -> Result<CliArgs, String> {
             dispersion = Some("d4".to_string());
         }
     }
-    let input_path = input_path.ok_or_else(|| "Missing input .gjf/.xyz file path".to_string())?;
+    if task == Task::Vibronic {
+        if state_init.is_none() || state_final.is_none() {
+            return Err("--task vibronic requires --state-init <json> and --state-final <json>".into());
+        }
+    } else if state_init.is_some() || state_final.is_some() || soc_json.is_some() || vibronic_kind.is_some() || spectrum_csv.is_some() {
+        return Err("--state-init/--state-final/--soc-json/--vibronic-kind/--spectrum-csv require --task vibronic".into());
+    }
+    let input_path = if task == Task::Vibronic { input_path.unwrap_or_default() } else { input_path.ok_or_else(|| "Missing input .gjf/.xyz file path".to_string())? };
     Ok(CliArgs {
         input_path,
         task,
@@ -722,6 +767,13 @@ fn parse_args() -> Result<CliArgs, String> {
         write_fchk,
         write_nto_fchk,
         write_g16_log,
+        state_init,
+        state_final,
+        soc_json,
+        vibronic_kind,
+        temp_k,
+        spectrum_csv,
+        raman,
     })
 }
 
@@ -958,6 +1010,14 @@ struct ExcitedStateJson {
     energy_ev: f64,
     wavelength_nm: f64,
     oscillator_strength: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    velocity_transition_dipole_au: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    magnetic_transition_dipole_au: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotatory_strength_len_cgs: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotatory_strength_vel_cgs: Option<f64>,
 }
 
 impl From<&calchem_tddft::ExcitedState> for ExcitedStateJson {
@@ -972,6 +1032,10 @@ impl From<&calchem_tddft::ExcitedState> for ExcitedStateJson {
             energy_ev: state.excitation_energy_ev,
             wavelength_nm: state.wavelength_nm,
             oscillator_strength: state.oscillator_strength,
+            velocity_transition_dipole_au: state.velocity_transition_dipole_au,
+            magnetic_transition_dipole_au: state.magnetic_transition_dipole_au,
+            rotatory_strength_len_cgs: state.rotatory_strength_len_cgs,
+            rotatory_strength_vel_cgs: state.rotatory_strength_vel_cgs,
         }
     }
 }
@@ -1106,6 +1170,56 @@ enum OwnedFchkWfn {
     Unrestricted(calchem_model::UhfWavefunction),
 }
 
+fn run_vibronic(cli: &CliArgs) -> Result<(), String> {
+    let init_path = cli.state_init.as_deref().ok_or_else(|| "Missing --state-init".to_string())?;
+    let final_path = cli.state_final.as_deref().ok_or_else(|| "Missing --state-final".to_string())?;
+    let init_str = std::fs::read_to_string(init_path).map_err(|e| format!("Failed to read --state-init '{init_path}': {e}"))?;
+    let final_str = std::fs::read_to_string(final_path).map_err(|e| format!("Failed to read --state-final '{final_path}': {e}"))?;
+    let initial: calchem_prop::vibronic::HarmonicState = serde_json::from_str(&init_str).map_err(|e| format!("Failed to parse --state-init '{init_path}': {e}"))?;
+    let final_state: calchem_prop::vibronic::HarmonicState = serde_json::from_str(&final_str).map_err(|e| format!("Failed to parse --state-final '{final_path}': {e}"))?;
+    let soc_cm1 = if let Some(ref sp) = cli.soc_json {
+        let s = std::fs::read_to_string(sp).map_err(|e| format!("Failed to read --soc-json '{sp}': {e}"))?;
+        let val: serde_json::Value = serde_json::from_str(&s).map_err(|e| format!("Failed to parse --soc-json '{sp}': {e}"))?;
+        if let Some(x) = val.as_f64() { Some(x) } else {
+            val.get("soc_cm1").or_else(|| val.get("soc")).and_then(|v| v.as_f64()).map(Some)
+                .ok_or_else(|| "Missing numeric 'soc_cm1' or 'soc' in --soc-json".to_string())?
+        }
+    } else { None };
+    let kind = cli.vibronic_kind.unwrap_or(calchem_prop::vibronic::VibronicKind::Fluorescence);
+    let vopts = calchem_prop::vibronic::VibronicOptions { kind, temperature_k: cli.temp_k, soc_cm1, ..Default::default() };
+    let res = calchem_prop::vibronic::compute_vibronic_spectrum(&initial, &final_state, &vopts);
+    if let Some(ref csv_path) = cli.spectrum_csv {
+        let mut csv = String::from("energy_ev,wavelength_nm,intensity\n");
+        for (&e_ev, &inten) in res.energies_ev.iter().zip(res.intensities.iter()) {
+            let wl = if e_ev > 1e-9 { 1239.841_984 / e_ev } else { 0.0 };
+            csv.push_str(&format!("{e_ev:.8},{wl:.4},{inten:.10e}\n"));
+        }
+        std::fs::write(csv_path, csv).map_err(|e| format!("Failed to write --spectrum-csv '{csv_path}': {e}"))?;
+    }
+    if cli.json || cli.out_path.is_some() {
+        let payload = serde_json::json!({
+            "status": "converged", "task": "vibronic", "kind": res.kind, "temperature_k": res.temperature_k,
+            "adiabatic_energy_ev": res.adiabatic_energy_ev, "zpe_initial_ev": res.zpe_initial_ev, "zpe_final_ev": res.zpe_final_ev,
+            "e00_ev": res.e00_ev, "e00_cm1": res.e00_cm1, "e00_nm": res.e00_nm,
+            "peak_energy_ev": res.peak_energy_ev, "peak_nm": res.peak_nm,
+            "radiative_rate_s1": res.radiative_rate_s1, "radiative_lifetime_ns": res.radiative_lifetime_ns,
+            "isc_rate_s1": res.isc_rate_s1, "risc_rate_s1": res.risc_rate_s1,
+            "fc_sum_rule_integral": res.duschinsky.fc_sum_rule_integral,
+            "reorganization_energy_ev": res.duschinsky.reorganization_energy_ev,
+            "huang_rhys": res.duschinsky.huang_rhys,
+            "energies_ev": res.energies_ev, "intensities": res.intensities, "spectrum_csv": cli.spectrum_csv,
+        });
+        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        if let Some(ref out) = cli.out_path { std::fs::write(out, format!("{text}\n")).map_err(|e| format!("Failed to write '{out}': {e}"))?; }
+        if cli.json { println!("{text}"); }
+    } else {
+        println!("Vibronic ({:?}) T={:.2} K | E_00={:.6} eV ({:.2} nm) | Peak={:.6} eV ({:.2} nm) | SumRule={:.8}", res.kind, res.temperature_k, res.e00_ev, res.e00_nm, res.peak_energy_ev, res.peak_nm, res.duschinsky.fc_sum_rule_integral);
+        if let (Some(kr), Some(tau_ns)) = (res.radiative_rate_s1, res.radiative_lifetime_ns) { println!("k_r = {kr:.4e} s^-1 | tau_r = {tau_ns:.4} ns"); }
+        if let (Some(k_isc), Some(k_risc)) = (res.isc_rate_s1, res.risc_rate_s1) { println!("k_ISC = {k_isc:.4e} s^-1 | k_RISC = {k_risc:.4e} s^-1"); }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let cli = parse_args()?;
     if cli.out_path.as_deref().is_some_and(|out| Path::new(out) == Path::new(&cli.input_path)) {
@@ -1128,6 +1242,7 @@ fn run() -> Result<(), String> {
     if let Some(n) = cli.threads {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().map_err(|e| e.to_string())?;
     }
+    if cli.task == Task::Vibronic { return run_vibronic(&cli); }
     let t_total_start = Instant::now();
 
     let t0 = Instant::now();
@@ -2692,7 +2807,137 @@ fn run() -> Result<(), String> {
             ir_out = Some(f_res.vibrational_analysis.modes.iter().map(|m| m.ir_intensity_km_mol).collect());
             zpe_out = Some(f_res.thermochemistry.zpve_hartree);
             gibbs_out = Some(f_res.thermochemistry.gibbs_free_energy_hartree);
+            if cli.raman {
+                if !matches!(vib_method, calchem_vib::VibMethod::Rhf | calchem_vib::VibMethod::Rks(_)) {
+                    return Err("--raman currently supports closed-shell RHF/RKS only".into());
+                }
+                let r_step = 0.01_f64; // Bohr along unit-norm Cartesian mode vector
+                let mut raman_modes = Vec::with_capacity(f_res.vibrational_analysis.modes.len());
+                let mut raman_acts = Vec::with_capacity(f_res.vibrational_analysis.modes.len());
+                let mut raman_deps = Vec::with_capacity(f_res.vibrational_analysis.modes.len());
+                let mut raman_gpu_k = 0usize;
+                let mut raman_gpu_fb = 0usize;
+                let r_solv = match (solv, resolved_solvent.as_ref()) {
+                    (Some(model), Some((_, solvent))) => {
+                        let mut s = build_solvation_options(model, solvent.clone(), cli.cav_radii.as_deref());
+                        s.cavity_opts.lebedev_order = calchem_solv::CavityLebedevOrder::N110;
+                        Some(s)
+                    }
+                    _ => None,
+                };
+                for m in &f_res.vibrational_analysis.modes {
+                    let mut mol_p = mol.clone();
+                    let mut mol_m = mol.clone();
+                    for (ai, atom) in mol.atoms.iter().enumerate() {
+                        for q in 0..3 {
+                            let dq = r_step * m.displacements[3 * ai + q];
+                            mol_p.atoms[ai].position_bohr[q] = atom.position_bohr[q] + dq;
+                            mol_m.atoms[ai].position_bohr[q] = atom.position_bohr[q] - dq;
+                        }
+                    }
+                    let ap = calchem_vib::compute_static_polarizability(&mol_p, &cli.basis, vib_method, &opts, grid_level, r_solv.as_ref()).map_err(|e| e.to_string())?;
+                    let am = calchem_vib::compute_static_polarizability(&mol_m, &cli.basis, vib_method, &opts, grid_level, r_solv.as_ref()).map_err(|e| e.to_string())?;
+                    raman_gpu_k += ap.gpu_kernel_invocations + am.gpu_kernel_invocations;
+                    raman_gpu_fb += ap.gpu_fallback_invocations + am.gpu_fallback_invocations;
+                    let inv_denom = 1.0 / (2.0 * r_step * m.reduced_mass_amu.max(1e-12).sqrt());
+                    let mut dalpha_dq = [[0.0f64; 3]; 3];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            dalpha_dq[a][b] = (ap.polarizability.tensor_au[a][b] - am.polarizability.tensor_au[a][b]) * inv_denom;
+                        }
+                    }
+                    let rm = calchem_prop::spectroscopy::raman_activity_from_derivative(m.mode_index, m.frequency_cm, dalpha_dq);
+                    raman_acts.push(rm.activity_ang4_amu);
+                    raman_deps.push(rm.depolarization_ratio);
+                    raman_modes.push(rm);
+                }
+                if let Some(obj) = settings.as_object_mut() {
+                    obj.insert("raman_step_bohr".to_string(), serde_json::json!(r_step));
+                    obj.insert("raman_activities_ang4_amu".to_string(), serde_json::json!(raman_acts));
+                    obj.insert("raman_depolarization_ratios".to_string(), serde_json::json!(raman_deps));
+                    obj.insert("raman_modes".to_string(), serde_json::json!(raman_modes));
+                    obj.insert("raman_gpu_kernel_invocations".to_string(), serde_json::json!(raman_gpu_k));
+                    obj.insert("raman_gpu_fallback_invocations".to_string(), serde_json::json!(raman_gpu_fb));
+                }
+                total_gpu_kernels_override = Some(f_res.gpu_kernel_invocations + raman_gpu_k);
+                total_gpu_fallbacks_override = Some(f_res.gpu_fallback_invocations + raman_gpu_fb);
+            }
         }
+        Task::Polar => {
+            let solv_opts_opt = match (solv, resolved_solvent.as_ref()) {
+                (Some(model), Some((_, solvent))) => {
+                    let mut s = build_solvation_options(model, solvent.clone(), cli.cav_radii.as_deref());
+                    s.cavity_opts.lebedev_order = calchem_solv::CavityLebedevOrder::N110;
+                    Some(s)
+                }
+                _ => None,
+            };
+            let vib_method = match cli.method {
+                Method::Rks => calchem_vib::VibMethod::Rks(xc),
+                Method::Rhf => calchem_vib::VibMethod::Rhf,
+                _ => return Err("--task polar currently supports closed-shell RHF/RKS only".into()),
+            };
+            let p_res = calchem_vib::compute_static_polarizability(&mol, &cli.basis, vib_method, &opts, grid_level, solv_opts_opt.as_ref()).map_err(|e| e.to_string())?;
+            final_energy = p_res.scf_summary.total_energy_hartree;
+            scf = p_res.scf_summary;
+            total_gpu_kernels_override = Some(p_res.gpu_kernel_invocations);
+            total_gpu_fallbacks_override = Some(p_res.gpu_fallback_invocations);
+            let (d_val, g_val, _) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            settings = serde_json::json!({
+                "tensor_au": p_res.polarizability.tensor_au,
+                "isotropic_au": p_res.polarizability.isotropic_au,
+                "isotropic_ang3": p_res.polarizability.isotropic_ang3,
+                "anisotropic_au": p_res.polarizability.anisotropic_au,
+                "cpks_iterations": p_res.cpks_iterations,
+                "max_residual_inf": p_res.max_residual_inf,
+                "gpu_kernel_invocations": p_res.gpu_kernel_invocations,
+                "gpu_fallback_invocations": p_res.gpu_fallback_invocations,
+                "solvation": solv.map(|_| "scrf"),
+                "model": solv,
+                "solvent": resolved_solvent.as_ref().map(|(n, _)| n.as_str()),
+                "cav_radii": resolved_cav_radii,
+            });
+        }
+        Task::Nmr => {
+            let solv_opts_opt = match (solv, resolved_solvent.as_ref()) {
+                (Some(model), Some((_, solvent))) => {
+                    let mut s = build_solvation_options(model, solvent.clone(), cli.cav_radii.as_deref());
+                    s.cavity_opts.lebedev_order = calchem_solv::CavityLebedevOrder::N110;
+                    Some(s)
+                }
+                _ => None,
+            };
+            let vib_method = match cli.method {
+                Method::Rks => calchem_vib::VibMethod::Rks(xc),
+                Method::Rhf => calchem_vib::VibMethod::Rhf,
+                _ => return Err("--task nmr currently supports closed-shell RHF/RKS only".into()),
+            };
+            let n_res = calchem_vib::compute_giao_nmr(&mol, &cli.basis, vib_method, &opts, grid_level, solv_opts_opt.as_ref()).map_err(|e| e.to_string())?;
+            final_energy = n_res.scf_summary.total_energy_hartree;
+            scf = n_res.scf_summary;
+            total_gpu_kernels_override = Some(n_res.gpu_kernel_invocations);
+            total_gpu_fallbacks_override = Some(n_res.gpu_fallback_invocations);
+            let (d_val, g_val, _) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            settings = serde_json::json!({
+                "method": n_res.nmr.method,
+                "basis": n_res.nmr.basis,
+                "gauge_origin": n_res.nmr.gauge_origin,
+                "atoms": n_res.nmr.atoms,
+                "cpks_iterations": n_res.cpks_iterations,
+                "max_residual_inf": n_res.max_residual_inf,
+                "gpu_kernel_invocations": n_res.gpu_kernel_invocations,
+                "gpu_fallback_invocations": n_res.gpu_fallback_invocations,
+                "solvation": solv.map(|_| "scrf"),
+                "model": solv,
+                "solvent": resolved_solvent.as_ref().map(|(n, _)| n.as_str()),
+                "cav_radii": resolved_cav_radii,
+            });
+        }
+        Task::Vibronic => unreachable!("Task::Vibronic handled before molecule load"),
 
     }
     let t_post = t_post0.elapsed();
@@ -2711,6 +2956,9 @@ fn run() -> Result<(), String> {
             Task::TdDft => "TD",
             Task::Freq => "Freq",
             Task::Coupling => "SP",
+            Task::Polar => "Polar",
+            Task::Vibronic => "Vibronic",
+            Task::Nmr => "NMR",
         };
         let spin_prefix = match cli.method {
             Method::Rhf | Method::Rks | Method::Rmp2 => "R",

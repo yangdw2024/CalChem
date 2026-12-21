@@ -4,6 +4,7 @@ pub mod density_fitting;
 pub mod direct_fock;
 pub mod ecp;
 pub mod eri;
+pub mod giao;
 pub mod one_electron;
 pub mod primitive;
 pub mod screening;
@@ -34,6 +35,11 @@ pub use ecp::{
 pub use eri::{
     eri_primitive, eri_primitive_with_omega, eri_shell_quartet, eri_shell_quartet_with_omega,
     EriPairData,
+};
+pub use giao::{
+    compute_angular_momentum_ao, compute_dipole_ao, compute_giao_2e_jk_ao,
+    compute_giao_diamagnetic_ao, compute_giao_hcore_ao, compute_giao_overlap_ao,
+    compute_giao_pso_ao, compute_giao_pso_phase_ao, compute_k_antisym_ao, compute_nabla_ao,
 };
 pub use one_electron::{
     compute_cross_overlap, compute_kinetic, compute_nuclear, compute_overlap,

@@ -16,6 +16,8 @@ pub mod cpks;
 pub mod hessian;
 pub mod masses;
 pub mod modes;
+pub mod nmr;
+pub mod polar;
 pub mod thermo;
 
 pub use hessian::{
@@ -26,6 +28,11 @@ pub use masses::{
     HARTREE_TO_EV, HARTREE_TO_KCAL_MOL, HESSIAN_EVAL_TO_INV_CM, IR_INTENSITY_PREFACTOR_KM_MOL,
 };
 pub use modes::{analyze_vibrations, NormalMode, VibrationalAnalysis};
+pub use nmr::{compute_giao_nmr, compute_giao_nmr_from_wfn, NmrOutput, ALPHA_FS_SQ_PPM};
+pub use polar::{
+    compute_static_polarizability, compute_static_polarizability_from_wfn,
+    StaticPolarizabilityOutput,
+};
 pub use thermo::{compute_thermochemistry, compute_thermochemistry_checked, Thermochemistry};
 
 use calchem_model::{CalcError, Molecule};

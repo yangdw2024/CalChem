@@ -151,6 +151,18 @@ pub struct ExcitedState {
     pub transition_dipole_au: [f64; 3],
     /// Dimensionless dipole-length oscillator strength $f_k = \frac{2}{3} \omega_k |\boldsymbol{\mu}_{0k}|^2$.
     pub oscillator_strength: f64,
+    /// Velocity-gauge electric transition dipole moment $\langle 0 | \nabla | k \rangle$ in atomic units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity_transition_dipole_au: Option<[f64; 3]>,
+    /// Imaginary part of magnetic transition dipole moment $\operatorname{Im}\langle 0 | \hat{\mathbf{m}} | k \rangle$ in atomic units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetic_transition_dipole_au: Option<[f64; 3]>,
+    /// Length-gauge ECD rotatory strength $R_{\text{len}}$ in $10^{-40}\text{ erg}\cdot\text{esu}\cdot\text{cm}/\text{Gauss}$.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotatory_strength_len_cgs: Option<f64>,
+    /// Velocity-gauge ECD rotatory strength $R_{\text{vel}}$ in $10^{-40}\text{ erg}\cdot\text{esu}\cdot\text{cm}/\text{Gauss}$ (origin-invariant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotatory_strength_vel_cgs: Option<f64>,
     /// Dominant canonical MO pair transitions ordered by descending `|weight|`.
     pub dominant_transitions: Vec<OrbitalTransition>,
     /// Full excitation amplitude vector $X_{ia}$ (`n_occ * n_virt`), normalized with $X^T X - Y^T Y = 1$.
@@ -383,6 +395,9 @@ pub(crate) fn canonicalize_mode_phase(mode: &mut EigenMode) {
     }
 }
 
+/// Conversion factor from atomic units of rotatory strength to `10^-40 erg*esu*cm/Gauss`.
+pub const ROTATORY_AU_TO_CGS: f64 = 471.443_607;
+
 /// Builds an [`ExcitedState`] record from a converged [`EigenMode`].
 #[allow(clippy::too_many_arguments)]
 fn build_excited_state(
@@ -395,6 +410,8 @@ fn build_excited_state(
     c_occ: &Matrix2D,
     c_virt_t: &Matrix2D,
     ao_dipoles: &[Matrix2D; 3],
+    ao_nabla: &[Matrix2D; 3],
+    ao_ang: &[Matrix2D; 3],
 ) -> ExcitedState {
     canonicalize_mode_phase(&mut mode);
     let omega_eh = mode.omega;
@@ -408,12 +425,19 @@ fn build_excited_state(
     // Length-gauge electric transition dipole moment (zero by spin orthogonality for triplets):
     // mu_{0k, q} = -sqrt(2) * Tr[ d_q^{AO} * C_occ * (X_k + Y_k) * C_virt^T ]
     let mut tdip = [0.0f64; 3];
+    let mut tdip_vel = [0.0f64; 3];
+    let mut mdip_im = [0.0f64; 3];
+    let mut r_len_cgs = 0.0f64;
+    let mut r_vel_cgs = 0.0f64;
     if !triplet {
         let mut xpy_mat = Matrix2D::zeros(n_occ, n_virt);
+        let mut xmy_mat = Matrix2D::zeros(n_occ, n_virt);
         for idx in 0..(n_occ * n_virt) {
             xpy_mat.data[idx] = mode.x[idx] + mode.y[idx];
+            xmy_mat.data[idx] = mode.x[idx] - mode.y[idx];
         }
         let d_tr = matmul(&matmul(c_occ, &xpy_mat), c_virt_t);
+        let d_tr_minus = matmul(&matmul(c_occ, &xmy_mat), c_virt_t);
         let pref = -std::f64::consts::SQRT_2;
         for q in 0..3 {
             let s: f64 = ao_dipoles[q]
@@ -423,6 +447,27 @@ fn build_excited_state(
                 .map(|(a, b)| a * b)
                 .sum();
             tdip[q] = pref * s;
+            let sn: f64 = ao_nabla[q]
+                .data
+                .iter()
+                .zip(d_tr_minus.data.iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            tdip_vel[q] = std::f64::consts::SQRT_2 * sn;
+            let sl: f64 = ao_ang[q]
+                .data
+                .iter()
+                .zip(d_tr_minus.data.iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            mdip_im[q] = -0.5 * std::f64::consts::SQRT_2 * sl;
+        }
+        let dot_len = tdip[0] * mdip_im[0] + tdip[1] * mdip_im[1] + tdip[2] * mdip_im[2];
+        r_len_cgs = dot_len * ROTATORY_AU_TO_CGS;
+        if omega_eh > 1e-12 {
+            let dot_vel =
+                tdip_vel[0] * mdip_im[0] + tdip_vel[1] * mdip_im[1] + tdip_vel[2] * mdip_im[2];
+            r_vel_cgs = -(dot_vel / omega_eh) * ROTATORY_AU_TO_CGS;
         }
     }
     let dip_sq = tdip[0] * tdip[0] + tdip[1] * tdip[1] + tdip[2] * tdip[2];
@@ -477,6 +522,10 @@ fn build_excited_state(
         wavelength_nm,
         transition_dipole_au: tdip,
         oscillator_strength: osc,
+        velocity_transition_dipole_au: (!triplet).then_some(tdip_vel),
+        magnetic_transition_dipole_au: (!triplet).then_some(mdip_im),
+        rotatory_strength_len_cgs: (!triplet).then_some(r_len_cgs),
+        rotatory_strength_vel_cgs: (!triplet).then_some(r_vel_cgs),
         dominant_transitions: dominant,
         amplitude_x: mode.x,
         amplitude_y: mode.y,
@@ -912,6 +961,8 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
     };
 
     let ao_dipoles = compute_ao_dipole_matrices(basis);
+    let ao_nabla = calchem_int::compute_nabla_ao(basis);
+    let ao_ang = calchem_int::compute_angular_momentum_ao(basis, [0.0, 0.0, 0.0]);
     let nn = n_ao * n_ao;
     let max_batch_chunk = ((256usize << 20) / (nn.saturating_mul(24).max(1))).max(1);
     let profile_td = std::env::var_os("CALCHEM_PROFILE").is_some();
@@ -1374,6 +1425,8 @@ pub fn run_tddft_from_scf_with_grid_and_engines(
                     &c_occ,
                     &c_virt_t,
                     &ao_dipoles,
+                    &ao_nabla,
+                    &ao_ang,
                 )
             })
             .collect();

@@ -1824,3 +1824,225 @@ pub(crate) fn solve_unrestricted_cpks(input: UksCpksInput<'_>) -> Result<UksCpks
         gpu_fallback_invocations,
     })
 }
+
+/// Output of solving a general closed-shell CPKS linear system with zero overlap derivative ($S^{(p)} = 0$),
+/// such as static electric dipole polarizability ($p \in \{E_x, E_y, E_z\}$).
+pub(crate) struct CpksNoOverlapResult {
+    /// Converged response vectors $U^{(p)}_{ia}$ (row-major `n_occ x n_virt`).
+    pub u_vecs: Vec<Vec<f64>>,
+    /// Projected skeleton RHS vectors $Q^{(p)}_{ia} = (C_o^T F^{[p]} C_v)_{ia}$.
+    pub q_rhs: Vec<Vec<f64>>,
+    /// Symmetric response matrix $\chi_{pq} = -4 \sum_{ia} Q^{(p)}_{ia} U^{(q)}_{ia}$ (positive on diagonal for $F^{[p]} = r_p$).
+    pub response_tensor: Vec<Vec<f64>>,
+    pub iterations: usize,
+    pub max_residual_inf: f64,
+    pub gpu_kernel_invocations: usize,
+    pub gpu_fallback_invocations: usize,
+}
+
+/// Solves $A U^{(p)} = -Q^{(p)}$ for an arbitrary small batch of symmetric real AO perturbations
+/// $F^{[p]}$ with $S^{(p)} = 0$ (reusing the SCF 2e/XC/PCM `HessResponseOp` and GPU fast paths).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_closed_shell_cpks_no_overlap(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wf: &ScfWavefunction,
+    scf_opts: &ScfOptions,
+    xc: Option<XcFunctional>,
+    grid: Option<&MolecularGrid>,
+    engines: &ScfReusableEngines,
+    lr_kernel: Option<&LrPcmKernel>,
+    f_skel: &[Matrix2D],
+    tol: f64,
+    max_iter: usize,
+) -> Result<CpksNoOverlapResult, CalcError> {
+    let dim = f_skel.len();
+    let n_ao = basis.n_ao;
+    let n_mo = wf.n_mo;
+    let stride = wf.mo_row_stride().ok_or_else(|| {
+        CalcError::InvalidMolecule("Wavefunction MO coefficient buffer has inconsistent stride".into())
+    })?;
+    let (n_occ, n_beta) = basis.validate_rhf_valence(mol)?;
+    if n_occ != n_beta || n_mo < n_occ {
+        return Err(CalcError::UnsupportedMethod(
+            "Closed-shell CPKS requires balanced valence orbitals and n_mo >= n_occ".into(),
+        ));
+    }
+    let n_virt = n_mo - n_occ;
+    let n_ov = n_occ * n_virt;
+
+    let mut c_occ = vec![0.0f64; n_ao * n_occ];
+    let mut c_virt = vec![0.0f64; n_ao * n_virt];
+    for mu in 0..n_ao {
+        let src_row = &wf.mo_coefficients[mu * stride..(mu + 1) * stride];
+        c_occ[mu * n_occ..(mu + 1) * n_occ].copy_from_slice(&src_row[..n_occ]);
+        if n_virt > 0 {
+            c_virt[mu * n_virt..(mu + 1) * n_virt].copy_from_slice(&src_row[n_occ..n_occ + n_virt]);
+        }
+    }
+    let eps_occ = &wf.mo_energies[..n_occ];
+    let eps_virt = &wf.mo_energies[n_occ..n_mo];
+
+    let q_rhs: Vec<Vec<f64>> = if n_ov > 0 {
+        f_skel
+            .par_iter()
+            .map(|f| {
+                let f_cv = gemm_nn(n_ao, n_virt, n_ao, &f.data, &c_virt);
+                gemm_tn(n_ao, n_occ, n_virt, &c_occ, &f_cv)
+            })
+            .collect()
+    } else {
+        vec![Vec::new(); dim]
+    };
+
+    let p_tot = Matrix2D {
+        rows: n_ao,
+        cols: n_ao,
+        data: wf.density_alpha.clone(),
+    };
+
+    let op = HessResponseOp::build(
+        mol, basis, &p_tot, scf_opts, xc, grid, engines, lr_kernel,
+    )?;
+
+    let mut u_vecs: Vec<Vec<f64>> = vec![vec![0.0f64; n_ov]; dim];
+    let mut iters_used = 0usize;
+    let mut final_max_r_inf = 0.0f64;
+
+    if n_ov > 0 && dim > 0 {
+        let mut delta_eps = vec![0.0f64; n_ov];
+        let mut inv_diag = vec![0.0f64; n_ov];
+        for i in 0..n_occ {
+            let ei = eps_occ[i];
+            let off = i * n_virt;
+            for a in 0..n_virt {
+                let de = eps_virt[a] - ei;
+                delta_eps[off + a] = de;
+                inv_diag[off + a] = if de.abs() < 1e-8 { 0.0 } else { 1.0 / de };
+            }
+        }
+        let inf_norm = |v: &[f64]| -> f64 { v.iter().fold(0.0f64, |m, &x| m.max(x.abs())) };
+
+        let mut r_vecs: Vec<Vec<f64>> = q_rhs
+            .iter()
+            .map(|q| q.iter().map(|&v| -v).collect())
+            .collect();
+        let mut z_vecs: Vec<Vec<f64>> = r_vecs
+            .par_iter()
+            .map(|r| r.iter().zip(&inv_diag).map(|(&rv, &id)| rv * id).collect())
+            .collect();
+        let mut p_vecs = z_vecs.clone();
+        let mut rz_old: Vec<f64> = r_vecs
+            .par_iter()
+            .zip(&z_vecs)
+            .map(|(r, z)| dot_slice(r, z))
+            .collect();
+        let mut r_inf: Vec<f64> = r_vecs.par_iter().map(|r| inf_norm(r)).collect();
+        let mut active: Vec<usize> = (0..dim).filter(|&x| r_inf[x] > tol).collect();
+
+        for iter in 1..=max_iter {
+            if active.is_empty() {
+                break;
+            }
+            iters_used = iter;
+            let d_sym_chunk: Vec<Matrix2D> = active
+                .par_iter()
+                .map(|&col| {
+                    let co_u = gemm_nn(n_ao, n_virt, n_occ, &c_occ, &p_vecs[col]);
+                    let mut asym = gemm_nt(n_ao, n_virt, n_ao, &co_u, &c_virt);
+                    for mu in 0..n_ao {
+                        for nu in (mu + 1)..n_ao {
+                            let s = 0.5 * (asym[mu * n_ao + nu] + asym[nu * n_ao + mu]);
+                            asym[mu * n_ao + nu] = s;
+                            asym[nu * n_ao + mu] = s;
+                        }
+                    }
+                    Matrix2D {
+                        rows: n_ao,
+                        cols: n_ao,
+                        data: asym,
+                    }
+                })
+                .collect();
+
+            let hp_chunk = op.apply_batch(&d_sym_chunk);
+            let ap_all: Vec<Vec<f64>> = active
+                .par_iter()
+                .zip(&hp_chunk)
+                .map(|(&col, hp)| {
+                    let hp_cv = gemm_nn(n_ao, n_virt, n_ao, &hp.data, &c_virt);
+                    let ov = gemm_tn(n_ao, n_occ, n_virt, &c_occ, &hp_cv);
+                    let v = &p_vecs[col];
+                    (0..n_ov)
+                        .map(|idx| delta_eps[idx] * v[idx] + 4.0 * ov[idx])
+                        .collect()
+                })
+                .collect();
+
+            let mut next_active = Vec::with_capacity(active.len());
+            for (&col, ap) in active.iter().zip(&ap_all) {
+                let p_ap = dot_slice(&p_vecs[col], ap);
+                if !p_ap.is_finite() || p_ap.abs() < 1e-30 {
+                    continue;
+                }
+                let alpha = rz_old[col] / p_ap;
+                if !alpha.is_finite() {
+                    continue;
+                }
+                for idx in 0..n_ov {
+                    u_vecs[col][idx] += alpha * p_vecs[col][idx];
+                    r_vecs[col][idx] -= alpha * ap[idx];
+                    z_vecs[col][idx] = inv_diag[idx] * r_vecs[col][idx];
+                }
+                let cur_inf = inf_norm(&r_vecs[col]);
+                r_inf[col] = cur_inf;
+                let rz_new = dot_slice(&r_vecs[col], &z_vecs[col]);
+                let beta = if rz_old[col].abs() > 1e-30 {
+                    rz_new / rz_old[col]
+                } else {
+                    0.0
+                };
+                rz_old[col] = rz_new;
+                for idx in 0..n_ov {
+                    p_vecs[col][idx] = z_vecs[col][idx] + beta * p_vecs[col][idx];
+                }
+                if cur_inf > tol {
+                    next_active.push(col);
+                }
+            }
+            active = next_active;
+        }
+        final_max_r_inf = r_inf.iter().copied().fold(0.0f64, f64::max);
+        let hard_fail_tol = tol.max(1e-6);
+        if !final_max_r_inf.is_finite() || final_max_r_inf > hard_fail_tol {
+            return Err(CalcError::NotConverged {
+                iterations: iters_used,
+                delta_e: final_max_r_inf,
+                rms_d: final_max_r_inf,
+            });
+        }
+    }
+
+    let mut response_tensor = vec![vec![0.0f64; dim]; dim];
+    for p in 0..dim {
+        for q in p..dim {
+            let val_pq = -4.0 * dot_slice(&q_rhs[p], &u_vecs[q]);
+            let val_qp = -4.0 * dot_slice(&q_rhs[q], &u_vecs[p]);
+            let avg = 0.5 * (val_pq + val_qp);
+            response_tensor[p][q] = avg;
+            response_tensor[q][p] = avg;
+        }
+    }
+
+    let (gpu_kernel_invocations, gpu_fallback_invocations) = op.non_engine_telemetry();
+    Ok(CpksNoOverlapResult {
+        u_vecs,
+        q_rhs,
+        response_tensor,
+        iterations: iters_used,
+        max_residual_inf: final_max_r_inf,
+        gpu_kernel_invocations,
+        gpu_fallback_invocations,
+    })
+}
+

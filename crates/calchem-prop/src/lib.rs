@@ -3,6 +3,9 @@ pub mod esp;
 pub mod excited_export;
 pub mod fchk;
 pub mod marching_cubes;
+pub mod nmr;
+pub mod spectroscopy;
+pub mod vibronic;
 
 use std::fmt::Write as _;
 
