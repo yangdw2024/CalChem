@@ -78,6 +78,7 @@ fn extract_mo_block(mo_coeffs: &[f64], stride: usize, n_ao: usize, col_start: us
 
 /// Transforms raw `(n_aux, n_pq)` 3-center integrals by `M = V^{-1/2}` of shape `(n_eff, n_aux)`
 /// to yield `B` of shape `(n_eff, n_pq)` in row-major order.
+#[allow(clippy::too_many_arguments)]
 fn apply_metric_inv_sqrt(
     m_inv_sqrt: &[f64],
     n_eff: usize,
@@ -105,6 +106,7 @@ fn apply_metric_inv_sqrt(
 
 /// Computes `sigma_J[v] = B_ov^T * (B_ov * v)` for a batch of OV vectors.
 /// `b_ov` has shape `(n_eff, n_ov)` and `vecs` has `b_len` vectors of length `n_ov`.
+#[allow(clippy::too_many_arguments)]
 fn contract_ris_j_batch(
     b_ov: &[f64],
     n_eff: usize,
@@ -145,9 +147,10 @@ fn contract_ris_j_batch(
 }
 
 /// Computes `K_A[v]_{ia} = sum_A sum_{j,b} B_oo[A,i,j] * v[j,b] * B_vv[A,a,b]`.
-/// Loops over auxiliary index `A` on the outside and packs all `b_len` Davidson vectors
-/// together so each `B_oo^A` and `B_vv^A` slice is transferred to the GPU once per batch
-/// rather than once per vector (cutting PCIe traffic and cuBLAS launch count by ~`b_len`x).
+/// Packs all `b_len` Davidson vectors together and batches the `B_oo * V_pack` DGEMM across
+/// auxiliary chunks (up to 128 MiB intermediate slab) so GPU transfers/launches drop from
+/// `O(n_eff)` to `O(1)` for typical molecules.
+#[allow(clippy::too_many_arguments)]
 fn contract_ris_ka_batch(
     b_oo: &[f64],
     b_vv: &[f64],
@@ -169,7 +172,6 @@ fn contract_ris_ka_batch(
     let mut out = vec![vec![0.0f64; n_ov]; b_len];
 
     // Pack all trial vectors into V_pack[i, k, b] of shape (n_occ, b_len * n_vir)
-    // so B_oo^A * V_pack produces (n_occ, b_len * n_vir) in a single DGEMM per A.
     let bv = b_len * n_vir;
     let mut v_pack = vec![0.0f64; n_occ * bv];
     for (k, v) in vecs.iter().enumerate() {
@@ -180,52 +182,74 @@ fn contract_ris_ka_batch(
         }
     }
 
-    let mut tmp_pack = vec![0.0f64; n_occ * bv];
+    const MAX_SLAB_BYTES: usize = 128usize << 20;
+    let bytes_per_a = (n_occ * bv)
+        .saturating_mul(std::mem::size_of::<f64>())
+        .max(1);
+    let a_chunk = (MAX_SLAB_BYTES / bytes_per_a).max(1).min(n_eff);
+
+    let mut tmp_all = vec![0.0f64; a_chunk * n_occ * bv];
     let mut tmp_reord = vec![0.0f64; (b_len * n_occ) * n_vir];
     let mut contrib_reord = vec![0.0f64; (b_len * n_occ) * n_vir];
 
-    for a in 0..n_eff {
-        let boo = &b_oo[a * oo_sz..(a + 1) * oo_sz];
-        let bvv = &b_vv[a * vv_sz..(a + 1) * vv_sz];
-        // (n_occ, n_occ) * (n_occ, b_len * n_vir) -> (n_occ, b_len * n_vir)
+    let mut a0 = 0usize;
+    while a0 < n_eff {
+        let len_a = a_chunk.min(n_eff - a0);
+        let boo_blk = &b_oo[a0 * oo_sz..(a0 + len_a) * oo_sz];
+        let tmp_blk = &mut tmp_all[..len_a * n_occ * bv];
+        // One batched DGEMM: (len_a * n_occ, n_occ) * (n_occ, b_len * n_vir)
         matmul_nn_maybe_gpu(
-            n_occ, bv, n_occ, boo, &v_pack, &mut tmp_pack, use_gpu, gpu_k, gpu_fb,
-        )?;
-        // Reorder (n_occ, b_len, n_vir) -> (b_len * n_occ, n_vir) for a single B_vv^A multiply
-        for k in 0..b_len {
-            for i in 0..n_occ {
-                let src_off = i * bv + k * n_vir;
-                let dst_off = (k * n_occ + i) * n_vir;
-                tmp_reord[dst_off..dst_off + n_vir]
-                    .copy_from_slice(&tmp_pack[src_off..src_off + n_vir]);
-            }
-        }
-        // (b_len * n_occ, n_vir) * (n_vir, n_vir)^T -> (b_len * n_occ, n_vir)
-        matmul_nt_maybe_gpu(
-            b_len * n_occ,
-            n_vir,
-            n_vir,
-            &tmp_reord,
-            bvv,
-            &mut contrib_reord,
+            len_a * n_occ,
+            bv,
+            n_occ,
+            boo_blk,
+            &v_pack,
+            tmp_blk,
             use_gpu,
             gpu_k,
             gpu_fb,
         )?;
-        for k in 0..b_len {
-            let dst = &mut out[k];
-            let src = &contrib_reord[k * n_ov..(k + 1) * n_ov];
-            for idx in 0..n_ov {
-                dst[idx] += src[idx];
+        for la in 0..len_a {
+            let a = a0 + la;
+            let bvv = &b_vv[a * vv_sz..(a + 1) * vv_sz];
+            let tmp_pack = &tmp_blk[la * n_occ * bv..(la + 1) * n_occ * bv];
+            // Reorder (n_occ, b_len, n_vir) -> (b_len * n_occ, n_vir) for a single B_vv^A multiply
+            for k in 0..b_len {
+                for i in 0..n_occ {
+                    let src_off = i * bv + k * n_vir;
+                    let dst_off = (k * n_occ + i) * n_vir;
+                    tmp_reord[dst_off..dst_off + n_vir]
+                        .copy_from_slice(&tmp_pack[src_off..src_off + n_vir]);
+                }
+            }
+            matmul_nt_maybe_gpu(
+                b_len * n_occ,
+                n_vir,
+                n_vir,
+                &tmp_reord,
+                bvv,
+                &mut contrib_reord,
+                use_gpu,
+                gpu_k,
+                gpu_fb,
+            )?;
+            for k in 0..b_len {
+                let dst = &mut out[k];
+                let src = &contrib_reord[k * n_ov..(k + 1) * n_ov];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d += s;
+                }
             }
         }
+        a0 += len_a;
     }
     Ok(out)
 }
 
 /// Computes `K_B[v]_{ia} = sum_A sum_{j,b} B_ov[A,i,b] * v[j,b] * B_ov[A,j,a]`.
-/// Loops over auxiliary index `A` on the outside and packs all `b_len` Davidson vectors
-/// together so each `B_ov^A` slice is transferred to the GPU once per batch.
+/// Packs all `b_len` Davidson vectors together and batches `B_ov * V_stack^T` directly across
+/// auxiliary chunks (up to 128 MiB intermediate slab) since `B_ov` is already contiguous `(n_eff * n_occ, n_vir)`.
+#[allow(clippy::too_many_arguments)]
 fn contract_ris_kb_batch(
     b_ov: &[f64],
     n_eff: usize,
@@ -241,59 +265,75 @@ fn contract_ris_kb_batch(
         return Ok(Vec::new());
     }
     let n_ov = n_occ * n_vir;
+    let bo = b_len * n_occ;
     let mut out = vec![vec![0.0f64; n_ov]; b_len];
 
     // Stack all trial vectors into V_stack of shape (b_len * n_occ, n_vir)
-    let mut v_stack = vec![0.0f64; (b_len * n_occ) * n_vir];
+    let mut v_stack = vec![0.0f64; bo * n_vir];
     for (k, v) in vecs.iter().enumerate() {
         v_stack[k * n_ov..(k + 1) * n_ov].copy_from_slice(v);
     }
-    let mut m_all = vec![0.0f64; n_occ * (b_len * n_occ)];
-    let mut m_reord = vec![0.0f64; (b_len * n_occ) * n_occ];
-    let mut contrib = vec![0.0f64; (b_len * n_occ) * n_vir];
 
-    for a in 0..n_eff {
-        let bov = &b_ov[a * n_ov..(a + 1) * n_ov];
-        // M_all = B_ov^A * V_stack^T -> (n_occ, b_len * n_occ)
+    const MAX_SLAB_BYTES: usize = 128usize << 20;
+    let bytes_per_a = (n_occ * bo)
+        .saturating_mul(std::mem::size_of::<f64>())
+        .max(1);
+    let a_chunk = (MAX_SLAB_BYTES / bytes_per_a).max(1).min(n_eff);
+
+    let mut m_all = vec![0.0f64; a_chunk * n_occ * bo];
+    let mut m_reord = vec![0.0f64; bo * n_occ];
+    let mut contrib = vec![0.0f64; bo * n_vir];
+
+    let mut a0 = 0usize;
+    while a0 < n_eff {
+        let len_a = a_chunk.min(n_eff - a0);
+        let bov_blk = &b_ov[a0 * n_ov..(a0 + len_a) * n_ov];
+        let m_blk = &mut m_all[..len_a * n_occ * bo];
+        // One batched DGEMM: (len_a * n_occ, n_vir) * (b_len * n_occ, n_vir)^T
         matmul_nt_maybe_gpu(
-            n_occ,
-            b_len * n_occ,
+            len_a * n_occ,
+            bo,
             n_vir,
-            bov,
+            bov_blk,
             &v_stack,
-            &mut m_all,
+            m_blk,
             use_gpu,
             gpu_k,
             gpu_fb,
         )?;
-        // Reorder (n_occ, b_len, n_occ) -> (b_len * n_occ, n_occ)
-        for k in 0..b_len {
-            for i in 0..n_occ {
-                let src_off = i * (b_len * n_occ) + k * n_occ;
-                let dst_off = (k * n_occ + i) * n_occ;
-                m_reord[dst_off..dst_off + n_occ]
-                    .copy_from_slice(&m_all[src_off..src_off + n_occ]);
+        for la in 0..len_a {
+            let a = a0 + la;
+            let bov = &b_ov[a * n_ov..(a + 1) * n_ov];
+            let m_slice = &m_blk[la * n_occ * bo..(la + 1) * n_occ * bo];
+            // Reorder (n_occ, b_len, n_occ) -> (b_len * n_occ, n_occ)
+            for k in 0..b_len {
+                for i in 0..n_occ {
+                    let src_off = i * bo + k * n_occ;
+                    let dst_off = (k * n_occ + i) * n_occ;
+                    m_reord[dst_off..dst_off + n_occ]
+                        .copy_from_slice(&m_slice[src_off..src_off + n_occ]);
+                }
+            }
+            matmul_nn_maybe_gpu(
+                bo,
+                n_vir,
+                n_occ,
+                &m_reord,
+                bov,
+                &mut contrib,
+                use_gpu,
+                gpu_k,
+                gpu_fb,
+            )?;
+            for k in 0..b_len {
+                let dst = &mut out[k];
+                let src = &contrib[k * n_ov..(k + 1) * n_ov];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d += s;
+                }
             }
         }
-        // contrib = M_reord * B_ov^A -> (b_len * n_occ, n_vir)
-        matmul_nn_maybe_gpu(
-            b_len * n_occ,
-            n_vir,
-            n_occ,
-            &m_reord,
-            bov,
-            &mut contrib,
-            use_gpu,
-            gpu_k,
-            gpu_fb,
-        )?;
-        for k in 0..b_len {
-            let dst = &mut out[k];
-            let src = &contrib[k * n_ov..(k + 1) * n_ov];
-            for idx in 0..n_ov {
-                dst[idx] += src[idx];
-            }
-        }
+        a0 += len_a;
     }
     Ok(out)
 }
@@ -333,12 +373,15 @@ fn build_excited_state_list(
         let mut dip = [0.0f64; 3];
         if multiplicity == 1 {
             let sqrt2 = std::f64::consts::SQRT_2;
-            for q in 0..3 {
-                let mut acc = 0.0;
-                for idx in 0..(n_occ * n_virt) {
-                    acc += (mode.x[idx] + mode.y[idx]) * mo_dip[q][idx];
-                }
-                dip[q] = sqrt2 * acc;
+            for (q, dip_q) in dip.iter_mut().enumerate() {
+                let acc: f64 = mode
+                    .x
+                    .iter()
+                    .zip(mode.y.iter())
+                    .zip(mo_dip[q].iter())
+                    .map(|((&x, &y), &m)| (x + y) * m)
+                    .sum();
+                *dip_q = sqrt2 * acc;
             }
         }
         let d2 = dip[0] * dip[0] + dip[1] * dip[1] + dip[2] * dip[2];

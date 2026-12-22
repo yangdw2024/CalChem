@@ -283,49 +283,141 @@ fn compute_m11_oo_offdiag(
     }
     let stride_i = n_vir * n_aux_eff;
     let vv_size = n_vir * n_vir;
-    // Invert the loop to put `k` on the outside and batch all `(i, a)` rows in ONE
-    // GPU DGEMM per `k` (`O(n_act)` launches instead of `O(n_act^3)`), capping slice
-    // memory by chunking `i` when needed so `O(N^4)` is never allocated.
-    let mut k_slice = vec![0.0f64; n_act * vv_size];
-    for k in 0..n_act {
-        let bk = &b_ov[k * stride_i..(k + 1) * stride_i];
-        // (n_act * n_vir, n_aux_eff) * (n_vir, n_aux_eff)^T -> (n_act * n_vir, n_vir)
-        matmul_nt_maybe_gpu(
-            n_act * n_vir,
-            n_vir,
-            n_aux_eff,
-            b_ov,
-            bk,
-            &mut k_slice,
-            use_gpu,
-            gpu_k,
-            gpu_fb,
-        )?;
-        for i in 0..n_act {
-            let k_ik = &k_slice[i * vv_size..(i + 1) * vv_size];
-            let e_ik = eps_occ[i] + eps_occ[k];
-            for j in (i + 1)..n_act {
-                let k_jk = &k_slice[j * vv_size..(j + 1) * vv_size];
-                let e_jk = eps_occ[j] + eps_occ[k];
-                let mut acc = 0.0f64;
-                for a in 0..n_vir {
-                    let row = a * n_vir;
-                    let ea = eps_vir[a];
-                    for b in 0..n_vir {
-                        let eab = ea + eps_vir[b];
-                        let d_ik = eab - e_ik;
-                        let d_jk = eab - e_jk;
-                        let iakb = k_ik[row + b];
-                        let ibka = k_ik[b * n_vir + a];
-                        let jakb = k_jk[row + b];
-                        let jbka = k_jk[b * n_vir + a];
-                        let t_ik = ((c_os + c_ss) * iakb - c_ss * ibka) / d_ik;
-                        let t_jk = ((c_os + c_ss) * jakb - c_ss * jbka) / d_jk;
-                        acc += 0.5 * (t_ik * jakb + t_jk * iakb);
+    // Invert the loop to put `k` on the outside and batch `(i, a)` rows in GPU DGEMMs
+    // per `k` (`O(n_act)` launches instead of `O(n_act^3)`), chunking over `i` (and `j`)
+    // under a 64 MiB per-slab cap so large `n_act`/`n_vir` systems never OOM.
+    const SLAB_BUDGET_BYTES: usize = 64usize << 20;
+    let bytes_per_i = vv_size.saturating_mul(std::mem::size_of::<f64>()).max(1);
+    let i_chunk = (SLAB_BUDGET_BYTES / bytes_per_i).max(1).min(n_act);
+
+    let accumulate_pair = |k_ik: &[f64],
+                           k_jk: &[f64],
+                           e_ik: f64,
+                           e_jk: f64,
+                           n_vir: usize,
+                           eps_vir: &[f64],
+                           c_os: f64,
+                           c_ss: f64|
+     -> f64 {
+        let mut acc = 0.0f64;
+        for a in 0..n_vir {
+            let row = a * n_vir;
+            let ea = eps_vir[a];
+            for b in 0..n_vir {
+                let eab = ea + eps_vir[b];
+                let d_ik = eab - e_ik;
+                let d_jk = eab - e_jk;
+                let iakb = k_ik[row + b];
+                let ibka = k_ik[b * n_vir + a];
+                let jakb = k_jk[row + b];
+                let jbka = k_jk[b * n_vir + a];
+                let t_ik = ((c_os + c_ss) * iakb - c_ss * ibka) / d_ik;
+                let t_jk = ((c_os + c_ss) * jakb - c_ss * jbka) / d_jk;
+                acc += 0.5 * (t_ik * jakb + t_jk * iakb);
+            }
+        }
+        acc
+    };
+
+    if i_chunk >= n_act {
+        // Fast path: entire `n_act * n_vir^2` slab fits within budget (1 DGEMM per `k`).
+        let mut k_slice = vec![0.0f64; n_act * vv_size];
+        for k in 0..n_act {
+            let bk = &b_ov[k * stride_i..(k + 1) * stride_i];
+            matmul_nt_maybe_gpu(
+                n_act * n_vir,
+                n_vir,
+                n_aux_eff,
+                b_ov,
+                bk,
+                &mut k_slice,
+                use_gpu,
+                gpu_k,
+                gpu_fb,
+            )?;
+            for i in 0..n_act {
+                let k_ik = &k_slice[i * vv_size..(i + 1) * vv_size];
+                let e_ik = eps_occ[i] + eps_occ[k];
+                for j in (i + 1)..n_act {
+                    let k_jk = &k_slice[j * vv_size..(j + 1) * vv_size];
+                    let e_jk = eps_occ[j] + eps_occ[k];
+                    let acc = accumulate_pair(k_ik, k_jk, e_ik, e_jk, n_vir, eps_vir, c_os, c_ss);
+                    m11_oo[i * n_act + j] += acc;
+                    m11_oo[j * n_act + i] += acc;
+                }
+            }
+        }
+    } else {
+        // Chunked path: cap both `k_slice_i` and `k_slice_j` to `i_chunk * vv_size` elements.
+        let mut k_slice_i = vec![0.0f64; i_chunk * vv_size];
+        let mut k_slice_j = vec![0.0f64; i_chunk * vv_size];
+        for k in 0..n_act {
+            let bk = &b_ov[k * stride_i..(k + 1) * stride_i];
+            let mut i0 = 0usize;
+            while i0 < n_act {
+                let len_i = i_chunk.min(n_act - i0);
+                let bi_blk = &b_ov[i0 * stride_i..(i0 + len_i) * stride_i];
+                let ki_buf = &mut k_slice_i[..len_i * vv_size];
+                matmul_nt_maybe_gpu(
+                    len_i * n_vir,
+                    n_vir,
+                    n_aux_eff,
+                    bi_blk,
+                    bk,
+                    ki_buf,
+                    use_gpu,
+                    gpu_k,
+                    gpu_fb,
+                )?;
+                // Intra-block pairs (i < j inside [i0, i0 + len_i))
+                for li in 0..len_i {
+                    let i = i0 + li;
+                    let k_ik = &ki_buf[li * vv_size..(li + 1) * vv_size];
+                    let e_ik = eps_occ[i] + eps_occ[k];
+                    for lj in (li + 1)..len_i {
+                        let j = i0 + lj;
+                        let k_jk = &ki_buf[lj * vv_size..(lj + 1) * vv_size];
+                        let e_jk = eps_occ[j] + eps_occ[k];
+                        let acc =
+                            accumulate_pair(k_ik, k_jk, e_ik, e_jk, n_vir, eps_vir, c_os, c_ss);
+                        m11_oo[i * n_act + j] += acc;
+                        m11_oo[j * n_act + i] += acc;
                     }
                 }
-                m11_oo[i * n_act + j] += acc;
-                m11_oo[j * n_act + i] += acc;
+                // Cross-block pairs (i in [i0, i0 + len_i), j in [j0, j0 + len_j))
+                let mut j0 = i0 + len_i;
+                while j0 < n_act {
+                    let len_j = i_chunk.min(n_act - j0);
+                    let bj_blk = &b_ov[j0 * stride_i..(j0 + len_j) * stride_i];
+                    let kj_buf = &mut k_slice_j[..len_j * vv_size];
+                    matmul_nt_maybe_gpu(
+                        len_j * n_vir,
+                        n_vir,
+                        n_aux_eff,
+                        bj_blk,
+                        bk,
+                        kj_buf,
+                        use_gpu,
+                        gpu_k,
+                        gpu_fb,
+                    )?;
+                    for li in 0..len_i {
+                        let i = i0 + li;
+                        let k_ik = &ki_buf[li * vv_size..(li + 1) * vv_size];
+                        let e_ik = eps_occ[i] + eps_occ[k];
+                        for lj in 0..len_j {
+                            let j = j0 + lj;
+                            let k_jk = &kj_buf[lj * vv_size..(lj + 1) * vv_size];
+                            let e_jk = eps_occ[j] + eps_occ[k];
+                            let acc =
+                                accumulate_pair(k_ik, k_jk, e_ik, e_jk, n_vir, eps_vir, c_os, c_ss);
+                            m11_oo[i * n_act + j] += acc;
+                            m11_oo[j * n_act + i] += acc;
+                        }
+                    }
+                    j0 += len_j;
+                }
+                i0 += len_i;
             }
         }
     }
@@ -735,6 +827,10 @@ pub fn run_ri_adc2_from_scf(
         };
 
         // Helper: apply M_eff(omega) to a single singles vector
+        // Note: M_11^(2,C) is deferred to M4 pending validation against a canonical
+        // ADC(2) reference (PySCF/Turbomole/Q-Chem) rather than ORCA CIS(D);
+        // an experimental matrix-free M_11^(2,C) = -0.5*(T*V_cis + V_cis*T) shifted
+        // C4H4S/Pyrrole T1 by +0.87..+0.90 eV and added ~80x per-root cost.
         let apply_meff = |omega: f64, v: &[f64]| -> Result<(Vec<f64>, f64), CalcError> {
             let cis_s = apply_cis_singles(
                 &b_oo, &b_ov, &b_vv, n_act, n_vir, n_aux_eff, &diag, v, triplet, use_gpu, &gpu_k,
@@ -835,10 +931,10 @@ pub fn run_ri_adc2_from_scf(
                     let mut best_ov = -1.0f64;
                     for j in 0..m {
                         let mut cand = vec![0.0f64; n_ov];
-                        for p in 0..m {
+                        for (p, v_p) in v_sub.iter().enumerate() {
                             let c = evecs.data[p * m + j];
-                            for idx in 0..n_ov {
-                                cand[idx] += c * v_sub[p][idx];
+                            for (dst, &val) in cand.iter_mut().zip(v_p.iter()) {
+                                *dst += c * val;
                             }
                         }
                         let ov: f64 = cand
