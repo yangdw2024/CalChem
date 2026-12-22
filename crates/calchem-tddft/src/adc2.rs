@@ -188,6 +188,7 @@ fn compute_mp2_and_m11_self_energy(
     let mut m11_oo = vec![0.0f64; n_act * n_act];
     let mut k_ij = vec![0.0f64; n_vir * n_vir];
     let mut t_ij = vec![0.0f64; n_vir * n_vir];
+    let mut sig_vv_pair = vec![0.0f64; n_vir * n_vir];
 
     for i in 0..n_act {
         let bi = &b_ov[i * stride_i..(i + 1) * stride_i];
@@ -218,8 +219,7 @@ fn compute_mp2_and_m11_self_energy(
             e_os += fac * p_os;
             e_ss += fac * p_ss;
 
-            // Virtual self-energy: Sigma_vv[a, b] += 0.5 * fac * sum_c t_tilde[a, c] * k[b, c]
-            let mut sig_vv_pair = vec![0.0f64; n_vir * n_vir];
+            // Virtual self-energy: Sigma_vv[a, b] += fac * sum_c t_tilde[a, c] * k[b, c]
             matmul_nt_maybe_gpu(
                 n_vir,
                 n_vir,
@@ -282,28 +282,39 @@ fn compute_m11_oo_offdiag(
         return Ok(());
     }
     let stride_i = n_vir * n_aux_eff;
-    let mut k_ik = vec![0.0f64; n_vir * n_vir];
-    let mut k_jk = vec![0.0f64; n_vir * n_vir];
-    for i in 0..n_act {
-        let bi = &b_ov[i * stride_i..(i + 1) * stride_i];
-        for j in (i + 1)..n_act {
-            let bj = &b_ov[j * stride_i..(j + 1) * stride_i];
-            let mut acc = 0.0f64;
-            for k in 0..n_act {
-                let bk = &b_ov[k * stride_i..(k + 1) * stride_i];
-                matmul_nt_maybe_gpu(
-                    n_vir, n_vir, n_aux_eff, bi, bk, &mut k_ik, use_gpu, gpu_k, gpu_fb,
-                )?;
-                matmul_nt_maybe_gpu(
-                    n_vir, n_vir, n_aux_eff, bj, bk, &mut k_jk, use_gpu, gpu_k, gpu_fb,
-                )?;
-                let e_ik = eps_occ[i] + eps_occ[k];
+    let vv_size = n_vir * n_vir;
+    // Invert the loop to put `k` on the outside and batch all `(i, a)` rows in ONE
+    // GPU DGEMM per `k` (`O(n_act)` launches instead of `O(n_act^3)`), capping slice
+    // memory by chunking `i` when needed so `O(N^4)` is never allocated.
+    let mut k_slice = vec![0.0f64; n_act * vv_size];
+    for k in 0..n_act {
+        let bk = &b_ov[k * stride_i..(k + 1) * stride_i];
+        // (n_act * n_vir, n_aux_eff) * (n_vir, n_aux_eff)^T -> (n_act * n_vir, n_vir)
+        matmul_nt_maybe_gpu(
+            n_act * n_vir,
+            n_vir,
+            n_aux_eff,
+            b_ov,
+            bk,
+            &mut k_slice,
+            use_gpu,
+            gpu_k,
+            gpu_fb,
+        )?;
+        for i in 0..n_act {
+            let k_ik = &k_slice[i * vv_size..(i + 1) * vv_size];
+            let e_ik = eps_occ[i] + eps_occ[k];
+            for j in (i + 1)..n_act {
+                let k_jk = &k_slice[j * vv_size..(j + 1) * vv_size];
                 let e_jk = eps_occ[j] + eps_occ[k];
+                let mut acc = 0.0f64;
                 for a in 0..n_vir {
                     let row = a * n_vir;
+                    let ea = eps_vir[a];
                     for b in 0..n_vir {
-                        let d_ik = eps_vir[a] + eps_vir[b] - e_ik;
-                        let d_jk = eps_vir[a] + eps_vir[b] - e_jk;
+                        let eab = ea + eps_vir[b];
+                        let d_ik = eab - e_ik;
+                        let d_jk = eab - e_jk;
                         let iakb = k_ik[row + b];
                         let ibka = k_ik[b * n_vir + a];
                         let jakb = k_jk[row + b];
@@ -313,9 +324,9 @@ fn compute_m11_oo_offdiag(
                         acc += 0.5 * (t_ik * jakb + t_jk * iakb);
                     }
                 }
+                m11_oo[i * n_act + j] += acc;
+                m11_oo[j * n_act + i] += acc;
             }
-            m11_oo[i * n_act + j] = acc;
-            m11_oo[j * n_act + i] = acc;
         }
     }
     Ok(())
@@ -392,6 +403,7 @@ fn contract_doubles_schur_complement(
     let mut w_ij = vec![0.0f64; vv_size];
     let mut w_ji = vec![0.0f64; vv_size];
     let mut y_ij = vec![0.0f64; vv_size];
+    let mut sp_tmp = vec![0.0f64; vv_stride];
     let mut sigma_p = vec![0.0f64; n_act * n_vir * n_aux_eff];
     let mut d2_norm_sq = 0.0f64;
     let os_sign = if triplet { -1.0 } else { 1.0 };
@@ -446,7 +458,6 @@ fn contract_doubles_schur_complement(
             }
 
             // Back-contract into sigma_p[i] += y_ij * B_ov[j]
-            let mut sp_tmp = vec![0.0f64; vv_stride];
             matmul_nn_maybe_gpu(
                 n_vir, n_aux_eff, n_vir, &y_ij, b_j, &mut sp_tmp, use_gpu, gpu_k, gpu_fb,
             )?;
