@@ -458,37 +458,58 @@ fn contract_doubles_schur_complement(
     //   Term 2: sum_k R_1[k, a] * B_oo[k, i, Q] = G_i[a, Q]  -> then (Term 2)_{ij}(a, b) = G_i[a, Q] * B_ov[j, b, Q]^T
     // OH! That combines Term 1 and Term 2 into ONE SINGLE half-transformed tensor `P_i[a, Q] = F_i[a, Q] - G_i[a, Q]`!
     // Then `W_{ij}(a, b) = P_i * B_ov[j]^T` (ONE single cuBLAS DGEMM per occupied pair `(i, j)`!)
+    // BLAS-3 batched construction of `p_ov_q[i, a, Q] = F_i[a, Q] - G_i[a, Q]`:
+    //   Term 1: for each `a`, F[:, a, :] = R_1 (n_act x n_vir) * B_vv[a] (n_vir x n_aux_eff)
+    //   Term 2: for each `i`, G[i, :, :] = R_1^T (n_vir x n_act) * B_oo[:, i, :] (n_act x n_aux_eff)
     let mut p_ov_q = vec![0.0f64; n_act * n_vir * n_aux_eff];
-    let mut f_tmp = vec![0.0f64; n_aux_eff];
-    for i in 0..n_act {
-        let r_i = &r1[i * n_vir..(i + 1) * n_vir];
-        for a in 0..n_vir {
-            let b_a = &b_vv[a * vv_stride..(a + 1) * vv_stride];
-            // f_tmp = sum_c R_1[i, c] * B_vv[a, c, Q]
-            f_tmp.fill(0.0);
-            for c in 0..n_vir {
-                let rc = r_i[c];
-                if rc.abs() < 1e-14 {
-                    continue;
-                }
-                let row = &b_a[c * n_aux_eff..(c + 1) * n_aux_eff];
-                for q in 0..n_aux_eff {
-                    f_tmp[q] += rc * row[q];
-                }
-            }
-            // subtract sum_k R_1[k, a] * B_oo[k, i, Q]
-            for k in 0..n_act {
-                let rka = r1[k * n_vir + a];
-                if rka.abs() < 1e-14 {
-                    continue;
-                }
-                let row = &b_oo[k * oo_stride + i * n_aux_eff..k * oo_stride + (i + 1) * n_aux_eff];
-                for q in 0..n_aux_eff {
-                    f_tmp[q] -= rka * row[q];
-                }
-            }
+    let mut f_tmp = vec![0.0f64; n_act * n_aux_eff];
+    for a in 0..n_vir {
+        let b_a = &b_vv[a * vv_stride..(a + 1) * vv_stride];
+        matmul_nn_maybe_gpu(
+            n_act,
+            n_aux_eff,
+            n_vir,
+            r1,
+            b_a,
+            &mut f_tmp,
+            use_gpu,
+            gpu_k,
+            gpu_fb,
+        )?;
+        for i in 0..n_act {
+            let src = &f_tmp[i * n_aux_eff..(i + 1) * n_aux_eff];
             let dst = &mut p_ov_q[i * vv_stride + a * n_aux_eff..i * vv_stride + (a + 1) * n_aux_eff];
-            dst.copy_from_slice(&f_tmp);
+            dst.copy_from_slice(src);
+        }
+    }
+
+    let mut r1_t = vec![0.0f64; n_vir * n_act];
+    for i in 0..n_act {
+        for a in 0..n_vir {
+            r1_t[a * n_act + i] = r1[i * n_vir + a];
+        }
+    }
+    let mut b_oo_i = vec![0.0f64; n_act * n_aux_eff];
+    let mut g_tmp = vec![0.0f64; n_vir * n_aux_eff];
+    for i in 0..n_act {
+        for k in 0..n_act {
+            let src = &b_oo[k * oo_stride + i * n_aux_eff..k * oo_stride + (i + 1) * n_aux_eff];
+            b_oo_i[k * n_aux_eff..(k + 1) * n_aux_eff].copy_from_slice(src);
+        }
+        matmul_nn_maybe_gpu(
+            n_vir,
+            n_aux_eff,
+            n_act,
+            &r1_t,
+            &b_oo_i,
+            &mut g_tmp,
+            use_gpu,
+            gpu_k,
+            gpu_fb,
+        )?;
+        let dst = &mut p_ov_q[i * vv_stride..(i + 1) * vv_stride];
+        for idx in 0..vv_stride {
+            dst[idx] -= g_tmp[idx];
         }
     }
 
@@ -600,30 +621,52 @@ fn contract_doubles_schur_complement(
         i0 += len_i;
     }
 
-    // Back-contract sigma_p[i, a, Q] -> sigma_1[i, c] = sum_{a,Q} sigma_p[i,a,Q]*B_vv[a,c,Q]
-    //                                  - sigma_1[k, a] = sum_{i,Q} sigma_p[i,a,Q]*B_oo[k,i,Q]
+    // BLAS-3 back-contract sigma_p[i, a, Q]:
+    //   Term 1: for each `a`, sigma1 += sp_a (n_act x n_aux_eff) * B_vv[a]^T (n_aux_eff x n_vir)
+    //   Term 2: for each `i`, sigma1 -= B_oo[:, i, :] (n_act x n_aux_eff) * sigma_p[i]^T (n_aux_eff x n_vir)
     let mut sigma1 = vec![0.0f64; n_ov];
+    let mut sp_a = vec![0.0f64; n_act * n_aux_eff];
+    let mut s1_tmp = vec![0.0f64; n_ov];
+    for a in 0..n_vir {
+        for i in 0..n_act {
+            let src = &sigma_p[i * vv_stride + a * n_aux_eff..i * vv_stride + (a + 1) * n_aux_eff];
+            sp_a[i * n_aux_eff..(i + 1) * n_aux_eff].copy_from_slice(src);
+        }
+        let b_a = &b_vv[a * vv_stride..(a + 1) * vv_stride];
+        matmul_nt_maybe_gpu(
+            n_act,
+            n_vir,
+            n_aux_eff,
+            &sp_a,
+            b_a,
+            &mut s1_tmp,
+            use_gpu,
+            gpu_k,
+            gpu_fb,
+        )?;
+        for idx in 0..n_ov {
+            sigma1[idx] += s1_tmp[idx];
+        }
+    }
     for i in 0..n_act {
+        for k in 0..n_act {
+            let src = &b_oo[k * oo_stride + i * n_aux_eff..k * oo_stride + (i + 1) * n_aux_eff];
+            b_oo_i[k * n_aux_eff..(k + 1) * n_aux_eff].copy_from_slice(src);
+        }
         let sp_i = &sigma_p[i * vv_stride..(i + 1) * vv_stride];
-        for a in 0..n_vir {
-            let sp_ia = &sp_i[a * n_aux_eff..(a + 1) * n_aux_eff];
-            let b_a = &b_vv[a * vv_stride..(a + 1) * vv_stride];
-            for c in 0..n_vir {
-                let row = &b_a[c * n_aux_eff..(c + 1) * n_aux_eff];
-                let mut acc = 0.0;
-                for q in 0..n_aux_eff {
-                    acc += sp_ia[q] * row[q];
-                }
-                sigma1[i * n_vir + c] += acc;
-            }
-            for k in 0..n_act {
-                let row = &b_oo[k * oo_stride + i * n_aux_eff..k * oo_stride + (i + 1) * n_aux_eff];
-                let mut acc = 0.0;
-                for q in 0..n_aux_eff {
-                    acc += sp_ia[q] * row[q];
-                }
-                sigma1[k * n_vir + a] -= acc;
-            }
+        matmul_nt_maybe_gpu(
+            n_act,
+            n_vir,
+            n_aux_eff,
+            &b_oo_i,
+            sp_i,
+            &mut s1_tmp,
+            use_gpu,
+            gpu_k,
+            gpu_fb,
+        )?;
+        for idx in 0..n_ov {
+            sigma1[idx] -= s1_tmp[idx];
         }
     }
 
@@ -680,41 +723,49 @@ fn apply_cis_singles(
     }
 
     // Exchange: -sum_{j,b} (ij|ab) v[j,b] = -sum_Q sum_j B_oo[i,j,Q] (sum_b v[j,b] B_vv[a,b,Q])
-    // Group per aux shell Q via matmul or direct accumulation
-    let mut v_b = vec![0.0f64; n_aux_eff];
+    // BLAS-3 batched over `a` (build t_ia_q) then `j` (back-contract into out).
     let mut t_ia_q = vec![0.0f64; n_act * n_vir * n_aux_eff];
-    for j in 0..n_act {
-        let v_j = &v[j * n_vir..(j + 1) * n_vir];
-        for a in 0..n_vir {
-            let b_a = &b_vv[a * vv_stride..(a + 1) * vv_stride];
-            v_b.fill(0.0);
-            for b in 0..n_vir {
-                let vb = v_j[b];
-                if vb.abs() < 1e-15 {
-                    continue;
-                }
-                let row = &b_a[b * n_aux_eff..(b + 1) * n_aux_eff];
-                for q in 0..n_aux_eff {
-                    v_b[q] += vb * row[q];
-                }
-            }
+    let mut f_tmp = vec![0.0f64; n_act * n_aux_eff];
+    for a in 0..n_vir {
+        let b_a = &b_vv[a * vv_stride..(a + 1) * vv_stride];
+        matmul_nn_maybe_gpu(
+            n_act,
+            n_aux_eff,
+            n_vir,
+            v,
+            b_a,
+            &mut f_tmp,
+            use_gpu,
+            gpu_k,
+            gpu_fb,
+        )?;
+        for j in 0..n_act {
+            let src = &f_tmp[j * n_aux_eff..(j + 1) * n_aux_eff];
             let dst = &mut t_ia_q[j * vv_stride + a * n_aux_eff..j * vv_stride + (a + 1) * n_aux_eff];
-            dst.copy_from_slice(&v_b);
+            dst.copy_from_slice(src);
         }
     }
-    let _ = (use_gpu, gpu_k, gpu_fb);
-    for i in 0..n_act {
-        for j in 0..n_act {
-            let boo_ij = &b_oo[i * oo_stride + j * n_aux_eff..i * oo_stride + (j + 1) * n_aux_eff];
-            let t_j = &t_ia_q[j * vv_stride..(j + 1) * vv_stride];
-            for a in 0..n_vir {
-                let t_ja = &t_j[a * n_aux_eff..(a + 1) * n_aux_eff];
-                let mut acc = 0.0;
-                for q in 0..n_aux_eff {
-                    acc += boo_ij[q] * t_ja[q];
-                }
-                out[i * n_vir + a] -= acc;
-            }
+    let mut b_oo_j = vec![0.0f64; n_act * n_aux_eff];
+    let mut s_tmp = vec![0.0f64; n_ov];
+    for j in 0..n_act {
+        for i in 0..n_act {
+            let src = &b_oo[i * oo_stride + j * n_aux_eff..i * oo_stride + (j + 1) * n_aux_eff];
+            b_oo_j[i * n_aux_eff..(i + 1) * n_aux_eff].copy_from_slice(src);
+        }
+        let t_j = &t_ia_q[j * vv_stride..(j + 1) * vv_stride];
+        matmul_nt_maybe_gpu(
+            n_act,
+            n_vir,
+            n_aux_eff,
+            &b_oo_j,
+            t_j,
+            &mut s_tmp,
+            use_gpu,
+            gpu_k,
+            gpu_fb,
+        )?;
+        for idx in 0..n_ov {
+            out[idx] -= s_tmp[idx];
         }
     }
 
