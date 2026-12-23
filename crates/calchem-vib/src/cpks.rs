@@ -1829,8 +1829,10 @@ pub(crate) fn solve_unrestricted_cpks(input: UksCpksInput<'_>) -> Result<UksCpks
 /// such as static electric dipole polarizability ($p \in \{E_x, E_y, E_z\}$).
 pub(crate) struct CpksNoOverlapResult {
     /// Converged response vectors $U^{(p)}_{ia}$ (row-major `n_occ x n_virt`).
+    #[allow(dead_code)]
     pub u_vecs: Vec<Vec<f64>>,
     /// Projected skeleton RHS vectors $Q^{(p)}_{ia} = (C_o^T F^{[p]} C_v)_{ia}$.
+    #[allow(dead_code)]
     pub q_rhs: Vec<Vec<f64>>,
     /// Symmetric response matrix $\chi_{pq} = -4 \sum_{ia} Q^{(p)}_{ia} U^{(q)}_{ia}$ (positive on diagonal for $F^{[p]} = r_p$).
     pub response_tensor: Vec<Vec<f64>>,
@@ -1841,28 +1843,9 @@ pub(crate) struct CpksNoOverlapResult {
 }
 
 /// Solves $A U^{(p)} = -Q^{(p)}$ for an arbitrary small batch of symmetric real AO perturbations
-/// $F^{[p]}$ with $S^{(p)} = 0$ (reusing the SCF 2e/XC/PCM `HessResponseOp` and GPU fast paths).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_closed_shell_cpks_no_overlap(
-    mol: &Molecule,
-    basis: &BasisSet,
-    wf: &ScfWavefunction,
-    scf_opts: &ScfOptions,
-    xc: Option<XcFunctional>,
-    grid: Option<&MolecularGrid>,
-    engines: &ScfReusableEngines,
-    lr_kernel: Option<&LrPcmKernel>,
-    f_skel: &[Matrix2D],
-    tol: f64,
-    max_iter: usize,
-) -> Result<CpksNoOverlapResult, CalcError> {
-    solve_closed_shell_cpks_no_overlap_with_seed(
-        mol, basis, wf, scf_opts, xc, grid, engines, lr_kernel, f_skel, tol, max_iter, None, None,
-    )
-}
-
-/// Variant of `solve_closed_shell_cpks_no_overlap` supporting warm-start `seed_u` and
-/// optional periodic checkpoint callback `on_iter(iter, max_residual_inf, u_vecs)`.
+/// $F^{[p]}$ with $S^{(p)} = 0$ (reusing the SCF 2e/XC/PCM `HessResponseOp` and GPU fast paths),
+/// supporting warm-start `seed_u` and optional periodic checkpoint callback
+/// `on_iter(iter, max_residual_inf, u_vecs)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_closed_shell_cpks_no_overlap_with_seed(
     mol: &Molecule,

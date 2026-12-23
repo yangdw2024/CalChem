@@ -3507,6 +3507,11 @@ fn run() -> Result<(), String> {
             }
         }
         Task::Polar => {
+            if opts.use_gpu && !(opts.density_fitting && opts.use_cosx) {
+                eprintln!(
+                    "Note: --task polar --gpu uses CPU fallback for CPKS 2e contractions when --rij --cosx (--rijcosx) is omitted (expected behavior)."
+                );
+            }
             let solv_opts_opt = match (solv, resolved_solvent.as_ref()) {
                 (Some(model), Some((_, solvent))) => {
                     let mut s = build_solvation_options(model, solvent.clone(), cli.cav_radii.as_deref());

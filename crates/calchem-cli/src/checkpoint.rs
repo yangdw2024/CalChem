@@ -530,6 +530,9 @@ pub struct TddftCheckpoint {
     pub states_json: serde_json::Value,
 }
 
+/// Reserved checkpoint loader for converged/partial TDDFT excitation spectra
+/// (exercised by unit tests; CLI TDDFT currently resumes SCF only).
+#[allow(dead_code)]
 pub fn load_tddft_checkpoint(
     path: &Path,
     expected_model: &str,
@@ -633,6 +636,33 @@ mod tests {
         assert_eq!(loaded.u_vecs.len(), 3);
         assert!(!loaded.converged);
         assert!(load_cpks_checkpoint(&path, "fp1", "g1", "nmr").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tddft_checkpoint_roundtrip_and_mismatch_rejection() {
+        let dir = std::env::temp_dir().join(format!("calchem_tddft_ckpt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = resolve_ckpt_path(dir.to_str().unwrap(), "tddft.checkpoint.json");
+        let ckpt = TddftCheckpoint {
+            schema_version: CKPT_SCHEMA_VERSION,
+            model_fingerprint: "fp1".into(),
+            geometry_sha256: "g1".into(),
+            n_states: 3,
+            tda: true,
+            converged: true,
+            energies_ev: vec![3.1, 3.5, 3.9],
+            oscillator_strengths: vec![0.1, 0.0, 0.4],
+            states_json: serde_json::json!([]),
+        };
+        write_json_atomic(&path, &ckpt).unwrap();
+        let loaded = load_tddft_checkpoint(&path, "fp1", "g1", 3, true).unwrap().unwrap();
+        assert_eq!(loaded.energies_ev.len(), 3);
+        assert!(loaded.converged);
+        assert!(load_tddft_checkpoint(&path, "WRONG", "g1", 3, true).is_err());
+        assert!(load_tddft_checkpoint(&path, "fp1", "WRONG", 3, true).is_err());
+        assert!(load_tddft_checkpoint(&path, "fp1", "g1", 5, true).is_err());
+        assert!(load_tddft_checkpoint(&path, "fp1", "g1", 3, false).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
