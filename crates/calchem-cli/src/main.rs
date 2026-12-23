@@ -22,6 +22,10 @@ enum Task {
     Nmr,
     Vibronic,
     Adc2,
+    Neb,
+    NebTs,
+    Scan,
+    Aimd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +104,18 @@ struct CliArgs {
     temp_k: f64,
     spectrum_csv: Option<String>,
     raman: bool,
+    point_charges_path: Option<String>,
+    point_charge_units: calchem_solv::qmmm::PointChargeUnits,
+    product_path: Option<String>,
+    n_images: usize,
+    scan_coord: Option<String>,
+    md_steps: usize,
+    md_dt_fs: f64,
+    md_ensemble: calchem_opt::AimdEnsemble,
+    md_temp_k: f64,
+    md_tau_fs: f64,
+    md_seed: u64,
+    traj_out: Option<String>,
 }
 
 fn print_usage() {
@@ -267,6 +283,18 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut temp_k = 298.15_f64;
     let mut spectrum_csv = None;
     let mut raman = false;
+    let mut point_charges_path: Option<String> = None;
+    let mut point_charge_units = calchem_solv::qmmm::PointChargeUnits::Angstrom;
+    let mut product_path: Option<String> = None;
+    let mut n_images = 7usize;
+    let mut scan_coord: Option<String> = None;
+    let mut md_steps = 50usize;
+    let mut md_dt_fs = 0.5_f64;
+    let mut md_ensemble = calchem_opt::AimdEnsemble::Nve;
+    let mut md_temp_k = 300.0_f64;
+    let mut md_tau_fs = 25.0_f64;
+    let mut md_seed = 42u64;
+    let mut traj_out: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -294,6 +322,10 @@ fn parse_args() -> Result<CliArgs, String> {
                     "nmr" | "giao" => Task::Nmr,
                     "adc2" | "ri-adc2" | "riadc2" => { adc2_mode_requested = true; Task::Adc2 }
                     "sos-adc2" | "sosadc2" => { adc2_mode_requested = true; adc2_sos = true; Task::Adc2 }
+                    "neb" | "ci-neb" | "cineb" => Task::Neb,
+                    "neb-ts" | "nebts" | "neb_ts" => Task::NebTs,
+                    "scan" | "pes-scan" | "pes" => Task::Scan,
+                    "aimd" | "md" => Task::Aimd,
                     _ => return Err(format!("Unsupported task '{v}'")),
                 };
             }
@@ -308,6 +340,55 @@ fn parse_args() -> Result<CliArgs, String> {
                     "ump2" => Method::Ump2,
                     _ => return Err(format!("Unsupported method '{v}'")),
                 };
+            }
+            "--point-charges" | "--pc" => {
+                point_charges_path = Some(next_val(&mut i, "--point-charges")?);
+            }
+            "--pc-units" => {
+                let u = next_val(&mut i, "--pc-units")?;
+                point_charge_units = calchem_solv::qmmm::PointChargeUnits::from_name(&u)
+                    .map_err(|e| e.to_string())?;
+            }
+            "--product" | "--prod" => {
+                product_path = Some(next_val(&mut i, "--product")?);
+            }
+            "--nimages" | "--n-images" => {
+                n_images = positive_count(&next_val(&mut i, "--nimages")?, "--nimages")?;
+            }
+            "--scan-coord" | "--scan" => {
+                scan_coord = Some(next_val(&mut i, "--scan-coord")?);
+            }
+            "--md-steps" => {
+                md_steps = next_val(&mut i, "--md-steps")?
+                    .parse::<usize>()
+                    .map_err(|_| "--md-steps needs a non-negative integer".to_string())?;
+            }
+            "--md-dt" => {
+                md_dt_fs = positive_float(&next_val(&mut i, "--md-dt")?, "--md-dt")?;
+            }
+            "--md-ensemble" => {
+                let e = next_val(&mut i, "--md-ensemble")?;
+                md_ensemble = calchem_opt::AimdEnsemble::from_name(&e).map_err(|er| er.to_string())?;
+            }
+            "--md-temp" => {
+                let t: f64 = next_val(&mut i, "--md-temp")?
+                    .parse()
+                    .map_err(|_| "--md-temp needs a finite non-negative number".to_string())?;
+                if !t.is_finite() || t < 0.0 {
+                    return Err("--md-temp needs a finite non-negative number".into());
+                }
+                md_temp_k = t;
+            }
+            "--md-tau" => {
+                md_tau_fs = positive_float(&next_val(&mut i, "--md-tau")?, "--md-tau")?;
+            }
+            "--md-seed" => {
+                md_seed = next_val(&mut i, "--md-seed")?
+                    .parse::<u64>()
+                    .map_err(|_| "--md-seed needs a u64 integer".to_string())?;
+            }
+            "--traj-out" => {
+                traj_out = Some(next_val(&mut i, "--traj-out")?);
             }
             "--xc" => {
                 xc = next_val(&mut i, "--xc")?;
@@ -712,11 +793,11 @@ fn parse_args() -> Result<CliArgs, String> {
     if task != Task::Freq && freq_set {
         return Err("--freq-step/--freq-jobs require --task freq".into());
     }
-    if !matches!(task, Task::Freq | Task::Ts) && hessian_set {
-        return Err("--hessian requires --task freq or --task ts".into());
+    if !matches!(task, Task::Freq | Task::Ts | Task::NebTs) && hessian_set {
+        return Err("--hessian requires --task freq, --task ts, or --task neb-ts".into());
     }
-    if !matches!(task, Task::Opt | Task::Ts) && opt_set {
-        return Err("Optimization flags (--opt-max-cycles, --max-force, ...) require --task opt or --task ts".into());
+    if !matches!(task, Task::Opt | Task::Ts | Task::Neb | Task::NebTs | Task::Scan) && opt_set {
+        return Err("Optimization flags (--opt-max-cycles, --max-force, ...) require --task opt, ts, neb, neb-ts, or scan".into());
     }
     if task == Task::Ts && solv_model.is_some() {
         return Err("--task ts currently supports gas-phase P-RFO only; verify solvated frequencies via --task freq --solv ...".into());
@@ -816,6 +897,18 @@ fn parse_args() -> Result<CliArgs, String> {
         temp_k,
         spectrum_csv,
         raman,
+        point_charges_path,
+        point_charge_units,
+        product_path,
+        n_images,
+        scan_coord,
+        md_steps,
+        md_dt_fs,
+        md_ensemble,
+        md_temp_k,
+        md_tau_fs,
+        md_seed,
+        traj_out,
     })
 }
 
@@ -1336,6 +1429,21 @@ fn run() -> Result<(), String> {
     let initial_geom_hash = checkpoint::geometry_sha256(&mol);
     let mut final_geom_hash = initial_geom_hash.clone();
     let t_parse = t0.elapsed();
+
+    let point_charges: Vec<calchem_model::PointCharge> = if let Some(ref pc_path) = cli.point_charges_path {
+        let pcs = calchem_solv::qmmm::load_point_charges(Path::new(pc_path), cli.point_charge_units)
+            .map_err(|e| e.to_string())?;
+        calchem_int::validate_point_charges(&mol, &pcs).map_err(|e| e.to_string())?;
+        eprintln!(
+            "Loaded {} external MM point charge(s) from {} ({:?})",
+            pcs.len(),
+            pc_path,
+            cli.point_charge_units
+        );
+        pcs
+    } else {
+        Vec::new()
+    };
 
     let t1 = Instant::now();
     let basis = BasisSet::from_name(&cli.basis, &mol).map_err(|e| e.to_string())?;
@@ -2349,7 +2457,16 @@ fn run() -> Result<(), String> {
                     }
                 }
             } else {
-                GasPoint::solve(&mol, &basis, reference, grid_level, &opts).map_err(|e| e.to_string())?
+                GasPoint::solve_with_guess_and_charges(
+                    &mol,
+                    &basis,
+                    reference,
+                    grid_level,
+                    &opts,
+                    None,
+                    &point_charges,
+                )
+                .map_err(|e| e.to_string())?
             };
             if let (Some(ref sp), Some(ref fp)) = (&scf_ckpt_save, &model_fp) {
                 let method_str = format!("{:?}", cli.method).to_ascii_lowercase();
@@ -2457,8 +2574,8 @@ fn run() -> Result<(), String> {
                 });
             }
             if cli.task == Task::Gradient {
-                let mut g_res = point
-                    .gradient_with_telemetry(&mol, &basis, opts.use_gpu)
+                let (mut g_res, mm_grads) = point
+                    .gradient_with_charges_and_telemetry(&mol, &basis, opts.use_gpu, &point_charges)
                     .map_err(|e| e.to_string())?;
                 if is_mp2 || is_dh {
                     if let GasPoint::Restricted(wfn, xc_grid, _) = &point {
@@ -2477,10 +2594,21 @@ fn run() -> Result<(), String> {
                 }
                 extra_gpu_kernels += g_res.gpu_kernel_invocations;
                 extra_gpu_fallbacks += g_res.gpu_fallback_invocations;
-                settings = serde_json::json!({
-                    "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
-                    "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations
-                });
+                if point_charges.is_empty() {
+                    settings = serde_json::json!({
+                        "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
+                        "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations
+                    });
+                } else {
+                    let mm_forces = calchem_solv::qmmm::forces_from_gradients(&mm_grads);
+                    settings = serde_json::json!({
+                        "gradient_gpu_kernel_invocations": g_res.gpu_kernel_invocations,
+                        "gradient_gpu_fallback_invocations": g_res.gpu_fallback_invocations,
+                        "n_point_charges": point_charges.len(),
+                        "mm_point_charge_gradients_au": mm_grads,
+                        "mm_point_charge_forces_au": mm_forces,
+                    });
+                }
                 let mut g = g_res.gradient;
                 if let Some(ref corr) = correction {
                     corr.add_gradient(&mol.atoms, mol.charge as f64, &mut g)
@@ -2914,6 +3042,266 @@ fn run() -> Result<(), String> {
                 };
                 fchk_payload = Some((opt_mol, opt_basis, owned));
             }
+        }
+        Task::Neb | Task::NebTs => {
+            let prod_path = cli
+                .product_path
+                .as_deref()
+                .ok_or_else(|| "--task neb/neb-ts requires --product <product.xyz>".to_string())?;
+            let mut prod_mol = load_molecule(prod_path)?;
+            if let Some(c) = cli.charge_override {
+                prod_mol.charge = c;
+            }
+            if let Some(m) = cli.mult_override {
+                prod_mol.multiplicity = m;
+            }
+            let mut neb_scf_opts = opts.clone();
+            if !cli.conv_energy_set {
+                neb_scf_opts.conv_energy = neb_scf_opts.conv_energy.min(1e-10);
+            }
+            if !cli.conv_density_set {
+                neb_scf_opts.conv_density = neb_scf_opts.conv_density.min(1e-9);
+            }
+            let resume_ckpt: Option<calchem_opt::NebCheckpoint> = if let Some(ref rp) = cli.resume {
+                let txt = std::fs::read_to_string(rp).map_err(|e| format!("Failed reading NEB checkpoint '{rp}': {e}"))?;
+                Some(serde_json::from_str(&txt).map_err(|e| format!("Invalid NEB checkpoint JSON: {e}"))?)
+            } else {
+                None
+            };
+            let neb_opts = calchem_opt::NebOptions {
+                n_images: cli.n_images,
+                max_iter: cli.opt_max_cycles,
+                max_force: cli.optimizer.max_force,
+                rms_force: cli.optimizer.rms_force,
+                run_ts_refinement: cli.task == Task::NebTs,
+                checkpoint_path: cli.checkpoint.clone(),
+                reference,
+                grid_level,
+                hessian_mode: cli.hessian_mode,
+                scf_options: neb_scf_opts.clone(),
+                point_charges: point_charges.clone(),
+                ..calchem_opt::NebOptions::default()
+            };
+            let neb_res = calchem_opt::run_neb(
+                &mol,
+                &prod_mol,
+                &cli.basis,
+                &neb_opts,
+                resume_ckpt.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(ref tp) = cli.traj_out {
+                calchem_opt::write_neb_path_xyz(Path::new(tp), &neb_res).map_err(|e| e.to_string())?;
+            }
+            task_converged = if let Some(ref ts) = neb_res.ts_result {
+                ts.converged
+            } else {
+                neb_res.converged
+            };
+            total_gpu_kernels_override = Some(neb_res.total_gpu_kernels);
+            total_gpu_fallbacks_override = Some(neb_res.total_gpu_fallbacks);
+            e_disp = None;
+            e_gcp = None;
+            final_energy = 0.0;
+            if let Some(ref ts) = neb_res.ts_result {
+                final_energy = ts.energy_hartree;
+                final_geom_hash = checkpoint::geometry_sha256(&ts.molecule);
+                grad_out = Some(ts.gradient.clone());
+                opt_atoms_out = Some(
+                    ts.molecule
+                        .atoms
+                        .iter()
+                        .map(|a| OptimizedAtomJson {
+                            symbol: a.symbol.clone(),
+                            x_angstrom: a.position_bohr[0] * calchem_model::BOHR_TO_ANGSTROM,
+                            y_angstrom: a.position_bohr[1] * calchem_model::BOHR_TO_ANGSTROM,
+                            z_angstrom: a.position_bohr[2] * calchem_model::BOHR_TO_ANGSTROM,
+                        })
+                        .collect(),
+                );
+            } else if let Some(ci) = neb_res.images.get(neb_res.climbing_image_index) {
+                final_energy = ci.energy_hartree;
+                final_geom_hash = checkpoint::geometry_sha256(&ci.molecule);
+            }
+            scf = ScfSummary {
+                converged: task_converged,
+                iterations: neb_res.iterations,
+                total_energy_hartree: final_energy,
+                electronic_energy_hartree: 0.0,
+                nuclear_repulsion_hartree: 0.0,
+                homo_hartree: None,
+                lumo_hartree: None,
+                diagnostics: calchem_model::ScfDiagnostics {
+                    iterations: neb_res.iterations,
+                    energy_history: Vec::new(),
+                    rms_density_history: Vec::new(),
+                    diis_error_history: Vec::new(),
+                    gpu_kernel_invocations: neb_res.total_gpu_kernels,
+                    gpu_fallback_invocations: neb_res.total_gpu_fallbacks,
+                    diis_disk_backed: false,
+                    rij_metric_truncated_modes: 0,
+                    jfit_basis: opts.jfit_basis,
+                    lindep_dropped_modes: 0,
+                },
+            };
+            settings = serde_json::json!({
+                "neb_converged": neb_res.converged,
+                "neb_iterations": neb_res.iterations,
+                "n_images": neb_res.images.len(),
+                "climbing_image_index": neb_res.climbing_image_index,
+                "neb_barrier_forward_kcal_mol": neb_res.neb_barrier_forward_kcal_mol,
+                "neb_barrier_reverse_kcal_mol": neb_res.neb_barrier_reverse_kcal_mol,
+                "image_energies_hartree": neb_res.images.iter().map(|im| im.energy_hartree).collect::<Vec<_>>(),
+                "image_rel_kcal_mol": neb_res.images.iter().map(|im| im.rel_energy_kcal_mol).collect::<Vec<_>>(),
+                "ts_n_imag": neb_res.ts_n_imag,
+                "ts_imaginary_frequencies_cm": neb_res.ts_imaginary_frequencies_cm,
+                "ts_barrier_forward_kcal_mol": neb_res.ts_barrier_forward_kcal_mol,
+                "ts_barrier_reverse_kcal_mol": neb_res.ts_barrier_reverse_kcal_mol,
+                "traj_xyz_path": cli.traj_out,
+            });
+        }
+        Task::Scan => {
+            let spec = cli
+                .scan_coord
+                .as_deref()
+                .ok_or_else(|| "--task scan requires --scan-coord <kind:indices:start:end:steps>".to_string())?;
+            let coord = calchem_opt::ScanCoordinate::parse(spec).map_err(|e| e.to_string())?;
+            let mut scan_scf_opts = opts.clone();
+            if !cli.conv_energy_set {
+                scan_scf_opts.conv_energy = scan_scf_opts.conv_energy.min(1e-10);
+            }
+            if !cli.conv_density_set {
+                scan_scf_opts.conv_density = scan_scf_opts.conv_density.min(1e-9);
+            }
+            let scan_opts = calchem_opt::ScanOptions {
+                coord,
+                max_opt_steps: cli.opt_max_cycles,
+                max_force: cli.optimizer.max_force,
+                rms_force: cli.optimizer.rms_force,
+                max_step_bohr: cli.optimizer.max_step_bohr,
+                reference,
+                grid_level,
+                scf_options: scan_scf_opts,
+                point_charges: point_charges.clone(),
+            };
+            let scan_res = calchem_opt::run_relaxed_scan(&mol, &cli.basis, &scan_opts)
+                .map_err(|e| e.to_string())?;
+            if let Some(ref tp) = cli.traj_out {
+                calchem_opt::write_scan_xyz(Path::new(tp), &scan_res).map_err(|e| e.to_string())?;
+                let csv_path = Path::new(tp).with_extension("csv");
+                calchem_opt::write_scan_csv(&csv_path, &scan_res).map_err(|e| e.to_string())?;
+            }
+            task_converged = scan_res.converged;
+            total_gpu_kernels_override = Some(scan_res.total_gpu_kernels);
+            total_gpu_fallbacks_override = Some(scan_res.total_gpu_fallbacks);
+            e_disp = None;
+            e_gcp = None;
+            final_energy = 0.0;
+            if let Some(last) = scan_res.points.last() {
+                final_energy = last.energy_hartree;
+                final_geom_hash = checkpoint::geometry_sha256(&last.molecule);
+            }
+            scf = ScfSummary {
+                converged: scan_res.converged,
+                iterations: scan_res.points.len(),
+                total_energy_hartree: final_energy,
+                electronic_energy_hartree: 0.0,
+                nuclear_repulsion_hartree: 0.0,
+                homo_hartree: None,
+                lumo_hartree: None,
+                diagnostics: calchem_model::ScfDiagnostics {
+                    iterations: scan_res.points.len(),
+                    energy_history: Vec::new(),
+                    rms_density_history: Vec::new(),
+                    diis_error_history: Vec::new(),
+                    gpu_kernel_invocations: scan_res.total_gpu_kernels,
+                    gpu_fallback_invocations: scan_res.total_gpu_fallbacks,
+                    diis_disk_backed: false,
+                    rij_metric_truncated_modes: 0,
+                    jfit_basis: opts.jfit_basis,
+                    lindep_dropped_modes: 0,
+                },
+            };
+            settings = serde_json::json!({
+                "unit": scan_res.unit,
+                "barrier_kcal_mol": scan_res.barrier_kcal_mol,
+                "n_points": scan_res.points.len(),
+                "points": scan_res.points.iter().map(|p| serde_json::json!({
+                    "index": p.index,
+                    "target": p.target_value,
+                    "actual": p.actual_value,
+                    "energy_hartree": p.energy_hartree,
+                    "rel_energy_kcal_mol": p.rel_energy_kcal_mol,
+                    "max_proj_force": p.max_proj_force,
+                    "opt_steps": p.opt_steps,
+                    "converged": p.converged,
+                })).collect::<Vec<_>>(),
+                "traj_xyz_path": cli.traj_out,
+            });
+        }
+        Task::Aimd => {
+            let mut md_scf_opts = opts.clone();
+            if !cli.conv_energy_set {
+                md_scf_opts.conv_energy = md_scf_opts.conv_energy.min(1e-9);
+            }
+            if !cli.conv_density_set {
+                md_scf_opts.conv_density = md_scf_opts.conv_density.min(1e-8);
+            }
+            let aimd_opts = calchem_opt::AimdOptions {
+                steps: cli.md_steps,
+                dt_fs: cli.md_dt_fs,
+                ensemble: cli.md_ensemble,
+                temperature_k: cli.md_temp_k,
+                thermostat_tau_fs: cli.md_tau_fs,
+                seed: cli.md_seed,
+                traj_xyz_path: cli.traj_out.clone(),
+                reference,
+                grid_level,
+                scf_options: md_scf_opts,
+                point_charges: point_charges.clone(),
+            };
+            let md_res = calchem_opt::run_aimd(&mol, &cli.basis, &aimd_opts)
+                .map_err(|e| e.to_string())?;
+            task_converged = true;
+            e_disp = None;
+            e_gcp = None;
+            final_energy = md_res.final_total_energy_hartree;
+            final_geom_hash = checkpoint::geometry_sha256(&md_res.final_molecule);
+            total_gpu_kernels_override = Some(md_res.total_gpu_kernels);
+            total_gpu_fallbacks_override = Some(md_res.total_gpu_fallbacks);
+            scf = ScfSummary {
+                converged: true,
+                iterations: md_res.steps_completed,
+                total_energy_hartree: final_energy,
+                electronic_energy_hartree: 0.0,
+                nuclear_repulsion_hartree: 0.0,
+                homo_hartree: None,
+                lumo_hartree: None,
+                diagnostics: calchem_model::ScfDiagnostics {
+                    iterations: md_res.steps_completed,
+                    energy_history: Vec::new(),
+                    rms_density_history: Vec::new(),
+                    diis_error_history: Vec::new(),
+                    gpu_kernel_invocations: md_res.total_gpu_kernels,
+                    gpu_fallback_invocations: md_res.total_gpu_fallbacks,
+                    diis_disk_backed: false,
+                    rij_metric_truncated_modes: 0,
+                    jfit_basis: opts.jfit_basis,
+                    lindep_dropped_modes: 0,
+                },
+            };
+            settings = serde_json::json!({
+                "ensemble": md_res.ensemble,
+                "steps_completed": md_res.steps_completed,
+                "dt_fs": md_res.dt_fs,
+                "target_temperature_k": md_res.target_temperature_k,
+                "mean_temperature_k": md_res.mean_temperature_k,
+                "initial_total_energy_hartree": md_res.initial_total_energy_hartree,
+                "final_total_energy_hartree": md_res.final_total_energy_hartree,
+                "max_abs_drift_hartree": md_res.max_abs_drift_hartree,
+                "traj_xyz_path": cli.traj_out,
+                "history": md_res.history,
+            });
         }
         Task::Ts => {
             if (cli.cosx || cli.hessian_mode == calchem_vib::HessianMode::Analytic)
@@ -3386,6 +3774,10 @@ fn run() -> Result<(), String> {
             Task::Gradient => "Force",
             Task::Opt => "FOpt",
             Task::Ts => "TS",
+            Task::Neb => "NEB",
+            Task::NebTs => "NEB-TS",
+            Task::Scan => "Scan",
+            Task::Aimd => "AIMD",
             Task::TdDft => "TD",
             Task::Adc2 => "ADC(2)",
             Task::Freq => "Freq",

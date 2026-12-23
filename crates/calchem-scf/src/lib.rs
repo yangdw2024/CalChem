@@ -14,11 +14,17 @@ pub use fock_builder::{
 };
 pub use guess::{sad_guess, sad_guess_uhf, InitialGuess};
 pub use mp2::{default_frozen_core_orbitals, ri_rmp2, ri_ump2, RiMp2Result};
-pub use rhf::{rhf, rhf_with_guess, rhf_with_guess_with_engines};
-pub use rks::{rks, rks_with_grid, rks_with_grid_and_guess, rks_with_grid_and_guess_with_engines};
+pub use rhf::{rhf, rhf_with_guess, rhf_with_guess_and_charges_with_engines, rhf_with_guess_with_engines};
+pub use rks::{
+    rks, rks_with_grid, rks_with_grid_and_guess, rks_with_grid_and_guess_and_charges_with_engines,
+    rks_with_grid_and_guess_with_engines,
+};
 pub use stability::{check_uhf_internal_stability, check_uks_internal_stability, StabilityResult};
-pub use uhf::{uhf, uhf_s_squared, uhf_with_guess, uhf_with_guess_with_engines};
-pub use uks::{uks, uks_with_grid, uks_with_grid_and_guess, uks_with_grid_and_guess_with_engines};
+pub use uhf::{uhf, uhf_s_squared, uhf_with_guess, uhf_with_guess_and_charges_with_engines, uhf_with_guess_with_engines};
+pub use uks::{
+    uks, uks_with_grid, uks_with_grid_and_guess, uks_with_grid_and_guess_and_charges_with_engines,
+    uks_with_grid_and_guess_with_engines,
+};
 
 /// Determines whether Direct SCF (on-the-fly contraction) should be used.
 pub fn should_use_direct(

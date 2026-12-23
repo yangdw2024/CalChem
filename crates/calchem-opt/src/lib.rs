@@ -4,13 +4,25 @@ use calchem_model::{CalcError, Molecule, ScfOptions};
 use calchem_tensor::Matrix2D;
 use serde::{Deserialize, Serialize};
 
+pub mod aimd;
 pub mod dlc;
 pub mod irc;
+pub mod neb;
 pub mod prfo;
+pub mod scan;
 
+pub use aimd::{run_aimd, AimdEnsemble, AimdOptions, AimdResult, AimdStepRecord};
 pub use dlc::{build_primitive_ics, eval_primitives_and_b, DlcSubspace, PrimitiveIc};
 pub use irc::{run_irc, IrcBranch, IrcDirection, IrcOptions, IrcPoint, IrcResult};
+pub use neb::{
+    interpolate_idpp_path, kabsch_align, run_neb, write_neb_path_xyz, NebCheckpoint,
+    NebImageSummary, NebIterRecord, NebOptions, NebResult,
+};
 pub use prfo::{search_transition_state, TsOptions, TsResult};
+pub use scan::{
+    eval_scan_coord_and_b, run_relaxed_scan, write_scan_csv, write_scan_xyz, ScanCoordinate,
+    ScanOptions, ScanPointResult, ScanResult,
+};
 
 /// SCF / Kohn-Sham reference used to evaluate energies and analytical gradients during optimization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -60,6 +60,19 @@ pub fn rks_with_grid_and_guess_with_engines(
     opts: &ScfOptions,
     guess: Option<&crate::guess::InitialGuess>,
 ) -> Result<(ScfWavefunction, crate::ScfReusableEngines), CalcError> {
+    rks_with_grid_and_guess_and_charges_with_engines(mol, basis, xc, grid, opts, guess, &[])
+}
+
+/// Runs a closed-shell RKS calculation with optional external MM point charges (electrostatic embedding).
+pub fn rks_with_grid_and_guess_and_charges_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    xc: XcFunctional,
+    grid: &MolecularGrid,
+    opts: &ScfOptions,
+    guess: Option<&crate::guess::InitialGuess>,
+    point_charges: &[calchem_model::PointCharge],
+) -> Result<(ScfWavefunction, crate::ScfReusableEngines), CalcError> {
     let use_direct = crate::should_use_direct(basis, opts);
     if use_direct {
         crate::validate_direct_resources_and_options(basis, opts)?;
@@ -81,15 +94,24 @@ pub fn rks_with_grid_and_guess_with_engines(
         )));
     }
 
+    if !point_charges.is_empty() {
+        calchem_int::validate_point_charges(mol, point_charges)?;
+    }
     let profile = std::env::var_os("CALCHEM_PROFILE").is_some();
     let t_start = Instant::now();
     let s = compute_overlap(basis);
     let t = compute_kinetic(basis);
     let v = compute_nuclear(basis, mol);
     let v_ecp = compute_ecp(basis);
+    let v_mm = if point_charges.is_empty() {
+        None
+    } else {
+        Some(calchem_int::compute_point_charge_potential(basis, point_charges))
+    };
     let mut h_core = Matrix2D::zeros(n, n);
     for i in 0..n * n {
-        h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
+        let vm = v_mm.as_ref().map_or(0.0, |m| m.data[i]);
+        h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i] + vm;
     }
     let d_1e = t_start.elapsed();
 
@@ -115,7 +137,8 @@ pub fn rks_with_grid_and_guess_with_engines(
             t_vxc_init.elapsed().as_secs_f64()
         );
     }
-    let e_nuc = basis.nuclear_repulsion_energy(mol);
+    let e_nuc = basis.nuclear_repulsion_energy(mol)
+        + calchem_int::nuclear_point_charge_energy(mol, basis, point_charges);
     let e_disp = if xc == XcFunctional::Wb97xd {
         calchem_dft::wb97xd_chg_d2_energy_and_gradient(&mol.atoms)?.0
     } else {

@@ -1095,3 +1095,215 @@ pub fn contract_eri_derivative_quartet_all_centers(
     ];
     [grad_a, grad_b, grad_c, grad_d]
 }
+
+/// Computes exact analytical electrostatic-embedding QM/MM energy gradients `(grad_qm, grad_mm)`
+/// in Hartree/Bohr for a converged total spin-summed density matrix `p_tot` (`P_alpha + P_beta`).
+///
+/// The returned MM forces are `-grad_mm`.
+/// By translational invariance, `sum_A grad_qm[A] + sum_M grad_mm[M] == 0` to machine precision.
+pub fn point_charge_gradients(
+    mol: &Molecule,
+    basis: &BasisSet,
+    p_tot: &Matrix2D,
+    charges: &[calchem_model::PointCharge],
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let n_atoms = mol.atoms.len();
+    let n_mm = charges.len();
+    if n_mm == 0 {
+        return (vec![[0.0; 3]; n_atoms], Vec::new());
+    }
+
+    let mut grad_qm = vec![[0.0; 3]; n_atoms];
+    let mut grad_mm = vec![[0.0; 3]; n_mm];
+
+    // 1. Nuclear - MM point charge Coulomb repulsion derivative
+    for (a_idx, atom_a) in mol.atoms.iter().enumerate() {
+        let z_a = basis.effective_nuclear_charge(mol, a_idx);
+        let r_a = atom_a.position_bohr;
+        for (m_idx, pc) in charges.iter().enumerate() {
+            if pc.charge == 0.0 {
+                continue;
+            }
+            let dx = r_a[0] - pc.position_bohr[0];
+            let dy = r_a[1] - pc.position_bohr[1];
+            let dz = r_a[2] - pc.position_bohr[2];
+            let r2 = dx * dx + dy * dy + dz * dz;
+            let r = r2.sqrt();
+            if r > 1e-12 {
+                let fac = z_a * pc.charge / (r2 * r);
+                grad_qm[a_idx][0] -= fac * dx;
+                grad_qm[a_idx][1] -= fac * dy;
+                grad_qm[a_idx][2] -= fac * dz;
+                grad_mm[m_idx][0] += fac * dx;
+                grad_mm[m_idx][1] += fac * dy;
+                grad_mm[m_idx][2] += fac * dz;
+            }
+        }
+    }
+
+    // 2. Electronic - MM point charge derivative (AO Pulay on QM + Hellmann-Feynman on MM)
+    let n_shells = basis.shells.len();
+    let pair_indices: Vec<(usize, usize)> = (0..n_shells)
+        .flat_map(|i| (0..=i).map(move |j| (i, j)))
+        .collect();
+
+    let (e_qm, e_mm) = pair_indices
+        .into_par_iter()
+        .fold(
+            || (vec![[0.0; 3]; n_atoms], vec![[0.0; 3]; n_mm]),
+            |(mut gq, mut gm), (i, j)| {
+                let sh_a = &basis.shells[i];
+                let sh_b = &basis.shells[j];
+                let comps_a = sh_a.components();
+                let comps_b = sh_b.components();
+                let na = comps_a.len();
+                let nb = comps_b.len();
+                let sym_fac = if i == j { 1.0 } else { 2.0 };
+
+                let mut p_slice = vec![0.0f64; na * nb];
+                let mut p_max = 0.0f64;
+                for ia in 0..na {
+                    let mu = sh_a.ao_offset + ia;
+                    for ib in 0..nb {
+                        let nu = sh_b.ao_offset + ib;
+                        let val = sym_fac * p_tot.get(mu, nu);
+                        p_slice[ia * nb + ib] = val;
+                        if val.abs() > p_max {
+                            p_max = val.abs();
+                        }
+                    }
+                }
+                if p_max < 1e-18 {
+                    return (gq, gm);
+                }
+
+                let atom_a = sh_a.atom_index;
+                let atom_b = sh_b.atom_index;
+                let max_m = (sh_a.shell_type.angular_momentum()
+                    + sh_b.shell_type.angular_momentum()) as usize
+                    + 1;
+                let mut boys_vals = [0.0f64; 16];
+                let mut boys_heap = if max_m < 16 {
+                    Vec::new()
+                } else {
+                    vec![0.0f64; max_m + 1]
+                };
+                let boys_buf = if max_m < 16 {
+                    &mut boys_vals[..=max_m]
+                } else {
+                    &mut boys_heap[..=max_m]
+                };
+
+                for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
+                    let mut wa = [0.0f64; 10];
+                    let mut wa_heap = Vec::new();
+                    let wa_sl = if na <= 10 {
+                        &mut wa[..na]
+                    } else {
+                        wa_heap.resize(na, 0.0);
+                        &mut wa_heap
+                    };
+                    for (ia, &ca) in comps_a.iter().enumerate() {
+                        wa_sl[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
+                    }
+                    for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
+                        let pair = GaussianPair::new(
+                            pa.exponent,
+                            sh_a.center,
+                            pb.exponent,
+                            sh_b.center,
+                        );
+                        if pair.kab < 1e-18 {
+                            continue;
+                        }
+                        let mut wb = [0.0f64; 10];
+                        let mut wb_heap = Vec::new();
+                        let wb_sl = if nb <= 10 {
+                            &mut wb[..nb]
+                        } else {
+                            wb_heap.resize(nb, 0.0);
+                            &mut wb_heap
+                        };
+                        for (ib, &cb) in comps_b.iter().enumerate() {
+                            wb_sl[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
+                        }
+
+                        for (m_idx, pc) in charges.iter().enumerate() {
+                            let q_m = pc.charge;
+                            if q_m == 0.0 {
+                                continue;
+                            }
+                            let c_m = pc.position_bohr;
+                            let dx = pair.p[0] - c_m[0];
+                            let dy = pair.p[1] - c_m[1];
+                            let dz = pair.p[2] - c_m[2];
+                            boys_batch(max_m, pair.gamma * (dx * dx + dy * dy + dz * dz), boys_buf);
+
+                            for (ia, &ca) in comps_a.iter().enumerate() {
+                                for (ib, &cb) in comps_b.iter().enumerate() {
+                                    let pw_q = p_slice[ia * nb + ib] * wa_sl[ia] * wb_sl[ib] * q_m;
+                                    if pw_q.abs() < 1e-18 {
+                                        continue;
+                                    }
+                                    for axis in 0..3 {
+                                        let da = prim_nuclear_deriv_a(
+                                            ca,
+                                            cb,
+                                            pa.exponent,
+                                            axis,
+                                            &pair,
+                                            c_m,
+                                            boys_buf,
+                                        );
+                                        let db = prim_nuclear_deriv_b(
+                                            ca,
+                                            cb,
+                                            pb.exponent,
+                                            axis,
+                                            &pair,
+                                            c_m,
+                                            boys_buf,
+                                        );
+                                        let fa = pw_q * da;
+                                        let fb = pw_q * db;
+                                        gq[atom_a][axis] -= fa;
+                                        gq[atom_b][axis] -= fb;
+                                        gm[m_idx][axis] += fa + fb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (gq, gm)
+            },
+        )
+        .reduce(
+            || (vec![[0.0; 3]; n_atoms], vec![[0.0; 3]; n_mm]),
+            |(mut gq1, mut gm1), (gq2, gm2)| {
+                for a in 0..n_atoms {
+                    for c in 0..3 {
+                        gq1[a][c] += gq2[a][c];
+                    }
+                }
+                for m in 0..n_mm {
+                    for c in 0..3 {
+                        gm1[m][c] += gm2[m][c];
+                    }
+                }
+                (gq1, gm1)
+            },
+        );
+
+    for a in 0..n_atoms {
+        for c in 0..3 {
+            grad_qm[a][c] += e_qm[a][c];
+        }
+    }
+    for m in 0..n_mm {
+        for c in 0..3 {
+            grad_mm[m][c] += e_mm[m][c];
+        }
+    }
+    (grad_qm, grad_mm)
+}

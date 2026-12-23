@@ -184,6 +184,154 @@ pub fn compute_nuclear(basis: &BasisSet, mol: &Molecule) -> Matrix2D {
     v_mat
 }
 
+/// Validates external MM point charges against finiteness and minimum distance to QM nuclei.
+pub fn validate_point_charges(
+    mol: &Molecule,
+    charges: &[calchem_model::PointCharge],
+) -> Result<(), calchem_model::CalcError> {
+    for (m_idx, pc) in charges.iter().enumerate() {
+        if !pc.position_bohr.iter().all(|v| v.is_finite()) || !pc.charge.is_finite() {
+            return Err(calchem_model::CalcError::InvalidMolecule(format!(
+                "Point charge {m_idx} has non-finite position or charge"
+            )));
+        }
+        for (a_idx, atom) in mol.atoms.iter().enumerate() {
+            let dx = atom.position_bohr[0] - pc.position_bohr[0];
+            let dy = atom.position_bohr[1] - pc.position_bohr[1];
+            let dz = atom.position_bohr[2] - pc.position_bohr[2];
+            let r = (dx * dx + dy * dy + dz * dz).sqrt();
+            if r < 1e-3 {
+                return Err(calchem_model::CalcError::InvalidMolecule(format!(
+                    "Point charge {m_idx} is too close to QM atom {a_idx} (r = {r:.3e} Bohr < 1e-3 Bohr)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes the shell block of the electrostatic-embedding MM point-charge potential:
+/// `V_MM(r) = -sum_M q_M / |r - R_M|`.
+pub fn shell_point_charge_block(
+    sh_a: &Shell,
+    sh_b: &Shell,
+    charges: &[calchem_model::PointCharge],
+) -> Matrix2D {
+    let comps_a = sh_a.components();
+    let comps_b = sh_b.components();
+    let na = comps_a.len();
+    let nb = comps_b.len();
+    let max_m = (sh_a.shell_type.angular_momentum() + sh_b.shell_type.angular_momentum()) as usize;
+    let mut boys_vals = [0.0f64; 16];
+    let mut block = Matrix2D::zeros(na, nb);
+    if charges.is_empty() {
+        return block;
+    }
+
+    for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
+        let mut wa = [0.0f64; 10];
+        for (ia, &ca) in comps_a.iter().enumerate() {
+            wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
+        }
+        for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
+            let pair = GaussianPair::new(pa.exponent, sh_a.center, pb.exponent, sh_b.center);
+            if pair.kab < 1e-18 {
+                continue;
+            }
+            let mut wb = [0.0f64; 10];
+            for (ib, &cb) in comps_b.iter().enumerate() {
+                wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
+            }
+            for pc in charges {
+                let q = pc.charge;
+                if q == 0.0 {
+                    continue;
+                }
+                let c = pc.position_bohr;
+                let dx = pair.p[0] - c[0];
+                let dy = pair.p[1] - c[1];
+                let dz = pair.p[2] - c[2];
+                let pc2 = dx * dx + dy * dy + dz * dz;
+                boys_batch(max_m, pair.gamma * pc2, &mut boys_vals[..=max_m]);
+                for (ia, &ca) in comps_a.iter().enumerate() {
+                    let q_wa = q * wa[ia];
+                    for (ib, &cb) in comps_b.iter().enumerate() {
+                        let v = nuclear_vrr(ca, cb, 0, &pair, c, &boys_vals[..=max_m]);
+                        block.add_assign_at(ia, ib, -q_wa * wb[ib] * v);
+                    }
+                }
+            }
+        }
+    }
+    block
+}
+
+/// Computes the AO matrix of the external MM point-charge electrostatic potential.
+pub fn compute_point_charge_potential(
+    basis: &BasisSet,
+    charges: &[calchem_model::PointCharge],
+) -> Matrix2D {
+    let mut v_mat = Matrix2D::zeros(basis.n_ao, basis.n_ao);
+    if charges.is_empty() {
+        return v_mat;
+    }
+    use rayon::prelude::*;
+    let rows: Vec<_> = basis
+        .shells
+        .par_iter()
+        .enumerate()
+        .map(|(i, a)| {
+            basis.shells[..=i]
+                .iter()
+                .map(|b| shell_point_charge_block(a, b, charges))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (i, row) in rows.into_iter().enumerate() {
+        for (j, block) in row.into_iter().enumerate() {
+            for ia in 0..block.rows {
+                for ib in 0..block.cols {
+                    let u = basis.shells[i].ao_offset + ia;
+                    let v = basis.shells[j].ao_offset + ib;
+                    v_mat.set(u, v, block.get(ia, ib));
+                    v_mat.set(v, u, block.get(ia, ib));
+                }
+            }
+        }
+    }
+    v_mat
+}
+
+/// Computes the classical Coulomb repulsion energy between QM nuclei (with effective ECP charges)
+/// and external MM point charges: `sum_{A,M} Z_eff_A * q_M / |R_A - R_M|`.
+pub fn nuclear_point_charge_energy(
+    mol: &Molecule,
+    basis: &BasisSet,
+    charges: &[calchem_model::PointCharge],
+) -> f64 {
+    if charges.is_empty() {
+        return 0.0;
+    }
+    let mut e = 0.0;
+    for (i, atom) in mol.atoms.iter().enumerate() {
+        let z_a = basis.effective_nuclear_charge(mol, i);
+        let r_a = atom.position_bohr;
+        for pc in charges {
+            if pc.charge == 0.0 {
+                continue;
+            }
+            let dx = r_a[0] - pc.position_bohr[0];
+            let dy = r_a[1] - pc.position_bohr[1];
+            let dz = r_a[2] - pc.position_bohr[2];
+            let r = (dx * dx + dy * dy + dz * dz).sqrt();
+            if r > 1e-12 {
+                e += z_a * pc.charge / r;
+            }
+        }
+    }
+    e
+}
+
 
 /// CODATA 2018 $\alpha^2 / 2 = 1 / (2 c^2)$ relativistic fine-structure prefactor in atomic units.
 pub const ALPHA_FS_SQ_HALF: f64 = 0.5 / (137.035_999_084 * 137.035_999_084);

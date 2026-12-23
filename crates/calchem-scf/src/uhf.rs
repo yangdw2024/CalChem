@@ -140,6 +140,16 @@ pub fn uhf_with_guess_with_engines(
     opts: &ScfOptions,
     guess: Option<&crate::guess::InitialGuess>,
 ) -> Result<(UhfWavefunction, crate::ScfReusableEngines), CalcError> {
+    uhf_with_guess_and_charges_with_engines(mol, basis, opts, guess, &[])
+}
+
+pub fn uhf_with_guess_and_charges_with_engines(
+    mol: &Molecule,
+    basis: &BasisSet,
+    opts: &ScfOptions,
+    guess: Option<&crate::guess::InitialGuess>,
+    point_charges: &[calchem_model::PointCharge],
+) -> Result<(UhfWavefunction, crate::ScfReusableEngines), CalcError> {
     let use_direct = crate::should_use_direct(basis, opts);
     if use_direct {
         crate::validate_direct_resources_for_method(basis, opts, true)?;
@@ -154,13 +164,22 @@ pub fn uhf_with_guess_with_engines(
         )));
     }
 
+    if !point_charges.is_empty() {
+        calchem_int::validate_point_charges(mol, point_charges)?;
+    }
     let s = compute_overlap(basis);
     let t = compute_kinetic(basis);
     let v = compute_nuclear(basis, mol);
     let v_ecp = compute_ecp(basis);
+    let v_mm = if point_charges.is_empty() {
+        None
+    } else {
+        Some(calchem_int::compute_point_charge_potential(basis, point_charges))
+    };
     let mut h_core = Matrix2D::zeros(n, n);
     for i in 0..n * n {
-        h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
+        let vm = v_mm.as_ref().map_or(0.0, |m| m.data[i]);
+        h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i] + vm;
     }
     let cosx_engine = crate::build_cosx_stages_if_needed(mol, basis, opts, true)?;
     let fock_builder = UksFockBuilder::with_jfit_and_cosx_stages(
@@ -173,7 +192,8 @@ pub fn uhf_with_guess_with_engines(
         opts.jfit_basis,
         cosx_engine,
     )?;
-    let e_nuc = basis.nuclear_repulsion_energy(mol);
+    let e_nuc = basis.nuclear_repulsion_energy(mol)
+        + calchem_int::nuclear_point_charge_energy(mol, basis, point_charges);
 
     // Symmetric / spherical / canonical orthogonalizer
     let (x, xt, lindep_dropped_modes) =

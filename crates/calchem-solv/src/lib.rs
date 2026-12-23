@@ -12,6 +12,7 @@ pub mod gradient;
 pub mod hessian;
 pub mod matrix;
 pub mod potential;
+pub mod qmmm;
 pub mod scrf;
 pub mod smd;
 pub mod solvent;

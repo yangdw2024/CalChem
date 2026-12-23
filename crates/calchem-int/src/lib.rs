@@ -44,8 +44,10 @@ pub use giao::{
 };
 pub use one_electron::{
     compute_cross_overlap, compute_kinetic, compute_nuclear, compute_overlap,
-    compute_somf_spin_orbit_ao, compute_spin_orbit_1e_with_charges, shell_kinetic_block,
-    shell_nuclear_block, shell_nuclear_block_with_charges, shell_overlap_block, ALPHA_FS_SQ_HALF,
+    compute_point_charge_potential, compute_somf_spin_orbit_ao, compute_spin_orbit_1e_with_charges,
+    nuclear_point_charge_energy, shell_kinetic_block, shell_nuclear_block,
+    shell_nuclear_block_with_charges, shell_overlap_block, shell_point_charge_block,
+    validate_point_charges, ALPHA_FS_SQ_HALF,
 };
 pub use primitive::{kinetic_primitive, nuclear_vrr, overlap_1d, overlap_primitive, GaussianPair};
 pub use ris_aux::{

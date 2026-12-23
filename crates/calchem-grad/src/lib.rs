@@ -3,6 +3,7 @@ pub mod hessian_derivs;
 pub mod mp2_grad;
 pub mod tddft_grad;
 
+pub use derivatives::point_charge_gradients;
 pub use hessian_derivs::{
     dipole_deriv_explicit, eri_4c_skeleton_and_hessian, eri_4c_skeleton_and_hessian_uhf,
     nuclear_repulsion_hessian, one_electron_hessian_and_skeleton, OneElectronHessianResult,
