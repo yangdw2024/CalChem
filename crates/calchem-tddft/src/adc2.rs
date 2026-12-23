@@ -492,72 +492,112 @@ fn contract_doubles_schur_complement(
         }
     }
 
-    let mut w_ij = vec![0.0f64; vv_size];
-    let mut w_ji = vec![0.0f64; vv_size];
-    let mut y_ij = vec![0.0f64; vv_size];
-    let mut sp_tmp = vec![0.0f64; vv_stride];
+    // Slab-batched BLAS-3 contraction over `(i_blk, j_blk)`:
+    // Replaces 3 tiny `(n_vir x n_vir)` DGEMMs per `(i, j)` pair with 3 large slab DGEMMs
+    // per `(i_blk, j_blk)` tile (2 when diagonal tile `i_blk == j_blk`), capped strictly at
+    // `SLAB_BUDGET_BYTES` per temporary tile so resident memory stays bounded with zero O(N^4).
+    const SLAB_BUDGET_BYTES: usize = 32usize << 20;
+    let bytes_per_pair = vv_size.saturating_mul(std::mem::size_of::<f64>()).max(1);
+    let max_pairs_per_slab = (SLAB_BUDGET_BYTES / bytes_per_pair).max(1);
+    let j_chunk = max_pairs_per_slab.min(n_act.max(1));
+    let i_chunk = (max_pairs_per_slab / j_chunk).max(1).min(n_act.max(1));
+    let max_m_i = i_chunk * n_vir;
+    let max_m_j = j_chunk * n_vir;
+
+    let mut w_ij_buf = vec![0.0f64; max_m_i * max_m_j];
+    let mut w_ji_buf = vec![0.0f64; max_m_j * max_m_i];
+    let mut y_buf = vec![0.0f64; max_m_i * max_m_j];
+    let mut sp_tmp = vec![0.0f64; max_m_i * n_aux_eff];
     let mut sigma_p = vec![0.0f64; n_act * n_vir * n_aux_eff];
     let mut d2_norm_sq = 0.0f64;
     let os_sign = if triplet { -1.0 } else { 1.0 };
 
-    for i in 0..n_act {
-        let p_i = &p_ov_q[i * vv_stride..(i + 1) * vv_stride];
-        let b_i = &b_ov[i * vv_stride..(i + 1) * vv_stride];
-        for j in 0..n_act {
-            let p_j = &p_ov_q[j * vv_stride..(j + 1) * vv_stride];
-            let b_j = &b_ov[j * vv_stride..(j + 1) * vv_stride];
+    let mut i0 = 0usize;
+    while i0 < n_act {
+        let len_i = i_chunk.min(n_act - i0);
+        let m_i = len_i * n_vir;
+        let p_i_blk = &p_ov_q[i0 * vv_stride..(i0 + len_i) * vv_stride];
+        let b_i_blk = &b_ov[i0 * vv_stride..(i0 + len_i) * vv_stride];
+        let sp_slice = &mut sp_tmp[..m_i * n_aux_eff];
 
+        let mut j0 = 0usize;
+        while j0 < n_act {
+            let len_j = j_chunk.min(n_act - j0);
+            let m_j = len_j * n_vir;
+            let p_j_blk = &p_ov_q[j0 * vv_stride..(j0 + len_j) * vv_stride];
+            let b_j_blk = &b_ov[j0 * vv_stride..(j0 + len_j) * vv_stride];
+
+            let w_ij_slice = &mut w_ij_buf[..m_i * m_j];
             matmul_nt_maybe_gpu(
-                n_vir, n_vir, n_aux_eff, p_i, b_j, &mut w_ij, use_gpu, gpu_k, gpu_fb,
+                m_i, m_j, n_aux_eff, p_i_blk, b_j_blk, w_ij_slice, use_gpu, gpu_k, gpu_fb,
             )?;
-            if i == j {
-                w_ji.copy_from_slice(&w_ij);
+
+            let is_diag_tile = i0 == j0 && len_i == len_j;
+            let w_ji_view: &[f64] = if is_diag_tile {
+                w_ij_slice
             } else {
+                let w_ji_slice = &mut w_ji_buf[..m_j * m_i];
                 matmul_nt_maybe_gpu(
-                    n_vir, n_vir, n_aux_eff, p_j, b_i, &mut w_ji, use_gpu, gpu_k, gpu_fb,
+                    m_j, m_i, n_aux_eff, p_j_blk, b_i_blk, w_ji_slice, use_gpu, gpu_k, gpu_fb,
                 )?;
-            }
+                w_ji_slice
+            };
 
-            let e_ij = eps_occ[i] + eps_occ[j];
-            for a in 0..n_vir {
-                let row_a = a * n_vir;
-                for b in 0..n_vir {
-                    let denom = omega - (eps_vir[a] + eps_vir[b] - e_ij);
-                    let safe_denom = if denom.abs() < 1e-4 {
-                        if denom < 0.0 { -1e-4 } else { 1e-4 }
-                    } else {
-                        denom
-                    };
-                    let inv_d = 1.0 / safe_denom;
-                    let wab = w_ij[row_a + b];
-                    let wji_ba = w_ji[b * n_vir + a];
-                    let u_os = wab + os_sign * wji_ba;
-                    let z_os = u_os * inv_d;
+            let y_slice = &mut y_buf[..m_i * m_j];
+            for li in 0..len_i {
+                let i = i0 + li;
+                let e_i = eps_occ[i];
+                let row_i_base = li * n_vir;
+                for lj in 0..len_j {
+                    let j = j0 + lj;
+                    let e_ij = e_i + eps_occ[j];
+                    let col_j_base = lj * n_vir;
+                    for a in 0..n_vir {
+                        let ea = eps_vir[a];
+                        let w_row_a = (row_i_base + a) * m_j + col_j_base;
+                        let wji_row_a = (col_j_base + a) * m_i + row_i_base;
+                        for b in 0..n_vir {
+                            let denom = omega - (ea + eps_vir[b] - e_ij);
+                            let safe_denom = if denom.abs() < 1e-4 {
+                                if denom < 0.0 { -1e-4 } else { 1e-4 }
+                            } else {
+                                denom
+                            };
+                            let inv_d = 1.0 / safe_denom;
+                            let wab = w_ij_slice[w_row_a + b];
+                            let wji_ba = w_ji_view[(col_j_base + b) * m_i + row_i_base + a];
+                            let u_os = wab + os_sign * wji_ba;
+                            let z_os = u_os * inv_d;
 
-                    let y_val = if c_ss.abs() > 1e-12 {
-                        let wba = w_ij[b * n_vir + a];
-                        let wji_ab = w_ji[row_a + b];
-                        let u_ss = (wab + wji_ba) - (wba + wji_ab);
-                        let z_ss = u_ss * inv_d;
-                        d2_norm_sq += 0.5 * c_os * z_os * z_os + 0.25 * c_ss * z_ss * z_ss;
-                        c_os * z_os + c_ss * z_ss
-                    } else {
-                        d2_norm_sq += 0.5 * c_os * z_os * z_os;
-                        c_os * z_os
-                    };
-                    y_ij[row_a + b] = y_val;
+                            let y_val = if c_ss.abs() > 1e-12 {
+                                let wba = w_ij_slice[(row_i_base + b) * m_j + col_j_base + a];
+                                let wji_ab = w_ji_view[wji_row_a + b];
+                                let u_ss = (wab + wji_ba) - (wba + wji_ab);
+                                let z_ss = u_ss * inv_d;
+                                d2_norm_sq += 0.5 * c_os * z_os * z_os + 0.25 * c_ss * z_ss * z_ss;
+                                c_os * z_os + c_ss * z_ss
+                            } else {
+                                d2_norm_sq += 0.5 * c_os * z_os * z_os;
+                                c_os * z_os
+                            };
+                            y_slice[w_row_a + b] = y_val;
+                        }
+                    }
                 }
             }
 
-            // Back-contract into sigma_p[i] += y_ij * B_ov[j]
+            // Back-contract into sigma_p[i_blk] += Y_slab * B_ov[j_blk]
             matmul_nn_maybe_gpu(
-                n_vir, n_aux_eff, n_vir, &y_ij, b_j, &mut sp_tmp, use_gpu, gpu_k, gpu_fb,
+                m_i, n_aux_eff, m_j, y_slice, b_j_blk, sp_slice, use_gpu, gpu_k, gpu_fb,
             )?;
-            let sp_i = &mut sigma_p[i * vv_stride..(i + 1) * vv_stride];
-            for idx in 0..vv_stride {
-                sp_i[idx] += sp_tmp[idx];
+            let sp_dst = &mut sigma_p[i0 * vv_stride..(i0 + len_i) * vv_stride];
+            for idx in 0..(m_i * n_aux_eff) {
+                sp_dst[idx] += sp_slice[idx];
             }
+
+            j0 += len_j;
         }
+        i0 += len_i;
     }
 
     // Back-contract sigma_p[i, a, Q] -> sigma_1[i, c] = sum_{a,Q} sigma_p[i,a,Q]*B_vv[a,c,Q]
