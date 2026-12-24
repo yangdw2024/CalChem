@@ -420,6 +420,7 @@ impl ScfCheckpoint {
         None
     }
 
+    #[allow(dead_code)]
     pub fn summary(&self) -> Option<ScfSummary> {
         if let Some(ref wf) = self.restricted_wfn {
             return Some(ScfSummary::from(wf));

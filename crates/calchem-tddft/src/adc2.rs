@@ -14,6 +14,7 @@ use calchem_scf::mp2::{
     default_frozen_core_orbitals, matmul_nn_maybe_gpu, matmul_nt_maybe_gpu,
 };
 use calchem_tensor::{transpose, Matrix2D};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -565,47 +566,57 @@ fn contract_doubles_schur_complement(
             };
 
             let y_slice = &mut y_buf[..m_i * m_j];
-            for li in 0..len_i {
-                let i = i0 + li;
-                let e_i = eps_occ[i];
-                let row_i_base = li * n_vir;
-                for lj in 0..len_j {
-                    let j = j0 + lj;
-                    let e_ij = e_i + eps_occ[j];
-                    let col_j_base = lj * n_vir;
-                    for a in 0..n_vir {
-                        let ea = eps_vir[a];
-                        let w_row_a = (row_i_base + a) * m_j + col_j_base;
-                        let wji_row_a = (col_j_base + a) * m_i + row_i_base;
-                        for b in 0..n_vir {
-                            let denom = omega - (ea + eps_vir[b] - e_ij);
-                            let safe_denom = if denom.abs() < 1e-4 {
-                                if denom < 0.0 { -1e-4 } else { 1e-4 }
-                            } else {
-                                denom
-                            };
-                            let inv_d = 1.0 / safe_denom;
-                            let wab = w_ij_slice[w_row_a + b];
-                            let wji_ba = w_ji_view[(col_j_base + b) * m_i + row_i_base + a];
-                            let u_os = wab + os_sign * wji_ba;
-                            let z_os = u_os * inv_d;
+            let row_stride = n_vir * m_j;
+            let tile_d2: f64 = y_slice
+                .par_chunks_mut(row_stride)
+                .enumerate()
+                .map(|(li, y_li)| {
+                    let i = i0 + li;
+                    let e_i = eps_occ[i];
+                    let row_i_base = li * n_vir;
+                    let mut local_d2 = 0.0f64;
+                    for lj in 0..len_j {
+                        let j = j0 + lj;
+                        let e_ij = e_i + eps_occ[j];
+                        let col_j_base = lj * n_vir;
+                        for a in 0..n_vir {
+                            let ea = eps_vir[a];
+                            let w_row_a = (row_i_base + a) * m_j + col_j_base;
+                            let wji_row_a = (col_j_base + a) * m_i + row_i_base;
+                            let y_row_a = a * m_j + col_j_base;
+                            for b in 0..n_vir {
+                                let denom = omega - (ea + eps_vir[b] - e_ij);
+                                let safe_denom = if denom.abs() < 1e-4 {
+                                    if denom < 0.0 { -1e-4 } else { 1e-4 }
+                                } else {
+                                    denom
+                                };
+                                let inv_d = 1.0 / safe_denom;
+                                let wab = w_ij_slice[w_row_a + b];
+                                let wji_ba = w_ji_view[(col_j_base + b) * m_i + row_i_base + a];
+                                let u_os = wab + os_sign * wji_ba;
+                                let z_os = u_os * inv_d;
 
-                            let y_val = if c_ss.abs() > 1e-12 {
-                                let wba = w_ij_slice[(row_i_base + b) * m_j + col_j_base + a];
-                                let wji_ab = w_ji_view[wji_row_a + b];
-                                let u_ss = (wab + wji_ba) - (wba + wji_ab);
-                                let z_ss = u_ss * inv_d;
-                                d2_norm_sq += 0.5 * c_os * z_os * z_os + 0.25 * c_ss * z_ss * z_ss;
-                                c_os * z_os + c_ss * z_ss
-                            } else {
-                                d2_norm_sq += 0.5 * c_os * z_os * z_os;
-                                c_os * z_os
-                            };
-                            y_slice[w_row_a + b] = y_val;
+                                let y_val = if c_ss.abs() > 1e-12 {
+                                    let wba = w_ij_slice[(row_i_base + b) * m_j + col_j_base + a];
+                                    let wji_ab = w_ji_view[wji_row_a + b];
+                                    let u_ss = (wab + wji_ba) - (wba + wji_ab);
+                                    let z_ss = u_ss * inv_d;
+                                    local_d2 +=
+                                        0.5 * c_os * z_os * z_os + 0.25 * c_ss * z_ss * z_ss;
+                                    c_os * z_os + c_ss * z_ss
+                                } else {
+                                    local_d2 += 0.5 * c_os * z_os * z_os;
+                                    c_os * z_os
+                                };
+                                y_li[y_row_a + b] = y_val;
+                            }
                         }
                     }
-                }
-            }
+                    local_d2
+                })
+                .sum();
+            d2_norm_sq += tile_d2;
 
             // Back-contract into sigma_p[i_blk] += Y_slab * B_ov[j_blk]
             matmul_nn_maybe_gpu(

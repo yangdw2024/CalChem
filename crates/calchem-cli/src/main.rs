@@ -4,6 +4,7 @@ use calchem_model::{symbol_from_atomic_number, Atom, Molecule, ScfOptions, ScfSu
 use calchem_opt::{GasPoint, OptOptions, Reference};
 use calchem_tddft::SpinManifold;
 mod checkpoint;
+mod qcschema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Instant;
@@ -172,6 +173,7 @@ fn print_usage() {
          --max-line-searches N  --checkpoint FILE  --resume FILE\n\
          Output Formats:\n\
          \t--json                               Emit structured machine-readable JSON\n\
+         \t--qcschema <input.json>              Run MolSSI QCSchema AtomicInput JSON mode\n\
          \t--out <file>                         Write output to specified file\n\
          \t--write-fchk <file>                  Export Gaussian v3 formatted checkpoint (.fchk) for Multiwfn\n\
          \t--write-nto-fchk <file>              Export Natural Transition Orbital (.fchk) for target --root\n\
@@ -3904,7 +3906,13 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    if let Err(e) = run() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let res = if raw_args.iter().any(|a| a == "--qcschema") {
+        qcschema::run_qcschema_from_args(&raw_args)
+    } else {
+        run()
+    };
+    if let Err(e) = res {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }

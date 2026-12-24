@@ -83,7 +83,19 @@ pub fn validate_direct_resources_for_method(
     // Includes orthogonalization/eigensolver copies, commutators, final polishing
     // and incremental-build state. This is an admission estimate, not an allocator quota.
     let state_matrices = if is_open_shell { 56u128 } else { 36u128 };
-    let diis_matrices = (opts.diis_max_vecs.max(6) as u128) * (if is_open_shell { 8 } else { 4 });
+    let diis_max_vecs = opts.diis_max_vecs.max(6) as u128;
+    let diis_ram_bytes = 2u128 * diis_max_vecs * n * n * 8 * (if is_open_shell { 2 } else { 1 });
+    let max_diis_ram: u128 = std::env::var("CALCHEM_MAX_DIIS_RAM_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64 * 1024 * 1024);
+    let diis_disk_spilled = opts.diis_disk || diis_ram_bytes > max_diis_ram;
+    let diis_matrices = if diis_disk_spilled {
+        // DiskDiisStore keeps only current push/extrapolate scratch matrices in RAM
+        if is_open_shell { 8u128 } else { 4u128 }
+    } else {
+        diis_max_vecs * (if is_open_shell { 8 } else { 4 })
+    };
     let threads = rayon::current_num_threads().max(1) as u128;
     let worker_channels = if is_open_shell { 2u128 } else { 1u128 };
     let accumulator_matrices = threads * worker_channels;
