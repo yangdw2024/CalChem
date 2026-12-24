@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "calchem-qc"
-version = "0.6.0"
+version = "0.8.0"
 description = "Lightweight Python CLI wrapper for CalChem — pure Rust (+ optional CUDA) quantum chemistry engine"
 readme = "README.md"
 license = { text = "Apache-2.0" }

@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use this software in your research, please cite it as below."
 type: software
 title: "CalChem: Native Rust and CUDA Quantum Chemistry Engine"
-version: "0.7.0"
-date-released: "2026-12-17"
+version: "0.8.0"
+date-released: "2026-12-24"
 license: "Apache-2.0"
 repository-code: "https://github.com/yangdw2024/CalChem"
 url: "https://github.com/yangdw2024/CalChem"

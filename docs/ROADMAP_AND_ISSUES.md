@@ -1,7 +1,7 @@
 # CalChem 全量问题台账与分阶段推进总规划
 
-> **生效日期**：2026-12-17（`v0.7.0` 封板准备版）  
-> **当前基线**：`v0.7.0`（M1~M5 全量合入：cuBLAS/cuSOLVER 线性代数与 250–300 原子扩展、T1/D1 激发态梯度与根追踪、SOMF SOC、Multiwfn NTO/空穴-电子导出、`cLR-PCM`、Marcus `V_DA`、纯 Rust + GPU `RI-MP2`/`SCS-MP2`、双杂化 `B2PLYP`/`ωB2PLYP` 与重元素 `def2-ECP`）。  
+> **生效日期**：2026-12-24（`v0.8.0` 封板准备版）  
+> **当前基线**：`v0.8.0`（在 `v0.7.0` M1~M5 基础上合入 `v0.8.0` M1~M5：cuBLAS/cuSOLVER 线性代数、`RI-ADC(2)`/`SOS-ADC(2)`、`TDDFT-ris`/`TDA-ris`、SCF/CPKS/TDDFT checkpoint/resume、QCSchema JSON CLI 模式、ASE Calculator 与 GROMACS-to-QM/MM 桥接，以及 465 原子受限显存流式验证）。  
 > **强制前置约束**：本规划下的一切研发、测试、基准对比与汇报，必须无条件遵守仓库根目录最高执行铁律 [AGENTS.md](file:///E:/YDW/Trae_Gaussian/AGENTS.md)。
 
 ---

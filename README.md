@@ -7,9 +7,9 @@ Pure Rust (+ optional multi-architecture CUDA) quantum chemistry CLI engine for 
 
 ![CalChem Pure-Rust B3LYP/6-31G(d) H2O SCF Live Demo (78.5 ms)](docs/media/demo.gif)
 
-> **Current Release (`v0.7.0`)**: Native pure Rust (+ optional multi-architecture CUDA `sm_80/86/89/90/120` + PTX fallback) `calchem_cli` engine paired with a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.7.0` in `npm/`).
-> - Frozen `v0.7.0` Windows Release binary (`target/release/calchem_cli.exe`, `54,931,456` bytes): SHA256 `07730AC27799F95BE14AB98E1FCB342374504873DDE22761B21F3FD9AE655B98` (`NewerThanExeCount = 0`).
-> - All 14 `crates/*/Cargo.toml` manifests, root `Cargo.toml`, `Cargo.lock`, `npm/package.json`, `CITATION.cff`, and `calchem_cli --version` are aligned at `0.7.0`.
+> **Current Release (`v0.8.0`)**: Native pure Rust (+ optional multi-architecture CUDA `sm_80/86/89/90/120` + PTX fallback) `calchem_cli` engine paired with a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.8.0` in `npm/`).
+> - Frozen `v0.8.0` Windows Release binary (`target/release/calchem_cli.exe`, `57,331,712` bytes): SHA256 `D89FCA9713C15C038C7FFE9E12342EE6C9553B94A86F132A19B1B1836C4D5A2A` (`NewerThanExeCount = 0`).
+> - All 14 `crates/*/Cargo.toml` manifests, root `Cargo.toml`, `Cargo.lock`, `npm/package.json`, `pypi/pyproject.toml`, `CITATION.cff`, and `calchem_cli --version` are aligned at `0.8.0`.
 
 ---
 

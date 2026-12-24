@@ -1,14 +1,15 @@
-# Native Scientific Method Boundaries — `v0.7.0`
+# Native Scientific Method Boundaries — `v0.8.0`
 
-This document records the exact verified scope, approximations, defaults, and known limitations of the native pure Rust (+ optional multi-architecture CUDA) CalChem engine in `v0.7.0`.
+This document records the exact verified scope, approximations, defaults, and known limitations of the native pure Rust (+ optional multi-architecture CUDA) CalChem engine in `v0.8.0`.
 
 ---
 
 ## 1. Architecture & Packaging
 
-- CalChem is a 14-crate pure Rust workspace (`calchem-cli` native executable, all 14 crates + root `Cargo.toml` + `Cargo.lock` + `CITATION.cff` aligned at `0.7.0`) with optional multi-architecture CUDA acceleration (`calchem-cuda`: `sm_80;sm_86;sm_89;sm_90;sm_120` + PTX fallback) and a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.7.0` in `npm/`).
-- CalChem ships strictly as a native binary (`calchem_cli`) with no Python extension bindings or PyPI distribution.
-- Frozen `v0.7.0` Windows Release binary: `target/release/calchem_cli.exe` (`54,931,456` bytes, SHA256 `07730AC27799F95BE14AB98E1FCB342374504873DDE22761B21F3FD9AE655B98`, `NewerThanExeCount = 0`).
+- CalChem is a 14-crate pure Rust workspace (`calchem-cli` native executable, all 14 crates + root `Cargo.toml` + `Cargo.lock` + `npm/package.json` + `pypi/pyproject.toml` + `CITATION.cff` aligned at `0.8.0`) with optional multi-architecture CUDA acceleration (`calchem-cuda`: `sm_80;sm_86;sm_89;sm_90;sm_120` + PTX fallback) and a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.8.0` in `npm/`).
+- Standard **MolSSI `QCSchema` JSON CLI mode** (`--qcschema <input.json>`): accepts `qcschema_input` v1 (`energy | gradient | hessian`) and emits `qcschema_output` v1 with `provenance.creator = "CalChem"`, paired with zero-dependency Python bridges in `tools/calchem-ase/` (ASE `CalChemCalculator`) and `tools/gmx_to_qmmm.py` (GROMACS `.gro`/`.top`/`.itp` neutral-group QM/MM splitter with Link-Atom annotations for `--point-charges`).
+- CalChem ships strictly as a native binary (`calchem_cli`) with no compiled Python extension bindings.
+- Frozen `v0.8.0` Windows Release binary: `target/release/calchem_cli.exe` (`57,331,712` bytes, SHA256 `D89FCA9713C15C038C7FFE9E12342EE6C9553B94A86F132A19B1B1836C4D5A2A`, `NewerThanExeCount = 0`).
 
 ---
 
@@ -45,4 +46,23 @@ This document records the exact verified scope, approximations, defaults, and kn
 - **DFT grids**: Stratmann–Scuseria–Frisch (`SSF`, `a = 0.64`) with pruned `(99, 590)` `UltraFine` grids and automatic `Fine` expansion for diffuse shells.
 - **Dispersion**: Two-body Grimme `D3(BJ)` / `D3(0)` (`--disp d3bj|d3zero`) and `D4` (`--disp d4`).
 - **CUDA GPU acceleration (`--gpu`)**: Multi-architecture fatbin (`sm_80/86/89/90/120` + PTX) covers Direct-4c Fock (`L <= 3` F-shells), auto-FP32/FP64 RI-J 3c streaming, GPU-resident `RIJCOSX`, GPU cuBLAS/cuSOLVER linalg, GPU `Vxc`/`Fxc`, fused `S1`/excited-state gradients, and `RI-MP2` cuBLAS GEMM contractions (36-atom `1_DNTT` `RI-MP2/def2-SVP --gpu`: `25.56 s`, `1,599` kernels, `0` fallbacks).
-- **Memory & VRAM admission bounds**: `CALCHEM_MAX_MEMORY_BYTES` (default 8 GiB), `CALCHEM_MAX_ERI_BYTES` (default 4 GiB), `CALCHEM_MAX_FXC_BYTES`, and `CALCHEM_MAX_GPU_MEM_MB`.
+- **Memory & VRAM admission bounds**: `CALCHEM_MAX_MEMORY_BYTES` (default 8 GiB), `CALCHEM_MAX_ERI_BYTES` (default 4 GiB), `CALCHEM_MAX_FXC_BYTES`, `CALCHEM_MAX_DIIS_RAM_BYTES` (default 64 MB, automatic `DiskDiisStore` spill), and `CALCHEM_MAX_GPU_MEM_MB`.
+
+---
+
+## 5. `v0.8.0` Verified Highlights & Honest Deferred Boundaries (`M1`–`M5`)
+
+- **Excited States (`RI-ADC(2)` / `SOS-ADC(2)`, `TDDFT-ris` / `TDA-ris`)**:
+  - Added `RI-ADC(2)` / `SOS-ADC(2)` (rayon-parallelized doubles scaling/norm in `adc2.rs`) and `TDDFT-ris` / `TDA-ris` with SCF/CPKS/TDDFT checkpoint/resume and overlap-based root tracking.
+  - **`M_11^(2,C)` term deferred**: reverted pending canonical external `RI-ADC(2)` reference (local `ORCA 6.1.1` lacks canonical `RI-ADC(2)` and local Python lacks `pyscf`).
+  - Verified M3/M4 GPU baselines: `PNA` `RI-ADC(2)` `160.38 s` (`scf=1.76 s`, `post_scf=158.61 s`, `gk=3838`, `fb=0`); `D18` `TDA-ris` `297.50 s` (`scf=132.54 s`, `post_scf=164.96 s`, `gk=3240`, `fb=0`).
+  - Honest compute limits: `1_DNTT` `RI-ADC(2)` hits 300 s timeout; `D18` `LR-ris` hits 360 s timeout at `6.5–6.7 GiB` VRAM; `polar --gpu` gracefully falls back to CPU when `--rij --cosx` are omitted; GIAO 2e integrals remain CPU-only.
+- **465-Atom Consumer GPU Scaling (`opv_ptq10_d18_465.xyz`, `3,907 AO`, `1,856 shells`, `SHA256=07211A99...3F3B`)**:
+  - Built on Ryzen 7 9700X (16 GB RAM) + RTX 5060 Ti 8 GB (`sm_120`).
+  - `auto-jfit` requires a `20.43 GB` (`20,433,936,984` bytes) RI-J metric workspace and is cleanly rejected before SCF under the 8 GB budget.
+  - Switching to `--aux-basis def2-jfit-f` passes admission and runs with bounded streaming memory and **zero OOM**:
+    - `PBE/6-31G(d) Fine --rij --aux-basis def2-jfit-f --gpu`: `peak_vram = 3,580 MiB (3.50 GiB)`, `peak_ram = 3,979.8 MB (3.89 GiB)` (`TIMEOUT` at `600 s` wall cap — compute-bound, not memory-bound).
+    - `B3LYP/6-31G(d) Fine --rijcosx --aux-basis def2-jfit-f --gpu`: `peak_vram = 4,094 MiB (4.00 GiB)`, `peak_ram = 5,919.8 MB (5.78 GiB)` (`TIMEOUT` at `900 s` wall cap — compute-bound, not memory-bound).
+- **QCSchema CLI & Ecosystem Bridges (`M5a`)**:
+  - `--qcschema <input.json>` (`crates/calchem-cli/src/qcschema.rs`) validates `schema_name == "qcschema_input"` and `schema_version == 1`, supports `energy | gradient | hessian`, and emits `qcschema_output` v1 (`provenance.creator = "CalChem"`).
+  - Zero-dependency pure-Python bridges: `tools/calchem-ase/` (`CalChemCalculator` with stdlib fallback) and `tools/gmx_to_qmmm.py` (neutral-group cutoff & Link-Atom annotation for `--point-charges`).
