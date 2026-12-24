@@ -39,8 +39,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Run Python Verifier Contract Tests
-        run: python -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Run Python Verifier & Ecosystem Bridge Tests
+        run: |
+          python -m unittest discover -s scripts -p "test_*.py" -v
+          python -m unittest discover -s tools/calchem-ase -p "test_*.py" -v
+          python -m unittest discover -s tools -p "test_gmx_to_qmmm.py" -v
       - uses: actions/setup-node@v4
         with:
           node-version: "20"

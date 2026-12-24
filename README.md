@@ -1,9 +1,25 @@
+<div align="center">
+
 # CalChem
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24931948.svg)](https://doi.org/10.5281/zenodo.24931948)
-[![Release](https://img.shields.io/github/v/release/yangdw2024/CalChem?style=flat-square&color=2563eb&label=Release)](https://github.com/yangdw2024/CalChem/releases) [![CI](https://img.shields.io/github/actions/workflow/status/yangdw2024/CalChem/ci.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=CI)](https://github.com/yangdw2024/CalChem/actions/workflows/ci.yml) [![Website](https://img.shields.io/badge/Website-Live_Portal-2563eb?style=flat-square&logo=githubpages&logoColor=white)](https://yangdw2024.github.io/CalChem/) [![License](https://img.shields.io/github/license/yangdw2024/CalChem?style=flat-square)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-475569?style=flat-square)](https://yangdw2024.github.io/CalChem/)
+**Native Pure Rust + Multi-Architecture CUDA Quantum Chemistry Engine**
 
-Pure Rust (+ optional multi-architecture CUDA) quantum chemistry CLI engine for molecular SCF, analytical gradients, `DLC` geometry optimization, gas & liquid-phase harmonic frequencies, closed-shell & open-shell TD-DFT, `S1`/root excited-state optimization, continuum solvation, and Gaussian v3 `.fchk` export.
+[![CI](https://github.com/yangdw2024/CalChem/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/yangdw2024/CalChem/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/calchem-qc.svg)](https://pypi.org/project/calchem-qc/)
+[![npm](https://img.shields.io/npm/v/@yangdw2024/calchem.svg)](https://www.npmjs.com/package/@yangdw2024/calchem)
+[![License](https://img.shields.io/github/license/yangdw2024/CalChem?style=flat-square)](LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24931948.svg)](https://doi.org/10.5281/zenodo.24931948)
+[![Release](https://img.shields.io/github/v/release/yangdw2024/CalChem?style=flat-square&color=2563eb&label=Release)](https://github.com/yangdw2024/CalChem/releases)
+[![Website](https://img.shields.io/badge/Website-Live_Portal-2563eb?style=flat-square&logo=githubpages&logoColor=white)](https://yangdw2024.github.io/CalChem/)
+[![Platform](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-475569?style=flat-square)](https://yangdw2024.github.io/CalChem/)
+
+[Method Boundaries](docs/NATIVE_METHOD_BOUNDARIES.md) | [Roadmap & Issues](docs/ROADMAP_AND_ISSUES.md) | [Changelog](CHANGELOG.md) | [ASE Bridge](tools/calchem-ase/README.md)
+
+</div>
+
+---
+
+Pure Rust (+ optional multi-architecture CUDA `sm_80/86/89/90/120` + PTX fallback) quantum chemistry CLI engine for molecular SCF, `RI-MP2`/`SCS-MP2`, double-hybrids, analytical gradients & Hessians, `DLC` optimization, `CI-NEB`/`NEB-TS`, `QM/MM`, `BO-AIMD`, spectra (`GIAO NMR`, `ECD/ORD`, `Raman`, `TVCF`), closed/open-shell TD-DFT, `RI-ADC(2)`/`TDDFT-ris`, `QCSchema` JSON interop, and Gaussian v3 `.fchk` export.
 
 ![CalChem Pure-Rust B3LYP/6-31G(d) H2O SCF Live Demo (78.5 ms)](docs/media/demo.gif)
 

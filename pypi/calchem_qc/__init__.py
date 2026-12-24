@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Sequence
 
-__version__ = "0.6.0"
+__version__ = "0.8.0"
 
 
 class CalChemBinaryNotFoundError(FileNotFoundError):
