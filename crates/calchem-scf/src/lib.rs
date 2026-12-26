@@ -1,24 +1,30 @@
+pub mod casscf;
 pub mod ccsd;
 pub mod ccsd_t;
 pub mod diis;
+pub mod fci;
 pub mod fock_builder;
 pub mod guess;
 pub mod mp2;
+pub mod nevpt2;
 pub mod rhf;
 pub mod rks;
 pub mod stability;
 pub mod uhf;
 pub mod uks;
 
+pub use casscf::{run_casscf, CasscfOptions, CasscfResult, CasscfStateSummary};
 pub use ccsd::{
     ri_rccsd_t, ri_uccsd_t, CcsdCheckpointData, DominantT1, DominantT2, RiCcsdOptions, RiCcsdResult,
 };
 pub use diis::DiisState;
+pub use fci::{compute_rdm1, compute_rdm12, compute_rdm3, natural_orbitals, validate_cas_spin, FciRoot, FciSolver, FciSpace};
 pub use fock_builder::{
     CosxStageEngines, RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder,
 };
 pub use guess::{sad_guess, sad_guess_uhf, InitialGuess};
 pub use mp2::{default_frozen_core_orbitals, ri_rmp2, ri_ump2, RiMp2Result};
+pub use nevpt2::{run_sc_nevpt2, Nevpt2Result, Nevpt2StateResult, Nevpt2Subspaces};
 pub use rhf::{rhf, rhf_with_guess, rhf_with_guess_and_charges_with_engines, rhf_with_guess_with_engines};
 pub use rks::{
     rks, rks_with_grid, rks_with_grid_and_guess, rks_with_grid_and_guess_and_charges_with_engines,

@@ -42,6 +42,8 @@ enum Method {
     RccsdT,
     Uccsd,
     UccsdT,
+    Casscf,
+    Nevpt2,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,10 @@ struct CliArgs {
     hole_electron: bool,
     scs_mp2: bool,
     full_core: bool,
+    cas_electrons: Option<usize>,
+    cas_orbitals: Option<usize>,
+    sa_states: usize,
+    cas_active_indices: Option<Vec<usize>>,
     frag_split: Option<usize>,
     counterpoise: bool,
     threads: Option<usize>,
@@ -133,7 +139,11 @@ fn print_usage() {
          Task Selection:\n\
          \t--task <energy|grad|opt|ts|freq|tddft|coupling|polar|vibronic|nmr> (default: energy)\n\n\
          Electronic Structure Options:\n\
-         \t--method <rks|uks|rhf|uhf|rmp2|ump2|ccsd|ccsd(t)|uccsd|uccsd(t)> (default: rks)\n\
+         \t--method <rks|uks|rhf|uhf|rmp2|ump2|ccsd|ccsd(t)|uccsd|uccsd(t)|casscf|nevpt2> (default: rks)\n\
+         \t--cas-electrons <uint>               Number of active electrons for CASSCF/SC-NEVPT2\n\
+         \t--cas-orbitals <uint>                Number of active spatial orbitals for CASSCF/SC-NEVPT2\n\
+         \t--sa-states <uint>                   Number of equal-weight SA-CASSCF states (default: 1)\n\
+         \t--cas-active-indices <i,j,...>       0-based initial MO indices for active space\n\
          \t--scs-mp2                            Use Grimme SCS-MP2 scaling (c_OS=6/5, c_SS=1/3)\n\
          \t--frozen-core                        Freeze core orbitals in RI-MP2/RI-CCSD (default)\n\
          \t--full-core                          Correlate all core orbitals in RI-MP2/RI-CCSD/double-hybrids\n\
@@ -273,6 +283,11 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut hole_electron = false;
     let mut scs_mp2 = false;
     let mut full_core = false;
+    let mut cas_electrons: Option<usize> = None;
+    let mut cas_orbitals: Option<usize> = None;
+    let mut sa_states = 1usize;
+    let mut sa_states_set = false;
+    let mut cas_active_indices: Option<Vec<usize>> = None;
     let mut frag_split: Option<usize> = None;
     let mut counterpoise = false;
     let mut nstates_set = false;
@@ -358,6 +373,8 @@ fn parse_args() -> Result<CliArgs, String> {
                     "ccsd(t)" | "rccsd(t)" | "ri-ccsd(t)" | "ri-rccsd(t)" => Method::RccsdT,
                     "uccsd" | "ri-uccsd" => Method::Uccsd,
                     "uccsd(t)" | "ri-uccsd(t)" => Method::UccsdT,
+                    "casscf" | "sa-casscf" | "cas" => Method::Casscf,
+                    "nevpt2" | "sc-nevpt2" | "scnevpt2" => Method::Nevpt2,
                     _ => return Err(format!("Unsupported method '{v}'")),
                 };
             }
@@ -663,6 +680,39 @@ fn parse_args() -> Result<CliArgs, String> {
             "--hole-electron" => hole_electron = true,
             "--scs-mp2" => scs_mp2 = true,
             "--full-core" => full_core = true,
+            "--cas-electrons" | "--cas-ne" => {
+                cas_electrons = Some(
+                    next_val(&mut i, "--cas-electrons")?
+                        .parse::<usize>()
+                        .map_err(|e| format!("Invalid --cas-electrons value: {e}"))?,
+                );
+            }
+            "--cas-orbitals" | "--cas-no" => {
+                cas_orbitals = Some(
+                    next_val(&mut i, "--cas-orbitals")?
+                        .parse::<usize>()
+                        .map_err(|e| format!("Invalid --cas-orbitals value: {e}"))?,
+                );
+            }
+            "--sa-states" => {
+                sa_states = positive_count(&next_val(&mut i, "--sa-states")?, "--sa-states")?;
+                sa_states_set = true;
+            }
+            "--cas-active-indices" => {
+                let raw = next_val(&mut i, "--cas-active-indices")?;
+                let mut idxs = Vec::new();
+                for tok in raw.split(',') {
+                    let t = tok.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let v = t
+                        .parse::<usize>()
+                        .map_err(|e| format!("Invalid index '{t}' in --cas-active-indices: {e}"))?;
+                    idxs.push(v);
+                }
+                cas_active_indices = Some(idxs);
+            }
             "--frag-split" => frag_split = Some(positive_count(&next_val(&mut i, "--frag-split")?, "--frag-split")?),
             "--cp" | "--counterpoise" => counterpoise = true,
             "--state-init" => state_init = Some(next_val(&mut i, "--state-init")?),
@@ -890,6 +940,33 @@ fn parse_args() -> Result<CliArgs, String> {
     } else if state_init.is_some() || state_final.is_some() || soc_json.is_some() || vibronic_kind.is_some() || spectrum_csv.is_some() {
         return Err("--state-init/--state-final/--soc-json/--vibronic-kind/--spectrum-csv require --task vibronic".into());
     }
+    let is_cas_cli = matches!(method, Method::Casscf | Method::Nevpt2);
+    if !is_cas_cli && (cas_electrons.is_some() || cas_orbitals.is_some() || sa_states_set || cas_active_indices.is_some()) {
+        return Err("--cas-electrons/--cas-orbitals/--sa-states/--cas-active-indices require --method casscf or --method nevpt2".into());
+    }
+    if is_cas_cli {
+        if cas_electrons.is_none() || cas_orbitals.is_none() {
+            return Err("--method casscf/nevpt2 requires both --cas-electrons <ne> and --cas-orbitals <no>".into());
+        }
+        if task != Task::Energy {
+            return Err(format!(
+                "Method '{:?}' currently supports single-point energy (--task energy) only; analytic gradients, optimization, frequencies, and TD-DFT are not yet implemented",
+                method
+            ));
+        }
+        if solv_model.is_some() {
+            return Err("CASSCF / SC-NEVPT2 does not currently support implicit solvation (--solv)".into());
+        }
+        if let Some(ref idxs) = cas_active_indices {
+            if idxs.len() != cas_orbitals.unwrap() {
+                return Err(format!(
+                    "--cas-active-indices length ({}) must equal --cas-orbitals ({})",
+                    idxs.len(),
+                    cas_orbitals.unwrap()
+                ));
+            }
+        }
+    }
     let input_path = if task == Task::Vibronic { input_path.unwrap_or_default() } else { input_path.ok_or_else(|| "Missing input .gjf/.xyz file path".to_string())? };
     Ok(CliArgs {
         input_path,
@@ -918,7 +995,7 @@ fn parse_args() -> Result<CliArgs, String> {
         solv_neq,
         solv_clr,
         dispersion,
-        tda, td_approx, adc2_sos, spin, root, root_track, soc, hole_electron, scs_mp2, full_core, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume, frame,
+        tda, td_approx, adc2_sos, spin, root, root_track, soc, hole_electron, scs_mp2, full_core, cas_electrons, cas_orbitals, sa_states, cas_active_indices, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume, frame,
         nstates,
         opt_max_cycles,
         json,
@@ -1641,9 +1718,27 @@ fn run() -> Result<(), String> {
         );
     }
 
+    let is_cas = matches!(cli.method, Method::Casscf | Method::Nevpt2);
+    let is_nevpt2 = cli.method == Method::Nevpt2;
+    if is_cas {
+        let ne = cli.cas_electrons.unwrap();
+        let no = cli.cas_orbitals.unwrap();
+        calchem_scf::validate_cas_spin(ne, no, mol.multiplicity)
+            .map_err(|e| e.to_string())?;
+        let (na_e, nb_e) = basis.validate_uhf_valence(&mol).map_err(|e| e.to_string())?;
+        let n_tot_e = na_e + nb_e;
+        if n_tot_e < ne || (n_tot_e - ne) % 2 != 0 {
+            return Err(format!(
+                "Invalid active space CAS({ne},{no}) for molecule with {n_tot_e} electrons (difference must be even and non-negative)"
+            ));
+        }
+    }
     let reference = match cli.method {
         Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => Reference::Rhf,
         Method::Uhf | Method::Ump2 | Method::Uccsd | Method::UccsdT => Reference::Uhf,
+        Method::Casscf | Method::Nevpt2 => {
+            if mol.multiplicity == 1 { Reference::Rhf } else { Reference::Uhf }
+        }
         Method::Rks => Reference::Rks(xc),
         Method::Uks => Reference::Uks(xc),
     };
@@ -2220,6 +2315,8 @@ fn run() -> Result<(), String> {
             let method_str = match cli.method {
                 Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => "rhf",
                 Method::Uhf | Method::Ump2 | Method::Uccsd | Method::UccsdT => "uhf",
+                Method::Casscf => "casscf",
+                Method::Nevpt2 => "nevpt2",
                 Method::Rks => "rks",
                 Method::Uks => "uks",
             };
@@ -2652,6 +2749,172 @@ fn run() -> Result<(), String> {
             e_disp = d_val;
             e_gcp = g_val;
             final_energy = point.energy() + corr_tot;
+            if is_cas && cli.task == Task::Energy {
+                let ne = cli.cas_electrons.unwrap();
+                let no = cli.cas_orbitals.unwrap();
+                let (na_e, nb_e) = basis.validate_uhf_valence(&mol).map_err(|e| e.to_string())?;
+                let n_tot_e = na_e + nb_e;
+                let c_init = match &point {
+                    GasPoint::Restricted(wfn, _, _) => {
+                        let stride = wfn.mo_row_stride().unwrap_or(wfn.n_ao);
+                        let mut c_mat = calchem_tensor::Matrix2D::zeros(wfn.n_ao, wfn.n_mo);
+                        for mu in 0..wfn.n_ao {
+                            for i in 0..wfn.n_mo {
+                                c_mat.set(mu, i, wfn.mo_coefficients[mu * stride + i]);
+                            }
+                        }
+                        c_mat
+                    }
+                    GasPoint::Unrestricted(wfn, _, _) => {
+                        let n_mo = wfn.n_mo();
+                        let stride = wfn.mo_coefficients_alpha.len() / wfn.n_ao.max(1);
+                        let mut ca = calchem_tensor::Matrix2D::zeros(wfn.n_ao, n_mo);
+                        for mu in 0..wfn.n_ao {
+                            for i in 0..n_mo {
+                                ca.set(mu, i, wfn.mo_coefficients_alpha[mu * stride + i]);
+                            }
+                        }
+                        ca
+                    }
+                };
+                let cas_opts = calchem_scf::CasscfOptions {
+                    n_act_elec: ne,
+                    n_act_orb: no,
+                    multiplicity: mol.multiplicity,
+                    n_states: cli.sa_states,
+                    active_indices: cli.cas_active_indices.clone(),
+                    use_ri: cli.rij,
+                    use_gpu: opts.use_gpu,
+                    max_iter: cli.max_iter.min(120),
+                    conv_energy: if cli.conv_energy_set { cli.conv_energy } else { 1e-9 },
+                    conv_grad: if cli.conv_density_set { cli.conv_density } else { 1e-6 },
+                    spin_penalty: 1.5,
+                    heartbeat: true,
+                };
+                let cas_res = calchem_scf::run_casscf(&mol, &basis, &c_init, n_tot_e, &cas_opts)
+                    .map_err(|e| e.to_string())?;
+                extra_gpu_kernels += cas_res.gpu_kernel_invocations;
+                extra_gpu_fallbacks += cas_res.gpu_fallback_invocations;
+
+                let cas_states_json: Vec<serde_json::Value> = cas_res
+                    .states
+                    .iter()
+                    .map(|st| {
+                        let configs: Vec<serde_json::Value> = st
+                            .dominant_configs
+                            .iter()
+                            .map(|(coef, wt, cfg)| {
+                                serde_json::json!({
+                                    "config": cfg,
+                                    "coeff": coef,
+                                    "weight": wt
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "state_index": st.state_index,
+                            "energy_hartree": st.energy,
+                            "excitation_ev": (st.energy - cas_res.states[0].energy) * 27.211386245988,
+                            "s_squared": st.s_squared,
+                            "dominant_configs": configs
+                        })
+                    })
+                    .collect();
+
+                if is_nevpt2 {
+                    let nev_res = calchem_scf::run_sc_nevpt2(
+                        &mol,
+                        &basis,
+                        &cas_res,
+                        !cli.full_core,
+                        opts.use_gpu,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    extra_gpu_kernels += nev_res.gpu_kernel_invocations;
+                    extra_gpu_fallbacks += nev_res.gpu_fallback_invocations;
+                    let nev_states_json: Vec<serde_json::Value> = nev_res
+                        .states
+                        .iter()
+                        .map(|st| {
+                            serde_json::json!({
+                                "state_index": st.state_index,
+                                "e_cas_hartree": st.e_cas,
+                                "e_pt2_hartree": st.e_pt2,
+                                "e_total_hartree": st.e_total,
+                                "excitation_ev": st.excitation_ev,
+                                "s_squared": st.s_squared,
+                                "subspaces": {
+                                    "S_r_0": st.subspaces.s_r_0,
+                                    "S_ij_m1": st.subspaces.s_ij_m1,
+                                    "S_ab_p1": st.subspaces.s_ab_p1,
+                                    "S_ij_m2": st.subspaces.s_ij_m2,
+                                    "S_ab_p2": st.subspaces.s_ab_p2,
+                                    "S_ia_0": st.subspaces.s_ia_0,
+                                    "S_i_p1": st.subspaces.s_i_p1,
+                                    "S_a_m1": st.subspaces.s_a_m1
+                                }
+                            })
+                        })
+                        .collect();
+                    final_energy = nev_res.states[0].e_total + corr_tot;
+                    task_converged = cas_res.converged;
+                    settings = serde_json::json!({
+                        "multireference": "sc_nevpt2",
+                        "cas_electrons": ne,
+                        "cas_orbitals": no,
+                        "sa_states": cli.sa_states,
+                        "multiplicity": mol.multiplicity,
+                        "use_ri": cas_res.use_ri,
+                        "aux_basis": cas_res.aux_basis_name,
+                        "n_aux_eff": cas_res.n_aux_eff,
+                        "n_inact": cas_res.n_inact,
+                        "n_act": cas_res.n_act,
+                        "n_vir": cas_res.n_vir,
+                        "frozen_core": nev_res.frozen_core,
+                        "n_core_frozen": nev_res.n_core_frozen,
+                        "n_inact_corr": nev_res.n_inact_corr,
+                        "casscf_converged": cas_res.converged,
+                        "casscf_iterations": cas_res.iterations,
+                        "casscf_grad_norm": cas_res.grad_norm,
+                        "e_sa_hartree": cas_res.e_sa,
+                        "e_cas_hartree": nev_res.states[0].e_cas,
+                        "e_pt2_hartree": nev_res.states[0].e_pt2,
+                        "e_total_hartree": nev_res.states[0].e_total,
+                        "noons": cas_res.noons,
+                        "cas_states": cas_states_json,
+                        "nevpt2_states": nev_states_json,
+                        "cas_gpu_kernel_invocations": cas_res.gpu_kernel_invocations,
+                        "cas_gpu_fallback_invocations": cas_res.gpu_fallback_invocations,
+                        "nevpt2_gpu_kernel_invocations": nev_res.gpu_kernel_invocations,
+                        "nevpt2_gpu_fallback_invocations": nev_res.gpu_fallback_invocations
+                    });
+                } else {
+                    final_energy = cas_res.states[0].energy + corr_tot;
+                    task_converged = cas_res.converged;
+                    settings = serde_json::json!({
+                        "multireference": if cli.sa_states > 1 { "sa_casscf" } else { "casscf" },
+                        "cas_electrons": ne,
+                        "cas_orbitals": no,
+                        "sa_states": cli.sa_states,
+                        "multiplicity": mol.multiplicity,
+                        "use_ri": cas_res.use_ri,
+                        "aux_basis": cas_res.aux_basis_name,
+                        "n_aux_eff": cas_res.n_aux_eff,
+                        "n_inact": cas_res.n_inact,
+                        "n_act": cas_res.n_act,
+                        "n_vir": cas_res.n_vir,
+                        "casscf_converged": cas_res.converged,
+                        "casscf_iterations": cas_res.iterations,
+                        "casscf_grad_norm": cas_res.grad_norm,
+                        "e_sa_hartree": cas_res.e_sa,
+                        "e_cas_hartree": cas_res.states[0].energy,
+                        "noons": cas_res.noons,
+                        "cas_states": cas_states_json,
+                        "cas_gpu_kernel_invocations": cas_res.gpu_kernel_invocations,
+                        "cas_gpu_fallback_invocations": cas_res.gpu_fallback_invocations
+                    });
+                }
+            }
             if is_ccsd && cli.task == Task::Energy {
                 let resume_amps = if let Some(ref rpath) = cli.resume {
                     let txt = std::fs::read_to_string(rpath).map_err(|e| {
@@ -3671,6 +3934,9 @@ fn run() -> Result<(), String> {
                 Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => calchem_vib::VibMethod::Rhf,
                 Method::Uks => calchem_vib::VibMethod::Uks(xc),
                 Method::Uhf | Method::Ump2 | Method::Uccsd | Method::UccsdT => calchem_vib::VibMethod::Uhf,
+                Method::Casscf | Method::Nevpt2 => {
+                    return Err("Vibrational analysis is not supported for CASSCF / SC-NEVPT2".into());
+                }
             };
             let _planned_mode = calchem_vib::resolve_hessian_mode(&mol, vib_method, &freq_opts)
                 .map_err(|e| e.to_string())?;
@@ -4063,6 +4329,7 @@ fn run() -> Result<(), String> {
         let spin_prefix = match cli.method {
             Method::Rhf | Method::Rks | Method::Rmp2 | Method::Rccsd | Method::RccsdT => "R",
             Method::Uhf | Method::Uks | Method::Ump2 | Method::Uccsd | Method::UccsdT => "U",
+            Method::Casscf | Method::Nevpt2 => "CAS",
         };
         let method_label = format!("{spin_prefix}{}", functional.to_ascii_uppercase());
         let meta = calchem_prop::FchkMetadata {
