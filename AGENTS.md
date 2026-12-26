@@ -72,6 +72,7 @@
 1. **严禁卡死本机（16 逻辑线程上限保护）与严格串行纪律**：
    - 本机活跃计算总线程数**严格不超过 8 线程**（例如单任务 `RAYON_NUM_THREADS=8` 或 Pueue 并发度 2 × 4 线程），每次运行前必须显式设置 `RAYON_NUM_THREADS` 和 `OMP_NUM_THREADS`。
    - **构建与重计算严格串行**：严禁多个 Agent 或终端并发运行 `cargo build` / `cargo test`（防止 `build_target` 锁冲突），严禁在跑性能耗时或显存采样基准时并发占用 GPU 或大量 CPU 线程；多 Agent 并发仅限于只读代码审查与审计。
+   - **Windows 构建并发上限与单里程碑短会话纪律**：本机运行 `cargo test` / `cargo clippy` 必须显式限定 `--jobs 2`（防止 MSVC + CUDA 并发编译耗尽 Windows 页面文件 `os error 1455`），日常 debug 编译建议限定 `CALCHEM_CUDA_ARCHS="sm_120"`（多架构 fatbin 仅在最终 Release 冻结构建开启）；大版本推进严格按 **“一个 Milestone 一个新短会话”**（或里程碑间执行 `/compact`）隔离上下文，禁止把多个大里程碑串联在单个超长会话中整夜无人值守批跑。
 2. **数据盘与源码盘分离**：
    - **所有活跃计算、benchmark 输出、scratch 临时文件、checkpoint 一律放到 `D:\`**（如 `D:\YDW\Calc\qc_benchmark_runs\`），严禁把大量运行产物写到 `E:\` 源码盘。
 3. **发布凭据与安全隔离**：
@@ -88,3 +89,22 @@
 2. **实测通过项**：具体数值、相对参考引擎误差、落盘结果文件路径。
 3. **失败 / 被中断 / 超时 / 降级 / 未测项**：如实列出所有未完成、被 kill、报错或跳过的项目；若确实没有，必须显式写明“本次无失败、无被 kill、无降级替换项”。
 4. **当前交付状态与遗留差距**：明确标出是“本地未提交 / 已提交未发布 / 已发布”，并列出尚未闭合的已知短板。
+
+---
+
+<!-- OPV-ECOSYSTEM-GOVERNANCE-V1 -->
+## OPV 全链路生态协同与顶刊出图执行规范
+
+> 本仓库属于 **yangdw2024 有机光电（OPV/OSC）8 仓库一体化计算生态**（`osc-papers-daily` → `MolForge` → `CalChem`/外部量化 → `WaveCraft` → `DynaMol`/`GROMACS-GUI`/`GROMACS-Studio`/`LAMMPS` → `MolNova`）。完整架构图、3 份跨仓库 JSON 契约与跨仓执行提示词请务必先阅读 **[`docs/OPV_ECOSYSTEM_BLUEPRINT.md`](docs/OPV_ECOSYSTEM_BLUEPRINT.md)**。
+
+- **本仓库唯一核心定位（`CalChem`）**：原生纯 Rust + 多架构 CUDA 量子化学计算核（SCF / DFT / TD-DFT / RI-MP2 / 梯度 / 频率 / QM-MM）
+- **本仓库必须承担的职责**：
+  - 作为 `MolForge` 首选原生量化引擎执行单分子/二聚体高精度计算并导出标准 Gaussian v3 `.fchk`（直连 `WaveCraft`）与 `QCSchema`
+  - OPV 跨尺度参数流水线：批算电子/空穴转移积分 $V_{ij}$、内重组能 $\lambda_h/\lambda_e$、RESP/CM5 电荷与二面角势能面，输出 `opv.qc_couplings.v1` 直连 `DynaMol`
+- **本仓库严禁越界的红线**：
+  - 严禁引入重型桌面 GUI（可视化与交互交给 `MolForge` / `WaveCraft` / `MolNova`）
+  - 严禁放宽 Gaussian 16 / PySCF 外部精度回归门槛
+- **跨仓库数据与出图契约**：消费 `opv.molecule.v1` / `MolForge` 输入；产出 `.fchk`、`QCSchema`、`opv.qc_couplings.v1`；基准图遵循 `ecofig.style.v1`。
+- **顶刊出版级出图强制标准（对齐 WaveCraft `ecofig.style.v1` & MolNova `molnova.scene.v1`）**：
+  - 2D 图表一律与深色 UI 壳层解耦，默认纯白底 `#FFFFFF`（或 Alpha 透明底 `transparent-pub`），采用 Bold Arial/Helvetica（中文配宋体/微软雅黑）+ 真数学/LaTeX 符号排版（禁代码下划线与 `uppercase` 破坏符号），默认采用 `okabe-ito` / `classic-br` 顶刊色盲友好调色板（禁用 Matplotlib 默认 `tab10`），同步支持 600 DPI PNG/TIFF + 真矢量 SVG + Origin CSV / 三线表导出；
+  - 3D 顶刊渲染统一遵循线性色彩空间与 `molnova.scene.v1` 场景移交契约，交由 `MolNova` 输出超越 VMD + Tachyon 质感的 600 DPI 透明/白底高光 AO 大图。
