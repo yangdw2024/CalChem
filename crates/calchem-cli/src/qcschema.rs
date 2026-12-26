@@ -489,7 +489,8 @@ pub fn run_qcschema_from_args(args: &[String]) -> Result<(), String> {
     let in_path = qc_input_path.ok_or_else(|| "Missing --qcschema input path".to_string())?;
     let raw = fs::read_to_string(Path::new(&in_path))
         .map_err(|e| format!("Failed to read QCSchema input '{in_path}': {e}"))?;
-    let input: QcSchemaInput = serde_json::from_str(&raw)
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let input: QcSchemaInput = serde_json::from_str(raw)
         .map_err(|e| format!("Invalid QCSchema AtomicInput JSON: {e}"))?;
 
     let output = execute_qcschema(&input, gpu, spherical);

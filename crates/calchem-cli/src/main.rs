@@ -90,6 +90,7 @@ struct CliArgs {
     hessian_mode: calchem_vib::HessianMode,
     checkpoint: Option<String>,
     resume: Option<String>,
+    frame: Option<XyzFrameSpec>,
     optimizer: OptOptions,
     nstates: usize,
     opt_max_cycles: usize,
@@ -169,7 +170,8 @@ fn print_usage() {
          --threads N  --td-mode <tda|lr>  --spin <singlet|triplet|both>\n\
          --freq-step BOHR  --freq-jobs N (concurrent displacement SCFs, default 1)\n\
          --hessian <auto|analytic|numerical> (Hessian mode for --task freq/ts, default: auto)\n\
-         --max-force F  --rms-force F  --max-displacement BOHR  --max-step-bohr BOHR\n\
+         --max-force F  --rms-force F  --max-displacement BOHR  --rms-displacement BOHR  --max-step-bohr BOHR\n\
+         --frame <first|last|N>  (select 0-based frame from multi-frame .xyz)\n\
          --max-line-searches N  --checkpoint FILE  --resume FILE\n\
          Output Formats:\n\
          \t--json                               Emit structured machine-readable JSON\n\
@@ -270,6 +272,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut hessian_mode = calchem_vib::HessianMode::Auto;
     let mut checkpoint = None;
     let mut resume = None;
+    let mut frame: Option<XyzFrameSpec> = None;
     let mut optimizer = OptOptions::default();
     let mut nstates = 3usize;
     let mut opt_max_cycles = 50usize;
@@ -600,6 +603,14 @@ fn parse_args() -> Result<CliArgs, String> {
                 opt_set = true;
                 optimizer.max_displacement = positive_float(&next_val(&mut i, arg)?, arg)?;
             }
+            "--rms-displacement" => {
+                opt_set = true;
+                optimizer.rms_displacement = positive_float(&next_val(&mut i, arg)?, arg)?;
+            }
+            "--frame" => {
+                let raw_f = next_val(&mut i, "--frame")?;
+                frame = Some(parse_frame_spec(&raw_f)?);
+            }
             "--max-step-bohr" => {
                 opt_set = true;
                 optimizer.max_step_bohr = positive_float(&next_val(&mut i, arg)?, arg)?;
@@ -884,7 +895,7 @@ fn parse_args() -> Result<CliArgs, String> {
         solv_neq,
         solv_clr,
         dispersion,
-        tda, td_approx, adc2_sos, spin, root, root_track, soc, hole_electron, scs_mp2, full_core, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume,
+        tda, td_approx, adc2_sos, spin, root, root_track, soc, hole_electron, scs_mp2, full_core, frag_split, counterpoise, threads, freq_step, freq_jobs, hessian_mode, optimizer, checkpoint, resume, frame,
         nstates,
         opt_max_cycles,
         json,
@@ -938,21 +949,110 @@ fn parse_atom_line(line: &str, in_bohr: bool) -> Result<Atom, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XyzFrameSpec {
+    First,
+    Last,
+    Index(usize),
+}
+
+fn parse_frame_spec(raw: &str) -> Result<XyzFrameSpec, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "first" => Ok(XyzFrameSpec::First),
+        "last" => Ok(XyzFrameSpec::Last),
+        other => other
+            .parse::<usize>()
+            .map(XyzFrameSpec::Index)
+            .map_err(|_| format!("Invalid --frame value '{raw}'; expected first, last, or 0-based index")),
+    }
+}
+
+fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+fn parse_xyz_frames(content: &str) -> Result<Vec<Molecule>, String> {
+    let lines: Vec<&str> = strip_utf8_bom(content).lines().collect();
+    let mut idx = 0usize;
+    let mut frames = Vec::new();
+    while idx < lines.len() {
+        while idx < lines.len() && lines[idx].trim().is_empty() {
+            idx += 1;
+        }
+        if idx >= lines.len() {
+            break;
+        }
+        let count = positive_count(lines[idx].trim(), "XYZ atom count")?;
+        idx += 1;
+        if idx >= lines.len() {
+            return Err("Missing XYZ comment line".to_string());
+        }
+        idx += 1;
+        let mut atoms = Vec::with_capacity(count.min(4096));
+        for a in 0..count {
+            if idx >= lines.len() {
+                return Err(format!(
+                    "XYZ frame {} declared {count} atoms, but EOF reached after {a} atoms",
+                    frames.len()
+                ));
+            }
+            let line = lines[idx];
+            idx += 1;
+            if line.trim().is_empty() {
+                return Err(format!(
+                    "Unexpected blank line inside XYZ frame {} at atom {a}/{count}",
+                    frames.len()
+                ));
+            }
+            atoms.push(parse_atom_line(line, false)?);
+        }
+        frames.push(Molecule::new(atoms, 0, 1));
+    }
+    if frames.is_empty() {
+        return Err("No frames parsed from XYZ input".to_string());
+    }
+    Ok(frames)
+}
+
 fn load_molecule(path_str: &str) -> Result<Molecule, String> {
+    load_molecule_with_frame(path_str, None)
+}
+
+fn load_molecule_with_frame(path_str: &str, frame: Option<XyzFrameSpec>) -> Result<Molecule, String> {
     let p = Path::new(path_str);
     if !p.exists() {
         return Err(format!("Input file not found: {path_str}"));
     }
-    let content = std::fs::read_to_string(p).map_err(|e| format!("Failed to read '{path_str}': {e}"))?;
+    let raw = std::fs::read_to_string(p).map_err(|e| format!("Failed to read '{path_str}': {e}"))?;
+    let content = strip_utf8_bom(&raw);
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
 
     if ext == "xyz" {
-        let mut lines = content.lines();
-        let count = positive_count(lines.next().unwrap_or("").trim(), "XYZ atom count")?;
-        lines.next().ok_or_else(|| "Missing XYZ comment line".to_string())?;
-        let atoms = lines.filter(|l| !l.trim().is_empty()).map(|l| parse_atom_line(l, false)).collect::<Result<Vec<_>,_>>()?;
-        if atoms.len() != count { return Err(format!("XYZ declared {count} atoms, parsed {}", atoms.len())); }
-        return Ok(Molecule::new(atoms, 0, 1));
+        let frames = parse_xyz_frames(content)?;
+        let selected_idx = match frame {
+            None => {
+                if frames.len() > 1 {
+                    return Err(format!(
+                        "XYZ file '{path_str}' contains {} frames; pass --frame first, --frame last, or --frame <0-based-index> (tip: use --frame last for the final geometry)",
+                        frames.len()
+                    ));
+                }
+                0
+            }
+            Some(XyzFrameSpec::First) => 0,
+            Some(XyzFrameSpec::Last) => frames.len() - 1,
+            Some(XyzFrameSpec::Index(k)) => {
+                if k >= frames.len() {
+                    return Err(format!(
+                        "Requested --frame {k} is out of range for '{path_str}' ({} frames, valid 0..={})",
+                        frames.len(),
+                        frames.len() - 1
+                    ));
+                }
+                k
+            }
+        };
+        return Ok(frames[selected_idx].clone());
     }
 
     // Default: Gaussian .gjf / .com format
@@ -1340,11 +1440,11 @@ fn run_vibronic(cli: &CliArgs) -> Result<(), String> {
     let final_path = cli.state_final.as_deref().ok_or_else(|| "Missing --state-final".to_string())?;
     let init_str = std::fs::read_to_string(init_path).map_err(|e| format!("Failed to read --state-init '{init_path}': {e}"))?;
     let final_str = std::fs::read_to_string(final_path).map_err(|e| format!("Failed to read --state-final '{final_path}': {e}"))?;
-    let initial: calchem_prop::vibronic::HarmonicState = serde_json::from_str(&init_str).map_err(|e| format!("Failed to parse --state-init '{init_path}': {e}"))?;
-    let final_state: calchem_prop::vibronic::HarmonicState = serde_json::from_str(&final_str).map_err(|e| format!("Failed to parse --state-final '{final_path}': {e}"))?;
+    let initial: calchem_prop::vibronic::HarmonicState = serde_json::from_str(strip_utf8_bom(&init_str)).map_err(|e| format!("Failed to parse --state-init '{init_path}': {e}"))?;
+    let final_state: calchem_prop::vibronic::HarmonicState = serde_json::from_str(strip_utf8_bom(&final_str)).map_err(|e| format!("Failed to parse --state-final '{final_path}': {e}"))?;
     let soc_cm1 = if let Some(ref sp) = cli.soc_json {
         let s = std::fs::read_to_string(sp).map_err(|e| format!("Failed to read --soc-json '{sp}': {e}"))?;
-        let val: serde_json::Value = serde_json::from_str(&s).map_err(|e| format!("Failed to parse --soc-json '{sp}': {e}"))?;
+        let val: serde_json::Value = serde_json::from_str(strip_utf8_bom(&s)).map_err(|e| format!("Failed to parse --soc-json '{sp}': {e}"))?;
         if let Some(x) = val.as_f64() { Some(x) } else {
             val.get("soc_cm1").or_else(|| val.get("soc")).and_then(|v| v.as_f64()).map(Some)
                 .ok_or_else(|| "Missing numeric 'soc_cm1' or 'soc' in --soc-json".to_string())?
@@ -1421,7 +1521,7 @@ fn run() -> Result<(), String> {
     let t_total_start = Instant::now();
 
     let t0 = Instant::now();
-    let mut mol = load_molecule(&cli.input_path)?;
+    let mut mol = load_molecule_with_frame(&cli.input_path, cli.frame)?;
     if let Some(c) = cli.charge_override {
         mol.charge = c;
     }
@@ -2642,7 +2742,8 @@ fn run() -> Result<(), String> {
                             use_gpu: opts.use_gpu,
                             ..Default::default()
                         };
-                        let adc_res = calchem_tddft::run_ri_adc2_from_scf(&mol, &basis, wfn, &adc_opts)
+                        eprintln!("[adc2] starting {} (nstates={}, spin={:?}, gpu={})...", if cli.adc2_sos { "SOS-ADC(2)" } else { "RI-ADC(2)" }, cli.nstates, cli.spin, opts.use_gpu);
+                let adc_res = calchem_tddft::run_ri_adc2_from_scf(&mol, &basis, wfn, &adc_opts)
                             .map_err(|e| e.to_string())?;
                         let post_scf_sec = adc_t0.elapsed().as_secs_f64();
                         task_converged = adc_res.all_converged;
@@ -2691,6 +2792,7 @@ fn run() -> Result<(), String> {
                 };
                 match &point {
                     GasPoint::Restricted(wfn, xc_grid, engines) => {
+                        eprintln!("[tddft] starting {} {} (nstates={}, spin={:?}, gpu={})...", if cli.tda { "TDA" } else { "LR" }, cli.td_approx, cli.nstates, cli.spin, opts.use_gpu);
                         let td_res = if cli.td_approx == "ris" {
                             let ris_opts = calchem_tddft::RisOptions {
                                 use_gpu: opts.use_gpu,
@@ -3066,7 +3168,7 @@ fn run() -> Result<(), String> {
             }
             let resume_ckpt: Option<calchem_opt::NebCheckpoint> = if let Some(ref rp) = cli.resume {
                 let txt = std::fs::read_to_string(rp).map_err(|e| format!("Failed reading NEB checkpoint '{rp}': {e}"))?;
-                Some(serde_json::from_str(&txt).map_err(|e| format!("Invalid NEB checkpoint JSON: {e}"))?)
+                Some(serde_json::from_str(strip_utf8_bom(&txt)).map_err(|e| format!("Invalid NEB checkpoint JSON: {e}"))?)
             } else {
                 None
             };
@@ -3084,6 +3186,7 @@ fn run() -> Result<(), String> {
                 point_charges: point_charges.clone(),
                 ..calchem_opt::NebOptions::default()
             };
+            eprintln!("[neb] starting {} ({} images, max_iter={})...", if cli.task == Task::NebTs { "NEB-TS" } else { "CI-NEB" }, cli.n_images, cli.opt_max_cycles);
             let neb_res = calchem_opt::run_neb(
                 &mol,
                 &prod_mol,
@@ -3404,6 +3507,7 @@ fn run() -> Result<(), String> {
             };
             let _planned_mode = calchem_vib::resolve_hessian_mode(&mol, vib_method, &freq_opts)
                 .map_err(|e| e.to_string())?;
+            eprintln!("[freq] starting {:?} Hessian for {} atoms ({} AO, gpu={})...", _planned_mode, mol.atoms.len(), basis.n_ao, opts.use_gpu);
             let freq_cp_dir = cli.checkpoint.as_deref().map(Path::new);
             let freq_fp = if freq_cp_dir.is_some() {
                 Some(checkpoint::freq_fingerprint(&cli, &mol, &freq_opts)?)
@@ -3509,11 +3613,6 @@ fn run() -> Result<(), String> {
             }
         }
         Task::Polar => {
-            if opts.use_gpu && !(opts.density_fitting && opts.use_cosx) {
-                eprintln!(
-                    "Note: --task polar --gpu uses CPU fallback for CPKS 2e contractions when --rij --cosx (--rijcosx) is omitted (expected behavior)."
-                );
-            }
             let solv_opts_opt = match (solv, resolved_solvent.as_ref()) {
                 (Some(model), Some((_, solvent))) => {
                     let mut s = build_solvation_options(model, solvent.clone(), cli.cav_radii.as_deref());
@@ -3639,6 +3738,7 @@ fn run() -> Result<(), String> {
             });
         }
         Task::Nmr => {
+            eprintln!("[nmr] starting GIAO NMR for {} atoms ({} AO, gpu={})...", mol.atoms.len(), basis.n_ao, opts.use_gpu);
             let solv_opts_opt = match (solv, resolved_solvent.as_ref()) {
                 (Some(model), Some((_, solvent))) => {
                     let mut s = build_solvation_options(model, solvent.clone(), cli.cav_radii.as_deref());

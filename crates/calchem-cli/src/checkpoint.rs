@@ -145,12 +145,13 @@ impl OptObserver for Progress {
             .ok_or_else(|| CalcError::Internal("Missing optimizer history".into()))?;
         let elapsed = self.start_time.elapsed().as_secs_f64();
         eprintln!(
-            "opt step={} E={:.12} max_force={:.4e} rms_force={:.4e} displacement={:.4e} scf_iter={} trials={} alpha={:.4e} elapsed={:.2}s",
+            "opt step={} E={:.12} max_force={:.4e} rms_force={:.4e} max_disp={:.4e} rms_disp={:.4e} scf_iter={} trials={} alpha={:.4e} elapsed={:.2}s",
             last.step,
             last.energy_hartree,
             last.max_force,
             last.rms_force,
             last.max_displacement,
+            last.rms_displacement,
             last.scf_iterations,
             last.line_search_trials,
             last.step_alpha,

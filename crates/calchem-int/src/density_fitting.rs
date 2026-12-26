@@ -3672,6 +3672,239 @@ impl RiJEngine {
         self.cached_b.is_some() || self.packed_b.is_some()
     }
 
+    #[inline]
+    pub fn aux_basis(&self) -> &AuxiliaryBasisSet {
+        &self.aux_basis
+    }
+
+    /// Computes the exact analytic 3-center RI-J GIAO skeleton Coulomb derivative triple
+    /// `J_tilde[q]_{mu, nu} = 0.5 * sum_P x_P * ((R_mu - R_nu) x <mu nu | r_1 r_{12}^{-1} | P>)_q`
+    /// where `x_P` are the RI-J fitted density coefficients. Zero quadrature error, `O(N_aux * N_pair)`.
+    pub fn compute_giao_j_tilde_ri(&self, primary: &BasisSet, p_tot: &Matrix2D) -> Option<[Matrix2D; 3]> {
+        let x_cart = self.fit_density_coeffs(primary, p_tot)?;
+        let n = primary.n_ao;
+        let nn = n * n;
+        let n_sh = primary.shells.len();
+        let aux = &self.aux_basis;
+
+        // Pre-filter significant auxiliary shells
+        let active_aux: Vec<(usize, f64)> = aux
+            .shells
+            .iter()
+            .enumerate()
+            .filter_map(|(p_idx, sh)| {
+                let nf = sh.n_functions();
+                let mut mx = 0.0f64;
+                for f in 0..nf {
+                    mx = mx.max(x_cart[sh.ao_offset + f].abs());
+                }
+                if mx > 1e-14 {
+                    Some((p_idx, mx))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Collect unique significant orbital shell pairs (si < sj) on distinct centers
+        let pair_bounds = crate::screening::shell_pair_bounds(primary);
+        let mut pairs = Vec::new();
+        for si in 0..n_sh {
+            let ca = primary.shells[si].center;
+            for sj in (si + 1)..n_sh {
+                let cb = primary.shells[sj].center;
+                if ca[0] == cb[0] && ca[1] == cb[1] && ca[2] == cb[2] {
+                    continue;
+                }
+                if pair_bounds[si * n_sh + sj] < 1e-12 {
+                    continue;
+                }
+                pairs.push((si, sj));
+            }
+        }
+
+        let j_flat = pairs
+            .par_iter()
+            .fold(
+                || (vec![0.0f64; 3 * nn], Vec::<f64>::new()),
+                |(mut j_loc, mut vrr_cache), &(si, sj)| {
+                    let sh_i = &primary.shells[si];
+                    let sh_j = &primary.shells[sj];
+                    let ab = [
+                        sh_i.center[0] - sh_j.center[0],
+                        sh_i.center[1] - sh_j.center[1],
+                        sh_i.center[2] - sh_j.center[2],
+                    ];
+                    let prim_pairs = precompute_prim_pairs_3c(sh_i, sh_j);
+                    if prim_pairs.is_empty() {
+                        return (j_loc, vrr_cache);
+                    }
+                    let i_comps = sh_i.components();
+                    let j_comps = sh_j.components();
+                    let ni = i_comps.len();
+                    let nj = j_comps.len();
+                    let max_ab = (sh_i.shell_type.angular_momentum()
+                        + sh_j.shell_type.angular_momentum()
+                        + 1) as usize;
+                    let mut m_buf = vec![[0.0f64; 3]; ni * nj];
+                    for v in &mut m_buf {
+                        *v = [0.0; 3];
+                    }
+
+                    for &(p_idx, xp_max) in &active_aux {
+                        let p_sh = &aux.shells[p_idx];
+                        let p_comps = p_sh.components();
+                        let lp = p_sh.shell_type.angular_momentum() as usize;
+                        let p_off = p_sh.ao_offset;
+                        if xp_max * self.aux_diag_bounds[p_idx] < 1e-16 {
+                            continue;
+                        }
+                        for (p_prim, &gamma_p) in p_sh.exponents.iter().enumerate() {
+                            let c_raw = p_sh.coeffs[p_prim];
+                            let mut xcp = [0.0f64; 15];
+                            let mut any_nz = false;
+                            for (pf, &p_lmn) in p_comps.iter().enumerate() {
+                                let w = x_cart[p_off + pf] * c_raw * primitive_norm(gamma_p, p_lmn);
+                                xcp[pf] = w;
+                                if w.abs() > 1e-16 {
+                                    any_nz = true;
+                                }
+                            }
+                            if !any_nz {
+                                continue;
+                            }
+                            for pp in &prim_pairs {
+                                let mut data = Eri3CenterData::init_from_pair(
+                                    gamma_p,
+                                    p_sh.center,
+                                    pp,
+                                    lp,
+                                    max_ab,
+                                    &mut vrr_cache,
+                                );
+                                for (pf, &p_lmn) in p_comps.iter().enumerate() {
+                                    let wp = xcp[pf];
+                                    if wp.abs() <= 1e-16 {
+                                        continue;
+                                    }
+                                    for (ii, &i_lmn) in i_comps.iter().enumerate() {
+                                        let wpi = wp * pp.ci_norm[ii];
+                                        for (jj, &j_lmn) in j_comps.iter().enumerate() {
+                                            let w = wpi * pp.cj_norm[jj];
+                                            let e0 = data.hrr_ket(p_lmn, i_lmn, j_lmn);
+                                            let dst = &mut m_buf[ii * nj + jj];
+                                            for k in 0..3 {
+                                                let mut ip = i_lmn;
+                                                ip[k] += 1;
+                                                dst[k] += w * (data.hrr_ket(p_lmn, ip, j_lmn) + sh_i.center[k] * e0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for ii in 0..ni {
+                        let mu = sh_i.ao_offset + ii;
+                        for jj in 0..nj {
+                            let nu = sh_j.ao_offset + jj;
+                            let m = m_buf[ii * nj + jj];
+                            let c0 = 0.5 * (ab[1] * m[2] - ab[2] * m[1]);
+                            let c1 = 0.5 * (ab[2] * m[0] - ab[0] * m[2]);
+                            let c2 = 0.5 * (ab[0] * m[1] - ab[1] * m[0]);
+                            j_loc[mu * n + nu] += c0;
+                            j_loc[nu * n + mu] -= c0;
+                            j_loc[nn + mu * n + nu] += c1;
+                            j_loc[nn + nu * n + mu] -= c1;
+                            j_loc[2 * nn + mu * n + nu] += c2;
+                            j_loc[2 * nn + nu * n + mu] -= c2;
+                        }
+                    }
+                    (j_loc, vrr_cache)
+                },
+            )
+            .map(|(jl, _)| jl)
+            .reduce(
+                || vec![0.0f64; 3 * nn],
+                |mut a, b| {
+                    for i in 0..a.len() {
+                        a[i] += b[i];
+                    }
+                    a
+                },
+            );
+
+        let mut j_mats = [
+            Matrix2D::zeros(n, n),
+            Matrix2D::zeros(n, n),
+            Matrix2D::zeros(n, n),
+        ];
+        for q in 0..3 {
+            j_mats[q].data.copy_from_slice(&j_flat[q * nn..(q + 1) * nn]);
+        }
+        Some(j_mats)
+    }
+
+    /// Computes fitted Cartesian auxiliary density coefficients `x_cart` (length `n_aux`)
+    /// solving `V * x = (P | mu nu) * density` using the cached RI-J tensor / GPU streamer.
+    pub fn fit_density_coeffs(&self, primary: &BasisSet, density: &Matrix2D) -> Option<Vec<f64>> {
+        if primary.n_ao != self.n_ao || density.data.len() != self.n_ao * self.n_ao {
+            return None;
+        }
+        let n_aux = self.aux_basis.n_aux;
+        if let Some(ref packed_tensor) = self.packed_b {
+            let compact = self.pack_density(density);
+            let width = compact.len();
+            let gpu_ready = self.use_gpu && calchem_cuda::is_cuda_available();
+            let mut v_vec = vec![0.0; n_aux];
+            let mut ok = false;
+            if gpu_ready {
+                ok = packed_tensor.view().contract_v(&compact, &mut v_vec, n_aux, width);
+                if ok {
+                    self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if !ok && !packed_tensor.is_device_only() {
+                gemm_nt_into(1, n_aux, width, &compact, packed_tensor.as_slice(), &mut v_vec);
+                ok = true;
+            }
+            if ok {
+                return Some(self.solve_metric_cart(&v_vec));
+            }
+        } else if let Some(ref stream_state) = self.gpu_streamer {
+            let compact = self.pack_density(density);
+            let mut v_vec = vec![0.0; n_aux];
+            let mut ok = stream_state.streamer.pass1_begin(&compact);
+            if ok {
+                for &(sh_start, sh_len, ao_start, chunk_n_aux) in &stream_state.chunks {
+                    if stream_state.streamer.pass1_v_resident(
+                        sh_start,
+                        sh_len,
+                        ao_start,
+                        &mut v_vec[ao_start..ao_start + chunk_n_aux],
+                    ) {
+                        self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Some(self.solve_metric_cart(&v_vec));
+            }
+        } else if let Some(b_tensor) = self.cached_b.as_deref() {
+            let width = density.data.len();
+            let mut v_vec = vec![0.0; n_aux];
+            gemm_nt_into(1, n_aux, width, &density.data, b_tensor, &mut v_vec);
+            return Some(self.solve_metric_cart(&v_vec));
+        }
+        None
+    }
+
     /// Returns the 2-center Coulomb metric matrix in the active auxiliary representation
     /// (pure spherical `5D/7F` when `spherical_aux` is active, else full Cartesian).
     pub fn effective_metric(&self) -> Matrix2D {

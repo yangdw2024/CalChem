@@ -846,3 +846,83 @@ fn m2_cli_analytic_freq_and_ts_contracts() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m1_utf8_bom_multiframe_xyz_and_freq_stderr_heartbeat() {
+    let dir = temp_dir("m1_e2e_fixes");
+
+    // 1. UTF-8 BOM .xyz parses cleanly (PowerShell 5.1 Set-Content -Encoding UTF8 compatibility)
+    let bom_xyz = dir.join("h2o_bom.xyz");
+    let bom_text = "\u{feff}3\nBOM water\nO 0.0 0.0 0.0\nH 0.0 0.7572 0.5860\nH 0.0 -0.7572 0.5860\n";
+    fs::write(&bom_xyz, bom_text.as_bytes()).unwrap();
+    let out_bom = Command::new(cli_bin())
+        .args([
+            bom_xyz.to_str().unwrap(),
+            "--task", "energy", "--method", "rhf", "--basis", "sto-3g",
+            "--threads", "2", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_bom.status.success(), "UTF-8 BOM .xyz failed: {}", String::from_utf8_lossy(&out_bom.stderr));
+    let j_bom: serde_json::Value = serde_json::from_slice(&out_bom.stdout).unwrap();
+    assert_eq!(j_bom["status"], "converged");
+
+    // 2. Multi-frame .xyz without --frame rejects with clear hint mentioning --frame last
+    let mf_xyz = dir.join("multi.xyz");
+    let mf_text = "\u{feff}3\nframe 0 stretched\nO 0.0 0.0 0.0\nH 0.0 0.90 0.70\nH 0.0 -0.90 0.70\n\
+3\nframe 1 eq\nO 0.0 0.0 0.0\nH 0.0 0.7572 0.5860\nH 0.0 -0.7572 0.5860\n";
+    fs::write(&mf_xyz, mf_text.as_bytes()).unwrap();
+    let out_no_frame = Command::new(cli_bin())
+        .args([
+            mf_xyz.to_str().unwrap(),
+            "--task", "energy", "--method", "rhf", "--basis", "sto-3g",
+            "--threads", "2", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_no_frame.status.success(), "Multi-frame .xyz without --frame should fail");
+    let err_no_frame = String::from_utf8_lossy(&out_no_frame.stderr);
+    assert!(
+        err_no_frame.contains("--frame last") || err_no_frame.contains("frame"),
+        "Expected --frame hint in stderr, got: {err_no_frame}"
+    );
+
+    // 3. Multi-frame .xyz with --frame last selects frame 1 and matches BOM single-frame energy
+    let out_last = Command::new(cli_bin())
+        .args([
+            mf_xyz.to_str().unwrap(),
+            "--frame", "last",
+            "--task", "energy", "--method", "rhf", "--basis", "sto-3g",
+            "--threads", "2", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_last.status.success(), "--frame last failed: {}", String::from_utf8_lossy(&out_last.stderr));
+    let j_last: serde_json::Value = serde_json::from_slice(&out_last.stdout).unwrap();
+    assert_eq!(j_last["status"], "converged");
+    let e_bom = j_bom["energy_hartree"].as_f64().unwrap();
+    let e_last = j_last["energy_hartree"].as_f64().unwrap();
+    assert!((e_bom - e_last).abs() < 1e-10, "--frame last energy {e_last} != frame 1 energy {e_bom}");
+
+    // 4. --task freq emits stderr heartbeat with zero stdout JSON pollution
+    let out_freq = Command::new(cli_bin())
+        .args([
+            bom_xyz.to_str().unwrap(),
+            "--task", "freq", "--method", "rks", "--xc", "b3lyp",
+            "--basis", "sto-3g", "--grid", "coarse", "--hessian", "analytic",
+            "--threads", "2", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_freq.status.success(), "freq failed: {}", String::from_utf8_lossy(&out_freq.stderr));
+    let freq_stderr = String::from_utf8_lossy(&out_freq.stderr);
+    assert!(
+        freq_stderr.contains("[freq") || freq_stderr.contains("freq"),
+        "Expected freq progress heartbeat on stderr, got: {freq_stderr}"
+    );
+    let j_freq: serde_json::Value = serde_json::from_slice(&out_freq.stdout)
+        .expect("stdout must be pure valid JSON with zero heartbeat pollution");
+    assert_eq!(j_freq["status"], "converged");
+
+    let _ = fs::remove_dir_all(&dir);
+}

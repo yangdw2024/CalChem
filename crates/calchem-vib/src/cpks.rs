@@ -213,14 +213,16 @@ impl<'a> HessResponseOp<'a> {
                 let g = grid.ok_or_else(|| {
                     CalcError::InvalidMolecule("DFT CPKS requires initialized MolecularGrid".into())
                 })?;
-                Some(FxcKernel::new_with_gpu_channels(
+                let mut k = FxcKernel::new_with_gpu_channels(
                     basis,
                     g,
                     func,
                     p_tot,
                     scf_opts.use_gpu,
                     false,
-                ))
+                );
+                k.set_force_fp64(true);
+                Some(k)
             }
             None => None,
         };
@@ -785,12 +787,18 @@ pub(crate) fn solve_closed_shell_cpks(input: CpksInput<'_>) -> Result<CpksResult
                     next_active.push(col);
                 }
                 active = next_active;
+                let mx = r_inf.iter().copied().fold(0.0f64, f64::max);
+                let dt_it = t_it0.elapsed().as_secs_f64();
                 if profile {
-                    let mx = r_inf.iter().copied().fold(0.0f64, f64::max);
                     eprintln!(
-                        "[{label}] iter={iter} wall={:.3}s next_active={} max_r={mx:.3e}",
-                        t_it0.elapsed().as_secs_f64(),
+                        "[{label}] iter={iter} wall={dt_it:.3}s next_active={} max_r={mx:.3e}",
                         active.len()
+                    );
+                } else if dim >= 9 && (iter == 1 || iter % 5 == 0 || active.is_empty() || dt_it >= 2.0) {
+                    eprintln!(
+                        "[freq/cpks] {label} iter={iter}/{max_iter} active={}/{} max_r={mx:.3e} ({dt_it:.1}s)",
+                        active.len(),
+                        dim
                     );
                 }
             }

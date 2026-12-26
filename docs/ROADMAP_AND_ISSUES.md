@@ -2,7 +2,7 @@
 
 > **生效日期**：2026-12-24（`v0.8.0` 封板准备版）  
 > **当前基线**：`v0.8.0`（在 `v0.7.0` M1~M5 基础上合入 `v0.8.0` M1~M5：cuBLAS/cuSOLVER 线性代数、`RI-ADC(2)`/`SOS-ADC(2)`、`TDDFT-ris`/`TDA-ris`、SCF/CPKS/TDDFT checkpoint/resume、QCSchema JSON CLI 模式、ASE Calculator 与 GROMACS-to-QM/MM 桥接，以及 465 原子受限显存流式验证）。  
-> **强制前置约束**：本规划下的一切研发、测试、基准对比与汇报，必须无条件遵守仓库根目录最高执行铁律 [AGENTS.md](file:///E:/YDW/Trae_Gaussian/AGENTS.md)。
+> **强制前置约束**：本规划下的一切研发、测试、基准对比与汇报，必须无条件遵守仓库根目录最高执行铁律 [AGENTS.md](../AGENTS.md)。
 
 ---
 
@@ -11,7 +11,7 @@
 ### 1.1 版本与交付状态
 | 状态层级 | 当前真实状态 | 说明 |
 |---|---|---|
-| **历史基线 (`v0.2.2`, Git `9f57bd7`)** | **2026-11-19 归档版** | 已被 `v0.2.3` / `v0.3.0` 替代。 |
+| **基线版本 (`v0.8.0`, Git `c07f625`)** | **2026-12-24 已发布** | 完成 `v0.7.0` + `v0.8.0` M1~M5（cuBLAS/cuSOLVER、`RI-ADC(2)`/`SOS-ADC(2)`、`TDDFT-ris`/`TDA-ris`、checkpoint/resume、QCSchema CLI、ASE Calculator 与 GROMACS-to-QM/MM 桥接）；当前进入 `v0.9.0` 研发周期。 |
 | **封板基线 (`v0.2.3`, Git `27929de`)** | **2026-11-24 已发布** | 完成 `OPEN-01/02/03` 物理闭环与 `calchem-py` 剥离；冻结二进制 `C00AB91F...` 备份于 `D:\YDW\Calc\qc_benchmark_runs\pilot\v023_final_C00AB91F\calchem_cli_C00AB91F.exe`；GitHub Release `456555083`（`windows-latest` CI 成功，`ubuntu-latest` CI 失败）与 `@yangdw2024/calchem@0.2.3` 已发布。 |
 | **当前发布版 (`v0.3.0`, Phase 3 + Tier-5)** | **2026-11-26 终验通过，发布中/已封板** | 完成 **OPEN-04**（Pure CPU SCF + TD-DFT 批量收缩，以及 CUDA `sm_120` GPU F-shell RI-J 3c / Direct-K / TD-DFT 响应 / 解析梯度全链路卸载）与 3 轮 Tier-5 白盒红队对抗加固；`cargo test --workspace` **`230 passed, 0 failed, 1 ignored`**（72 suites）、`cargo clippy` **exit 0**、`scripts/test_verify_calchem_job.py` **2/2 passed**。最终二进制 `build_target/release/calchem_cli.exe`（`22,292,480` B，SHA256 `C9F553BB0F96D183F34BD1E4A79563D0FAF750C33EFC3B6B9426DD908F1FD653`；Cubin SHA256 `5A7DBBFC0908E9A40DCD2BFE5DAA34CD9C98F2EEFCA919B7A1E379A4BC30F533`）已完成 `D:\YDW\Calc\qc_benchmark_runs\phase3_m6\final_benchmarks\` 全量实测与独立 `teamwork_victory_auditor` 终验（`VICTORY CONFIRMED`）。`crates/*/Cargo.toml` 保留 `0.2.2` 以保持与 `C9F553BB...` 源码一致。 |
 
@@ -19,7 +19,7 @@
 - **✅ 真实长板（源码与 `C9F553BB...` 实测已验证）**：
   1. **Pure CPU 8T 已追平/小幅反超 Caffeine G16 8T**：Direct4c 单点 `31.15 s`（`+0.0079 kcal/mol`，`8.16x` v0.2.3 / `1.01x` G16）、`auto-jfit` 单点 `26.77 s`（`-0.0859 kcal/mol`，`3.54x` v0.2.3 / `1.18x` G16）、5 根 Full-LR TD-DFT `174.53 s`（`max|Δω|=0.000233 eV`，`29.33x` v0.2.3 `5119.84 s` / `1.10x` G16 `192.2 s`）；同时修复 `v0.2.3` `wB97X-D` 能量漏计色散（`IC2F` 从 `+9.18` 降至 `-0.0366 kcal/mol`）。
   2. **CUDA GPU `sm_120` 覆盖 F-shell / Direct-K / TD-DFT / 解析梯度且全程零回退**：74 项 `含 GPU` E2E 与 3 项独立 GPU 运行 `gpu_fallback_invocations == 0`；Direct4c CPU 与 GPU 一致性 `<= 1.89e-11 Eh` / `<= 5.11e-10 Eh/Bohr`。`含 GPU` 实测：Caffeine SP `13.45–14.02 s`、Caffeine LR-TDDFT `96.43 s`（`1.81x` CPU / `53.09x` v0.2.3）、`IC2F` SP `15.61–16.14 s`、`IC2F` LR-TDDFT `105.50 s`（`2.72x` CPU）、`pm6_l8bo_60` B3LYP `292.75 s`（`6.87x` CPU `2011.78 s`）。
-  3. **质量与契约防线**：`cargo test` `230/0/1`、`clippy` 0 错、`npm/index.js` 严格 fail-fast `CALCHEM_BIN`、[verify_calchem_job.py](file:///E:/YDW/Trae_Gaussian/scripts/verify_calchem_job.py) 支持 `--gpu` 严检与防绕过单测。
+  3. **质量与契约防线**：`cargo test` `230/0/1`、`clippy` 0 错、`npm/index.js` 严格 fail-fast `CALCHEM_BIN`、[verify_calchem_job.py](../scripts/verify_calchem_job.py) 支持 `--gpu` 严检与防绕过单测。
 - **⚠️ 真实短板（必须继续解决，不隐藏）**：
   1. **E2E 与梯度精度/速度未过门禁项**：CPU (`83/92`) 与 GPU (`65/74`) 均一致存在 **7 项失败 + 2 项已知超标**：
      - 3 项 `PBE/auto-jfit`（`C4H4S` `-0.1307`、`Caffeine` `-0.1820`、`pm6_l8bo_60` `-2.1029 kcal/mol`）；

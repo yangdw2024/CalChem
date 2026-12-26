@@ -42,6 +42,7 @@ pub fn parse_point_charges(
     content: &str,
     units: PointChargeUnits,
 ) -> Result<Vec<PointCharge>, CalcError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let scale = match units {
         PointChargeUnits::Angstrom => ANGSTROM_TO_BOHR,
         PointChargeUnits::Bohr => 1.0,

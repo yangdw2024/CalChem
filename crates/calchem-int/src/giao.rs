@@ -276,46 +276,6 @@ pub fn compute_giao_overlap_ao(basis: &BasisSet) -> [Matrix2D; 3] {
     mats
 }
 
-/// Evaluates the electric-field-at-nucleus primitive integral
-/// `<a | (r_axis - C_axis) / |r - C|^3 | b> = (1/Z_C) * d/dC_axis <a | 1/|r - C| | b>`
-/// using exact analytical differentiation of Cartesian Gaussian primitives:
-///
-/// Using translational invariance $\partial/\partial C_k = -(\partial/\partial A_k + \partial/\partial B_k)$:
-/// $$\langle a | \frac{r_k - C_k}{|\mathbf{r} - \mathbf{C}|^3} | b \rangle
-/// = 2\alpha \langle a+e_k | V_C | b \rangle - a_k \langle a-e_k | V_C | b \rangle
-/// + 2\beta \langle a | V_C | b+e_k \rangle - b_k \langle a | V_C | b-e_k \rangle$$
-#[inline]
-fn efield_primitive(
-    a: [u8; 3],
-    b: [u8; 3],
-    alpha: f64,
-    beta: f64,
-    axis: usize,
-    pair: &GaussianPair,
-    c: [f64; 3],
-    boys_vals: &[f64],
-) -> f64 {
-    let mut ap = a;
-    ap[axis] += 1;
-    let mut bp = b;
-    bp[axis] += 1;
-
-    let mut val = 2.0 * alpha * nuclear_vrr(ap, b, 0, pair, c, boys_vals)
-        + 2.0 * beta * nuclear_vrr(a, bp, 0, pair, c, boys_vals);
-
-    if a[axis] > 0 {
-        let mut am = a;
-        am[axis] -= 1;
-        val -= (a[axis] as f64) * nuclear_vrr(am, b, 0, pair, c, boys_vals);
-    }
-    if b[axis] > 0 {
-        let mut bm = b;
-        bm[axis] -= 1;
-        val -= (b[axis] as f64) * nuclear_vrr(a, bm, 0, pair, c, boys_vals);
-    }
-    -val
-}
-
 /// Computes the exact paramagnetic spin-orbit (PSO) hyperfine integral matrices for nucleus `c`:
 /// $$h^{\text{PSO}}_{q,\mu\nu} = \left\langle \mu \middle| \frac{((\mathbf{r} - \mathbf{C}) \times \nabla)_q}{|\mathbf{r} - \mathbf{C}|^3} \middle| \nu \right\rangle$$
 /// using exact primitive differentiation of the Coulomb operator `1/|r - C|`.
@@ -331,11 +291,13 @@ pub fn compute_giao_pso_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> [Matrix2
 
     for sh_a in &basis.shells {
         let comps_a = sh_a.components();
+        let la = sh_a.shell_type.angular_momentum() as usize;
         for sh_b in &basis.shells {
             let comps_b = sh_b.components();
-            let max_m = (sh_a.shell_type.angular_momentum()
-                + sh_b.shell_type.angular_momentum()
-                + 2) as usize;
+            let lb = sh_b.shell_type.angular_momentum() as usize;
+            let max_m = la + lb + 2;
+            let max_a = la + 1;
+            let max_b = lb + 2;
             for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
                 for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
                     let pair =
@@ -351,6 +313,7 @@ pub fn compute_giao_pso_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> [Matrix2
                     let rpc2 = pc[0] * pc[0] + pc[1] * pc[1] + pc[2] * pc[2];
                     let t_val = pair.gamma * rpc2;
                     boys_batch(max_m, t_val, &mut boys_vals[..=max_m]);
+                    let mut mv = MemoVrr::new(max_a, max_b, max_m, &pair, nucleus_bohr, &boys_vals[..=max_m]);
 
                     for (ia, &ca) in comps_a.iter().enumerate() {
                         let mu = sh_a.ao_offset + ia;
@@ -359,58 +322,11 @@ pub fn compute_giao_pso_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> [Matrix2
                             let nu = sh_b.ao_offset + ib;
                             let nb = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
                             let w = na * nb;
-
-                            // For each nabla axis j, compute d/dr_j |b> = b_j |b-e_j> - 2*beta |b+e_j>,
-                            // then contract with <a | (r_i - C_i)/|r - C|^3 | d/dr_j b>.
-                            let mut ef_d = [[0.0f64; 3]; 3]; // [i][j] = <a | (r_i - C_i)/|r-C|^3 | d_j b>
-                            for j in 0..3 {
-                                let mut bp = cb;
-                                bp[j] += 1;
-                                let c_plus = -2.0 * pb.exponent;
-                                let has_m = cb[j] > 0;
-                                let mut bm = cb;
-                                if has_m {
-                                    bm[j] -= 1;
-                                }
-                                let c_minus = cb[j] as f64;
-                                for i in 0..3 {
-                                    if i == j {
-                                        continue;
-                                    }
-                                    let mut v = c_plus
-                                        * efield_primitive(
-                                            ca,
-                                            bp,
-                                            pa.exponent,
-                                            pb.exponent,
-                                            i,
-                                            &pair,
-                                            nucleus_bohr,
-                                            &boys_vals[..=max_m],
-                                        );
-                                    if has_m {
-                                        v += c_minus
-                                            * efield_primitive(
-                                                ca,
-                                                bm,
-                                                pa.exponent,
-                                                pb.exponent,
-                                                i,
-                                                &pair,
-                                                nucleus_bohr,
-                                                &boys_vals[..=max_m],
-                                            );
-                                    }
-                                    ef_d[i][j] = v;
-                                }
+                            let pso = mv.pso(ca, cb, pa.exponent, pb.exponent);
+                            for q in 0..3 {
+                                let prev = mats[q].get(mu, nu);
+                                mats[q].set(mu, nu, prev + w * pso[q]);
                             }
-
-                            let c0 = mats[0].get(mu, nu) + w * (ef_d[1][2] - ef_d[2][1]);
-                            let c1 = mats[1].get(mu, nu) + w * (ef_d[2][0] - ef_d[0][2]);
-                            let c2 = mats[2].get(mu, nu) + w * (ef_d[0][1] - ef_d[1][0]);
-                            mats[0].set(mu, nu, c0);
-                            mats[1].set(mu, nu, c1);
-                            mats[2].set(mu, nu, c2);
                         }
                     }
                 }
@@ -420,26 +336,132 @@ pub fn compute_giao_pso_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> [Matrix2
     mats
 }
 
-/// Computes the 9 components `[alpha][beta]` (row-major `alpha * 3 + beta`) of the
-/// GIAO phase-derivative paramagnetic spin-orbit (PSO) integral matrix for nucleus `nucleus_bohr`:
-/// $$h^{\text{PSO,phase}}_{\mu\nu,\alpha\beta} = \frac{1}{2}\left\langle\mu\middle|
-/// ((\mathbf{R}_\mu - \mathbf{R}_\nu)\times\mathbf{r})_\beta
-/// \frac{((\mathbf{r}-\mathbf{C})\times\nabla)_\alpha}{|\mathbf{r}-\mathbf{C}|^3}\middle|\nu\right\rangle.$$
-/// Contracted with the ground-state density $P^{(0)}$, this cancels the translation-shift term
-/// of $\operatorname{Tr}(P^{(B_\beta)} h^{\text{PSO}}_\alpha)$ identically to machine precision.
-pub fn compute_giao_pso_phase_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> Vec<Matrix2D> {
-    let n = basis.n_ao;
-    let mut mats: Vec<Matrix2D> = (0..9).map(|_| Matrix2D::zeros(n, n)).collect();
-    let mut boys_vals = [0.0f64; 28];
+struct MemoVrr<'a> {
+    sa: usize,
+    sb: usize,
+    sm: usize,
+    pair: &'a GaussianPair,
+    pc: [f64; 3],
+    boys: &'a [f64],
+    inv_2g: f64,
+    buf: Vec<f64>,
+}
 
-    let pso_prim = |a: [u8; 3],
-                    b: [u8; 3],
-                    alpha_e: f64,
-                    beta_e: f64,
-                    pair: &GaussianPair,
-                    c: [f64; 3],
-                    bv: &[f64]|
-     -> [f64; 3] {
+impl<'a> MemoVrr<'a> {
+    fn new(
+        max_a: usize,
+        max_b: usize,
+        max_m: usize,
+        pair: &'a GaussianPair,
+        c: [f64; 3],
+        boys: &'a [f64],
+    ) -> Self {
+        let sa = max_a + 1;
+        let sb = max_b + 1;
+        let sm = max_m + 1;
+        let len = sa * sa * sa * sb * sb * sb * sm;
+        Self {
+            sa,
+            sb,
+            sm,
+            pair,
+            pc: [pair.p[0] - c[0], pair.p[1] - c[1], pair.p[2] - c[2]],
+            boys,
+            inv_2g: 0.5 / pair.gamma,
+            buf: vec![f64::NAN; len],
+        }
+    }
+
+    #[inline]
+    fn idx(&self, a: [u8; 3], b: [u8; 3], m: usize) -> usize {
+        let i = (((((a[0] as usize) * self.sa + a[1] as usize) * self.sa + a[2] as usize) * self.sb
+            + b[0] as usize)
+            * self.sb
+            + b[1] as usize)
+            * self.sb
+            + b[2] as usize;
+        i * self.sm + m
+    }
+
+    fn vrr(&mut self, a: [u8; 3], b: [u8; 3], m: usize) -> f64 {
+        let k = self.idx(a, b, m);
+        let cached = self.buf[k];
+        if !cached.is_nan() {
+            return cached;
+        }
+        let val = if a == [0, 0, 0] && b == [0, 0, 0] {
+            (2.0 * std::f64::consts::PI / self.pair.gamma) * self.pair.kab * self.boys[m]
+        } else {
+            let mut out = 0.0;
+            let mut done = false;
+            for axis in 0..3 {
+                if a[axis] > 0 {
+                    let mut a1 = a;
+                    a1[axis] -= 1;
+                    let mut v = self.pair.pa[axis] * self.vrr(a1, b, m)
+                        - self.pc[axis] * self.vrr(a1, b, m + 1);
+                    if a1[axis] > 0 {
+                        let mut a2 = a1;
+                        a2[axis] -= 1;
+                        v += (a1[axis] as f64) * self.inv_2g
+                            * (self.vrr(a2, b, m) - self.vrr(a2, b, m + 1));
+                    }
+                    if b[axis] > 0 {
+                        let mut b1 = b;
+                        b1[axis] -= 1;
+                        v += (b[axis] as f64) * self.inv_2g
+                            * (self.vrr(a1, b1, m) - self.vrr(a1, b1, m + 1));
+                    }
+                    out = v;
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                for axis in 0..3 {
+                    if b[axis] > 0 {
+                        let mut b1 = b;
+                        b1[axis] -= 1;
+                        let mut v = self.pair.pb[axis] * self.vrr(a, b1, m)
+                            - self.pc[axis] * self.vrr(a, b1, m + 1);
+                        if b1[axis] > 0 {
+                            let mut b2 = b1;
+                            b2[axis] -= 1;
+                            v += (b1[axis] as f64) * self.inv_2g
+                                * (self.vrr(a, b2, m) - self.vrr(a, b2, m + 1));
+                        }
+                        out = v;
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        self.buf[k] = val;
+        val
+    }
+
+    #[inline]
+    fn efield(&mut self, a: [u8; 3], b: [u8; 3], alpha: f64, beta: f64, axis: usize) -> f64 {
+        let mut ap = a;
+        ap[axis] += 1;
+        let mut bp = b;
+        bp[axis] += 1;
+        let mut val = 2.0 * alpha * self.vrr(ap, b, 0) + 2.0 * beta * self.vrr(a, bp, 0);
+        if a[axis] > 0 {
+            let mut am = a;
+            am[axis] -= 1;
+            val -= (a[axis] as f64) * self.vrr(am, b, 0);
+        }
+        if b[axis] > 0 {
+            let mut bm = b;
+            bm[axis] -= 1;
+            val -= (b[axis] as f64) * self.vrr(a, bm, 0);
+        }
+        -val
+    }
+
+    fn pso(&mut self, a: [u8; 3], b: [u8; 3], alpha_e: f64, beta_e: f64) -> [f64; 3] {
         let mut ef_d = [[0.0f64; 3]; 3];
         for j in 0..3 {
             let mut bp = b;
@@ -455,9 +477,9 @@ pub fn compute_giao_pso_phase_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> Ve
                 if i == j {
                     continue;
                 }
-                let mut v = c_plus * efield_primitive(a, bp, alpha_e, beta_e, i, pair, c, bv);
+                let mut v = c_plus * self.efield(a, bp, alpha_e, beta_e, i);
                 if has_m {
-                    v += c_minus * efield_primitive(a, bm, alpha_e, beta_e, i, pair, c, bv);
+                    v += c_minus * self.efield(a, bm, alpha_e, beta_e, i);
                 }
                 ef_d[i][j] = v;
             }
@@ -467,10 +489,25 @@ pub fn compute_giao_pso_phase_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> Ve
             ef_d[2][0] - ef_d[0][2],
             ef_d[0][1] - ef_d[1][0],
         ]
-    };
+    }
+}
 
+/// Computes the 9 components `[alpha][beta]` (row-major `alpha * 3 + beta`) of the
+/// GIAO phase-derivative paramagnetic spin-orbit (PSO) integral matrix for nucleus `nucleus_bohr`:
+/// $$h^{\text{PSO,phase}}_{\mu\nu,\alpha\beta} = \frac{1}{2}\left\langle\mu\middle|
+/// ((\mathbf{R}_\mu - \mathbf{R}_\nu)\times\mathbf{r})_\beta
+/// \frac{((\mathbf{r}-\mathbf{C})\times\nabla)_\alpha}{|\mathbf{r}-\mathbf{C}|^3}\middle|\nu\right\rangle.$$
+/// Contracted with the ground-state density $P^{(0)}$, this cancels the translation-shift term
+/// of $\operatorname{Tr}(P^{(B_\beta)} h^{\text{PSO}}_\alpha)$ identically to machine precision.
+pub fn compute_giao_pso_phase_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> Vec<Matrix2D> {
+    let n = basis.n_ao;
+    let mut mats: Vec<Matrix2D> = (0..9).map(|_| Matrix2D::zeros(n, n)).collect();
+    let mut boys_vals = [0.0f64; 28];
+
+    // Fast path using memoized VRR table (eliminates exponential recursion on d/f shells).
     for sh_a in &basis.shells {
         let comps_a = sh_a.components();
+        let la = sh_a.shell_type.angular_momentum() as usize;
         for sh_b in &basis.shells {
             let ab = [
                 sh_a.center[0] - sh_b.center[0],
@@ -481,9 +518,11 @@ pub fn compute_giao_pso_phase_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> Ve
                 continue;
             }
             let comps_b = sh_b.components();
-            let max_m = (sh_a.shell_type.angular_momentum()
-                + sh_b.shell_type.angular_momentum()
-                + 3) as usize;
+            let lb = sh_b.shell_type.angular_momentum() as usize;
+            let max_m = la + lb + 3;
+            let max_a = la + 2;
+            let max_b = lb + 2;
+            // Use dense memoized VRR table (eliminates exponential recursion on d/f shells).
             for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
                 for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
                     let pair =
@@ -500,38 +539,150 @@ pub fn compute_giao_pso_phase_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> Ve
                     boys_batch(max_m, pair.gamma * rpc2, &mut boys_vals[..=max_m]);
                     let bv = &boys_vals[..=max_m];
 
-                    for (ia, &ca) in comps_a.iter().enumerate() {
-                        let mu = sh_a.ao_offset + ia;
-                        let na = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
-                        for (ib, &cb) in comps_b.iter().enumerate() {
-                            let nu = sh_b.ao_offset + ib;
-                            let nb = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
-                            let w = 0.5 * na * nb;
+                    // Memoized VRR (uses bounded HashMap only if dense buffer would exceed 4M elems)
+                    let mut dense = if (max_a + 1).pow(3) * (max_b + 1).pow(3) * (max_m + 1) <= 1_000_000 {
+                        Some(MemoVrr::new(max_a, max_b, max_m, &pair, nucleus_bohr, bv))
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut mv) = dense {
+                        for (ia, &ca) in comps_a.iter().enumerate() {
+                            let mu = sh_a.ao_offset + ia;
+                            let na = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
+                            for (ib, &cb) in comps_b.iter().enumerate() {
+                                let nu = sh_b.ao_offset + ib;
+                                let nb = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
+                                let w = 0.5 * na * nb;
 
-                            let p0 = pso_prim(ca, cb, pa.exponent, pb.exponent, &pair, nucleus_bohr, bv);
-                            let mut r_pso = [[0.0f64; 3]; 3]; // [k][alpha]
-                            for k in 0..3 {
-                                let mut ap = ca;
-                                ap[k] += 1;
-                                let pk = pso_prim(ap, cb, pa.exponent, pb.exponent, &pair, nucleus_bohr, bv);
+                                let p0 = mv.pso(ca, cb, pa.exponent, pb.exponent);
+                                let mut r_pso = [[0.0f64; 3]; 3];
+                                for k in 0..3 {
+                                    let mut ap = ca;
+                                    ap[k] += 1;
+                                    let pk = mv.pso(ap, cb, pa.exponent, pb.exponent);
+                                    for alpha in 0..3 {
+                                        r_pso[k][alpha] = pk[alpha] + sh_a.center[k] * p0[alpha];
+                                    }
+                                }
                                 for alpha in 0..3 {
-                                    r_pso[k][alpha] = pk[alpha] + sh_a.center[k] * p0[alpha];
+                                    let c0 = ab[1] * r_pso[2][alpha] - ab[2] * r_pso[1][alpha];
+                                    let c1 = ab[2] * r_pso[0][alpha] - ab[0] * r_pso[2][alpha];
+                                    let c2 = ab[0] * r_pso[1][alpha] - ab[1] * r_pso[0][alpha];
+                                    let idx0 = alpha * 3;
+                                    let prev0 = mats[idx0].get(mu, nu);
+                                    mats[idx0].set(mu, nu, prev0 + w * c0);
+                                    let prev1 = mats[idx0 + 1].get(mu, nu);
+                                    mats[idx0 + 1].set(mu, nu, prev1 + w * c1);
+                                    let prev2 = mats[idx0 + 2].get(mu, nu);
+                                    mats[idx0 + 2].set(mu, nu, prev2 + w * c2);
                                 }
                             }
-                            for alpha in 0..3 {
-                                let c0 = ab[1] * r_pso[2][alpha] - ab[2] * r_pso[1][alpha];
-                                let c1 = ab[2] * r_pso[0][alpha] - ab[0] * r_pso[2][alpha];
-                                let c2 = ab[0] * r_pso[1][alpha] - ab[1] * r_pso[0][alpha];
-                                let idx0 = alpha * 3;
-                                let prev0 = mats[idx0].get(mu, nu);
-                                mats[idx0].set(mu, nu, prev0 + w * c0);
-                                let prev1 = mats[idx0 + 1].get(mu, nu);
-                                mats[idx0 + 1].set(mu, nu, prev1 + w * c1);
-                                let prev2 = mats[idx0 + 2].get(mu, nu);
-                                mats[idx0 + 2].set(mu, nu, prev2 + w * c2);
+                        }
+                    } else {
+                        // Sparse HashMap memoization for very high-L pairs (f+f etc.)
+                        let mut cache = std::collections::HashMap::<([u8; 3], [u8; 3], usize), f64>::with_capacity(2048);
+                        fn vrr_map(
+                            a: [u8; 3], b: [u8; 3], m: usize,
+                            pair: &GaussianPair, pc: [f64; 3], inv_2g: f64, bv: &[f64],
+                            cache: &mut std::collections::HashMap<([u8; 3], [u8; 3], usize), f64>,
+                        ) -> f64 {
+                            if let Some(&v) = cache.get(&(a, b, m)) {
+                                return v;
+                            }
+                            let val = if a == [0, 0, 0] && b == [0, 0, 0] {
+                                (2.0 * std::f64::consts::PI / pair.gamma) * pair.kab * bv[m]
+                            } else {
+                                let mut out = 0.0;
+                                let mut done = false;
+                                for axis in 0..3 {
+                                    if a[axis] > 0 {
+                                        let mut a1 = a; a1[axis] -= 1;
+                                        let mut v = pair.pa[axis] * vrr_map(a1, b, m, pair, pc, inv_2g, bv, cache)
+                                            - pc[axis] * vrr_map(a1, b, m + 1, pair, pc, inv_2g, bv, cache);
+                                        if a1[axis] > 0 {
+                                            let mut a2 = a1; a2[axis] -= 1;
+                                            v += (a1[axis] as f64) * inv_2g * (vrr_map(a2, b, m, pair, pc, inv_2g, bv, cache) - vrr_map(a2, b, m + 1, pair, pc, inv_2g, bv, cache));
+                                        }
+                                        if b[axis] > 0 {
+                                            let mut b1 = b; b1[axis] -= 1;
+                                            v += (b[axis] as f64) * inv_2g * (vrr_map(a1, b1, m, pair, pc, inv_2g, bv, cache) - vrr_map(a1, b1, m + 1, pair, pc, inv_2g, bv, cache));
+                                        }
+                                        out = v; done = true; break;
+                                    }
+                                }
+                                if !done {
+                                    for axis in 0..3 {
+                                        if b[axis] > 0 {
+                                            let mut b1 = b; b1[axis] -= 1;
+                                            let mut v = pair.pb[axis] * vrr_map(a, b1, m, pair, pc, inv_2g, bv, cache)
+                                                - pc[axis] * vrr_map(a, b1, m + 1, pair, pc, inv_2g, bv, cache);
+                                            if b1[axis] > 0 {
+                                                let mut b2 = b1; b2[axis] -= 1;
+                                                v += (b1[axis] as f64) * inv_2g * (vrr_map(a, b2, m, pair, pc, inv_2g, bv, cache) - vrr_map(a, b2, m + 1, pair, pc, inv_2g, bv, cache));
+                                            }
+                                            out = v; break;
+                                        }
+                                    }
+                                }
+                                out
+                            };
+                            cache.insert((a, b, m), val);
+                            val
+                        }
+                        let inv_2g = 0.5 / pair.gamma;
+                        let mut ef = |a: [u8; 3], b: [u8; 3], ae: f64, be: f64, axis: usize| -> f64 {
+                            let mut ap = a; ap[axis] += 1;
+                            let mut bp = b; bp[axis] += 1;
+                            let mut v = 2.0 * ae * vrr_map(ap, b, 0, &pair, pc, inv_2g, bv, &mut cache)
+                                + 2.0 * be * vrr_map(a, bp, 0, &pair, pc, inv_2g, bv, &mut cache);
+                            if a[axis] > 0 { let mut am = a; am[axis] -= 1; v -= (a[axis] as f64) * vrr_map(am, b, 0, &pair, pc, inv_2g, bv, &mut cache); }
+                            if b[axis] > 0 { let mut bm = b; bm[axis] -= 1; v -= (b[axis] as f64) * vrr_map(a, bm, 0, &pair, pc, inv_2g, bv, &mut cache); }
+                            -v
+                        };
+                        let mut pso_m = |a: [u8; 3], b: [u8; 3]| -> [f64; 3] {
+                            let mut ef_d = [[0.0f64; 3]; 3];
+                            for j in 0..3 {
+                                let mut bp = b; bp[j] += 1;
+                                let c_plus = -2.0 * pb.exponent;
+                                let has_m = b[j] > 0;
+                                let mut bm = b; if has_m { bm[j] -= 1; }
+                                let c_minus = b[j] as f64;
+                                for i in 0..3 {
+                                    if i == j { continue; }
+                                    let mut v = c_plus * ef(a, bp, pa.exponent, pb.exponent, i);
+                                    if has_m { v += c_minus * ef(a, bm, pa.exponent, pb.exponent, i); }
+                                    ef_d[i][j] = v;
+                                }
+                            }
+                            [ef_d[1][2] - ef_d[2][1], ef_d[2][0] - ef_d[0][2], ef_d[0][1] - ef_d[1][0]]
+                        };
+                        for (ia, &ca) in comps_a.iter().enumerate() {
+                            let mu = sh_a.ao_offset + ia;
+                            let na = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
+                            for (ib, &cb) in comps_b.iter().enumerate() {
+                                let nu = sh_b.ao_offset + ib;
+                                let nb = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
+                                let w = 0.5 * na * nb;
+                                let p0 = pso_m(ca, cb);
+                                let mut r_pso = [[0.0f64; 3]; 3];
+                                for k in 0..3 {
+                                    let mut ap = ca; ap[k] += 1;
+                                    let pk = pso_m(ap, cb);
+                                    for alpha in 0..3 { r_pso[k][alpha] = pk[alpha] + sh_a.center[k] * p0[alpha]; }
+                                }
+                                for alpha in 0..3 {
+                                    let c0 = ab[1] * r_pso[2][alpha] - ab[2] * r_pso[1][alpha];
+                                    let c1 = ab[2] * r_pso[0][alpha] - ab[0] * r_pso[2][alpha];
+                                    let c2 = ab[0] * r_pso[1][alpha] - ab[1] * r_pso[0][alpha];
+                                    let idx0 = alpha * 3;
+                                    let prev0 = mats[idx0].get(mu, nu); mats[idx0].set(mu, nu, prev0 + w * c0);
+                                    let prev1 = mats[idx0 + 1].get(mu, nu); mats[idx0 + 1].set(mu, nu, prev1 + w * c1);
+                                    let prev2 = mats[idx0 + 2].get(mu, nu); mats[idx0 + 2].set(mu, nu, prev2 + w * c2);
+                                }
                             }
                         }
                     }
+                    let _ = &mut dense;
                 }
             }
         }
@@ -549,13 +700,16 @@ pub fn compute_giao_diamagnetic_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> 
     let mut mats: Vec<Matrix2D> = (0..9).map(|_| Matrix2D::zeros(n, n)).collect();
     let mut boys_vals = [0.0f64; 24];
 
+    // Wait: remove unused helper if no longer needed (keep for dia below)
     for sh_a in &basis.shells {
         let comps_a = sh_a.components();
+        let la = sh_a.shell_type.angular_momentum() as usize;
         for sh_b in &basis.shells {
             let comps_b = sh_b.components();
-            let max_m = (sh_a.shell_type.angular_momentum()
-                + sh_b.shell_type.angular_momentum()
-                + 2) as usize;
+            let lb = sh_b.shell_type.angular_momentum() as usize;
+            let max_m = la + lb + 2;
+            let max_a = la + 1;
+            let max_b = lb + 2;
             for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
                 for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
                     let pair =
@@ -571,6 +725,7 @@ pub fn compute_giao_diamagnetic_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> 
                     let rpc2 = pc[0] * pc[0] + pc[1] * pc[1] + pc[2] * pc[2];
                     let t_val = pair.gamma * rpc2;
                     boys_batch(max_m, t_val, &mut boys_vals[..=max_m]);
+                    let mut mv = MemoVrr::new(max_a, max_b, max_m, &pair, nucleus_bohr, &boys_vals[..=max_m]);
 
                     for (ia, &ca) in comps_a.iter().enumerate() {
                         let mu = sh_a.ao_offset + ia;
@@ -580,23 +735,12 @@ pub fn compute_giao_diamagnetic_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> 
                             let nb = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
                             let w = na * nb;
 
-                            // m_ij = <a | (r_i - B_i)(r_j - C_j) / |r - C|^3 | b>
-                            //      = <a | (r_j - C_j) / |r - C|^3 | b + e_i>
                             let mut m_ij = [[0.0f64; 3]; 3];
                             for i in 0..3 {
                                 let mut bp = cb;
                                 bp[i] += 1;
                                 for j in 0..3 {
-                                    m_ij[i][j] = efield_primitive(
-                                        ca,
-                                        bp,
-                                        pa.exponent,
-                                        pb.exponent,
-                                        j,
-                                        &pair,
-                                        nucleus_bohr,
-                                        &boys_vals[..=max_m],
-                                    );
+                                    m_ij[i][j] = mv.efield(ca, bp, pa.exponent, pb.exponent, j);
                                 }
                             }
                             let trace = m_ij[0][0] + m_ij[1][1] + m_ij[2][2];
@@ -858,6 +1002,30 @@ pub fn compute_giao_2e_jk_ao(
     let n_shells = basis.shells.len();
     let sc = SchwarzScreening::new(basis, screen_threshold);
 
+    // Precompute per-shell-pair max |P_tot| for density-weighted Schwarz screening.
+    let mut pair_pmax = vec![0.0f64; n_shells * n_shells];
+    for sa in 0..n_shells {
+        let sha = &basis.shells[sa];
+        for sb in sa..n_shells {
+            let shb = &basis.shells[sb];
+            let mut m = 0.0f64;
+            for ia in 0..sha.n_functions() {
+                let mu = sha.ao_offset + ia;
+                let row = &p_tot.data[mu * n..(mu + 1) * n];
+                for ib in 0..shb.n_functions() {
+                    let v = row[shb.ao_offset + ib].abs();
+                    if v > m {
+                        m = v;
+                    }
+                }
+            }
+            pair_pmax[sa * n_shells + sb] = m;
+            pair_pmax[sb * n_shells + sa] = m;
+        }
+    }
+    let p_global_max = pair_pmax.iter().copied().fold(0.0f64, f64::max).max(1.0);
+    let q_thresh = screen_threshold * 1e-2;
+
     // Collect significant ordered shell pairs (sa < sb) with distinct centers for bra.
     let mut bra_pairs: Vec<(usize, usize, f64)> = Vec::new();
     for sa in 0..n_shells {
@@ -879,7 +1047,7 @@ pub fn compute_giao_2e_jk_ao(
     for sc_idx in 0..n_shells {
         for sd_idx in sc_idx..n_shells {
             let b = sc.bound(sc_idx, sd_idx);
-            if b * b_max >= screen_threshold * 1e-3 {
+            if b * b_max * p_global_max >= q_thresh {
                 ket_pairs.push((sc_idx, sd_idx, b));
             }
         }
@@ -897,7 +1065,16 @@ pub fn compute_giao_2e_jk_ao(
                 let nn = n * n;
 
                 for &(sc_idx, sd_idx, b_cd) in &ket_pairs {
-                    if b_ab * b_cd < screen_threshold * 1e-3 {
+                    let b_prod = b_ab * b_cd;
+                    if b_prod * p_global_max < q_thresh {
+                        continue;
+                    }
+                    let p_eff = pair_pmax[sc_idx * n_shells + sd_idx]
+                        .max(pair_pmax[sb * n_shells + sd_idx])
+                        .max(pair_pmax[sa * n_shells + sd_idx])
+                        .max(pair_pmax[sb * n_shells + sc_idx])
+                        .max(pair_pmax[sa * n_shells + sc_idx]);
+                    if b_prod * p_eff < q_thresh {
                         continue;
                     }
                     let sh_c = &basis.shells[sc_idx];

@@ -338,6 +338,15 @@ pub fn rks_with_grid_and_guess_and_charges_with_engines(
 
         last_delta_e = delta_e;
         last_rms_d = rms_d;
+        if std::env::var_os("CALCHEM_PROFILE").is_some() && n >= 1000 {
+            eprintln!(
+                "[rks_iter] iter={iter} 2e={:.2}s vxc={:.2}s comm={:.2}s diag={:.2}s E={e_tot:.6} dE={delta_e:.2e} rmsD={rms_d:.2e} diis={diis_err:.2e}",
+                d_2e.as_secs_f64(),
+                d_vxc.as_secs_f64(),
+                d_comm.as_secs_f64(),
+                d_diag.as_secs_f64(),
+            );
+        }
         p = p_new;
         e_prev = e_tot;
 
@@ -419,6 +428,12 @@ pub fn rks_with_grid_and_guess_and_charges_with_engines(
     let comm_norm_0 = frobenius_norm(&comm_0);
     let (eps_cand, c_cand, p_cand, _) = crate::diagonalize_fock_with_shift_gpu(&final_f, &x, &xt, n_occ, None, 0.0, 2.0, opts.use_gpu, &mut la_cnt)?;
     let diff_cand = rms_diff(&p_cand, &final_p);
+    if std::env::var_os("CALCHEM_PROFILE").is_some() && n >= 1000 {
+        eprintln!(
+            "[rks_polish0] comm={comm_norm_0:.3e} tol={fp_comm_tol:.3e} diff={diff_cand:.3e} d_tol={:.3e}",
+            (fp_density_tol * 50.0).max(1e-7)
+        );
+    }
     let mut final_eps = eps_cand;
     let mut final_c = c_cand;
 

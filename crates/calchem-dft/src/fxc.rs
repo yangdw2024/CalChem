@@ -818,6 +818,7 @@ pub struct FxcKernel {
     func: XcFunctional,
     n_ao: usize,
     use_gpu: bool,
+    force_fp64: bool,
     shells: Vec<PrecomputedAoShell>,
     cached_batches: Vec<CachedFxcBatch>,
     points: Vec<ActiveFxcPoint>,
@@ -827,6 +828,11 @@ pub struct FxcKernel {
 }
 
 impl FxcKernel {
+    /// Enables exact FP64 GPU `f_xc` contraction (used by high-precision CPKS/polarizability).
+    pub fn set_force_fp64(&mut self, force: bool) {
+        self.force_fp64 = force;
+    }
+
     /// Precomputes both Singlet and Triplet adiabatic XC kernels around closed-shell `density_total` ($P^t = 2 P^\alpha$).
     pub fn new(
         basis: &BasisSet,
@@ -1138,6 +1144,7 @@ impl FxcKernel {
                                     cached_batches: Vec::new(),
                                     points,
                                     gpu_grid: Some(gpu_grid),
+                                    force_fp64: false,
                                     gpu_kernel_invocations: AtomicUsize::new(1),
                                     gpu_fallback_invocations: AtomicUsize::new(0),
                                 };
@@ -1151,6 +1158,7 @@ impl FxcKernel {
                                     cached_batches: Vec::new(),
                                     points,
                                     gpu_grid: None,
+                                    force_fp64: false,
                                     gpu_kernel_invocations: AtomicUsize::new(1),
                                     gpu_fallback_invocations: AtomicUsize::new(1),
                                 };
@@ -1424,6 +1432,7 @@ impl FxcKernel {
             cached_batches,
             points,
             gpu_grid: None,
+            force_fp64: false,
             gpu_kernel_invocations: AtomicUsize::new(0),
             gpu_fallback_invocations: AtomicUsize::new(0),
         }
@@ -1488,7 +1497,7 @@ impl FxcKernel {
                     d_packed[b * nn..(b + 1) * nn].copy_from_slice(&m.data);
                 }
                 v_packed.resize(tot, 0.0);
-                if gpu.contract_fxc_batch(b_c, &d_packed, triplet, is_gga, &mut v_packed) {
+                if gpu.contract_fxc_batch_ex(b_c, &d_packed, triplet, is_gga, &mut v_packed, self.force_fp64) {
                     self.gpu_kernel_invocations.fetch_add(1, Ordering::Relaxed);
                     for b in 0..b_c {
                         let mut mat = Matrix2D::zeros(n, n);

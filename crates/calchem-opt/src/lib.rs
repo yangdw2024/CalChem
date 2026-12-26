@@ -100,6 +100,8 @@ pub struct OptOptions {
     pub max_force: f64,
     pub rms_force: f64,
     pub max_displacement: f64,
+    #[serde(default = "default_rms_displacement")]
+    pub rms_displacement: f64,
     pub max_step_bohr: f64,
     pub scf_options: ScfOptions,
     pub c1: f64,
@@ -168,6 +170,10 @@ fn default_use_dlc() -> bool {
     true
 }
 
+fn default_rms_displacement() -> f64 {
+    1.2e-3
+}
+
 fn default_td_nstates() -> usize {
     3
 }
@@ -188,9 +194,10 @@ impl Default for OptOptions {
         scf_opts.conv_density = 1e-9;
         Self {
             max_steps: 100,
-            max_force: 1e-4,
-            rms_force: 5e-5,
-            max_displacement: 1e-3,
+            max_force: 4.5e-4,
+            rms_force: 3.0e-4,
+            max_displacement: 1.8e-3,
+            rms_displacement: 1.2e-3,
             max_step_bohr: 0.2,
             scf_options: scf_opts,
             c1: 1e-4,
@@ -437,6 +444,8 @@ pub struct OptStep {
     pub max_force: f64,
     pub rms_force: f64,
     pub max_displacement: f64,
+    #[serde(default)]
+    pub rms_displacement: f64,
     #[serde(default)]
     pub scf_iterations: usize,
     #[serde(default)]
@@ -1651,7 +1660,7 @@ pub fn optimize_geometry_observed(
 ) -> Result<OptResult, CalcError> {
     let n_atoms = mol.atoms.len();
     if n_atoms == 0 { return Err(CalcError::InvalidMolecule("No atoms in molecule".into())); }
-    if [opts.max_force, opts.rms_force, opts.max_displacement, opts.max_step_bohr].iter().any(|v| !v.is_finite() || *v <= 0.0)
+    if [opts.max_force, opts.rms_force, opts.max_displacement, opts.rms_displacement, opts.max_step_bohr].iter().any(|v| !v.is_finite() || *v <= 0.0)
         || !(0.0 < opts.c1 && opts.c1 < 1.0 && 0.0 < opts.backtrack_factor && opts.backtrack_factor < 1.0)
         || opts.max_line_searches == 0 {
         return Err(CalcError::InvalidMolecule("Invalid optimizer thresholds or line search limits".into()));
@@ -1663,6 +1672,7 @@ pub fn optimize_geometry_observed(
     for i in 0..dim { h_inv.set(i, i, 0.7); }
     let mut history = Vec::new();
     let mut last_displacement = 0.0;
+    let mut last_rms_displacement = 0.0;
     let mut last_ls_trials = 0usize;
     let mut last_alpha = 0.0f64;
     let mut cached_eg = None;
@@ -1693,6 +1703,7 @@ pub fn optimize_geometry_observed(
         }
         first_step = last.step;
         last_displacement = last.max_displacement;
+        last_rms_displacement = last.rms_displacement;
         last_ls_trials = last.line_search_trials;
         last_alpha = last.step_alpha;
         cached_eg = Some((
@@ -1778,6 +1789,7 @@ pub fn optimize_geometry_observed(
             max_force,
             rms_force,
             max_displacement: last_displacement,
+            rms_displacement: last_rms_displacement,
             scf_iterations: final_scf.as_ref().map(|s| s.iterations).unwrap_or(0),
             line_search_trials: last_ls_trials,
             step_alpha: last_alpha,
@@ -1788,7 +1800,7 @@ pub fn optimize_geometry_observed(
         let obs_h = dlc_state.as_ref().map(|(_, hd)| hd).unwrap_or(&h_inv);
         observer.step(&cur_mol, obs_h, &history, &current_g_3d, final_scf.as_ref())?;
         if max_force < opts.max_force && rms_force < opts.rms_force
-            && (step == 0 || last_displacement < opts.max_displacement) {
+            && (step == 0 || (last_displacement < opts.max_displacement && last_rms_displacement < opts.rms_displacement)) {
             return Ok(OptResult {
                 final_scf,
                 final_tddft,
@@ -2006,16 +2018,20 @@ pub fn optimize_geometry_observed(
         }
 
         let mut max_atom_disp = 0.0;
+        let mut sum_sq_disp = 0.0;
         for a in 0..n_atoms {
             let dx = s[3 * a];
             let dy = s[3 * a + 1];
             let dz = s[3 * a + 2];
-            let disp = (dx * dx + dy * dy + dz * dz).sqrt();
+            let sq = dx * dx + dy * dy + dz * dz;
+            sum_sq_disp += sq;
+            let disp = sq.sqrt();
             if disp > max_atom_disp {
                 max_atom_disp = disp;
             }
         }
         last_displacement = max_atom_disp;
+        last_rms_displacement = (sum_sq_disp / (dim as f64)).sqrt();
         last_ls_trials = ls_trials_used;
         last_alpha = accepted_alpha;
 
@@ -2189,6 +2205,11 @@ mod tests {
         opts_dlc.max_steps = 40;
         opts_dlc.use_dlc = true;
         opts_dlc.scf_options.use_gpu = false;
+        // Use explicit tight convergence criteria to compare DLC vs Cartesian minima to < 1e-6 Ha.
+        opts_dlc.max_force = 1e-4;
+        opts_dlc.rms_force = 5e-5;
+        opts_dlc.max_displacement = 1e-3;
+        opts_dlc.rms_displacement = 1e-3;
 
         let mut opts_cart = opts_dlc.clone();
         opts_cart.use_dlc = false;
@@ -2226,6 +2247,10 @@ mod tests {
         opts_eth_dlc.max_steps = 60;
         opts_eth_dlc.use_dlc = true;
         opts_eth_dlc.scf_options.use_gpu = false;
+        opts_eth_dlc.max_force = 1e-4;
+        opts_eth_dlc.rms_force = 5e-5;
+        opts_eth_dlc.max_displacement = 1e-3;
+        opts_eth_dlc.rms_displacement = 1e-3;
         let mut opts_eth_cart = opts_eth_dlc.clone();
         opts_eth_cart.use_dlc = false;
 

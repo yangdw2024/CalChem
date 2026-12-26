@@ -12,6 +12,9 @@ use calchem_dft::XcFunctional;
 use calchem_int::ris_aux::{
     build_ris_auxiliary_basis, build_ris_metric_inv_sqrt, compute_ris_3center_mo_raw, RisAuxParams,
 };
+use calchem_cuda::linalg::{
+    cublas_sgemm_dev, cublas_sgemm_strided_batched_dev, is_gpu_linalg_available, GpuBufF32,
+};
 use calchem_model::{CalcError, Molecule, ScfWavefunction};
 use calchem_scf::mp2::{matmul_nn_maybe_gpu, matmul_nt_maybe_gpu};
 use calchem_tensor::Matrix2D;
@@ -102,6 +105,245 @@ fn apply_metric_inv_sqrt(
         gpu_fb,
     )?;
     Ok(b)
+}
+
+/// VRAM-resident FP32 workspace for `TDDFT-ris` / `TDA-ris` Davidson contractions.
+/// Keeps `B_ov`, `B_oo`, and `B_vv` resident on GPU in `f32` across all Davidson iterations,
+/// executing `K_A` and `K_B` via `cublasSgemmStridedBatched` with zero per-`A` HtoD/DtoH
+/// (avoiding the 1/64 FP64 throttle on consumer GPUs while preserving sub-meV excitation accuracy).
+struct RisGpuCtx {
+    n_eff: usize,
+    n_occ: usize,
+    n_vir: usize,
+    n_ov: usize,
+    a_chunk: usize,
+    d_b_ov: GpuBufF32,
+    d_b_oo: Option<GpuBufF32>,
+    d_b_vv: Option<GpuBufF32>,
+    d_v: GpuBufF32,
+    d_g: GpuBufF32,
+    d_out: GpuBufF32,
+    d_ones: GpuBufF32,
+    d_t_batch: Option<GpuBufF32>,
+    d_c_batch: Option<GpuBufF32>,
+    d_m_batch: Option<GpuBufF32>,
+}
+
+impl RisGpuCtx {
+    fn try_new(
+        b_ov: &[f64],
+        b_oo: Option<&[f64]>,
+        b_vv: Option<&[f64]>,
+        n_eff: usize,
+        n_occ: usize,
+        n_vir: usize,
+    ) -> Option<Self> {
+        if !is_gpu_linalg_available() || n_eff == 0 || n_occ == 0 || n_vir == 0 {
+            return None;
+        }
+        let n_ov = n_occ.checked_mul(n_vir)?;
+        let has_exx = b_oo.is_some() && b_vv.is_some();
+        let tensor_bytes = b_ov
+            .len()
+            .saturating_add(b_oo.map_or(0, |x| x.len()))
+            .saturating_add(b_vv.map_or(0, |x| x.len()))
+            .saturating_mul(4);
+        let lim = calchem_cuda::resolve_gpu_memory_limit();
+        let free = calchem_cuda::get_cuda_memory_info()
+            .map(|(f, _)| f)
+            .unwrap_or(lim);
+        let budget = lim.min(free).saturating_sub(384usize << 20);
+        if tensor_bytes.saturating_add(32usize << 20) > budget {
+            return None;
+        }
+        let ws_rem = budget.saturating_sub(tensor_bytes).min(512usize << 20);
+        let bytes_per_a = if has_exx {
+            (n_ov.saturating_mul(2).saturating_add(n_occ.saturating_mul(n_occ)))
+                .saturating_mul(4)
+                .max(1)
+        } else {
+            1
+        };
+        let a_chunk = if has_exx {
+            (ws_rem / bytes_per_a).clamp(1, n_eff)
+        } else {
+            1
+        };
+
+        let to_f32 = |s: &[f64]| -> Vec<f32> { s.iter().map(|&x| x as f32).collect() };
+        let d_b_ov = GpuBufF32::upload_f32(&to_f32(b_ov))?;
+        let (d_b_oo, d_b_vv, d_t_batch, d_c_batch, d_m_batch) = if has_exx {
+            let boo = GpuBufF32::upload_f32(&to_f32(b_oo?))?;
+            let bvv = GpuBufF32::upload_f32(&to_f32(b_vv?))?;
+            let dt = GpuBufF32::alloc_f32(a_chunk.checked_mul(n_ov)?)?;
+            let dc = GpuBufF32::alloc_f32(a_chunk.checked_mul(n_ov)?)?;
+            let dm = GpuBufF32::alloc_f32(a_chunk.checked_mul(n_occ.checked_mul(n_occ)?)?)?;
+            (Some(boo), Some(bvv), Some(dt), Some(dc), Some(dm))
+        } else {
+            (None, None, None, None, None)
+        };
+        let d_v = GpuBufF32::alloc_f32(n_ov)?;
+        let d_g = GpuBufF32::alloc_f32(n_eff)?;
+        let d_out = GpuBufF32::alloc_f32(n_ov)?;
+        let ones = vec![1.0f32; a_chunk.max(1)];
+        let d_ones = GpuBufF32::upload_f32(&ones)?;
+        Some(Self {
+            n_eff,
+            n_occ,
+            n_vir,
+            n_ov,
+            a_chunk,
+            d_b_ov,
+            d_b_oo,
+            d_b_vv,
+            d_v,
+            d_g,
+            d_out,
+            d_ones,
+            d_t_batch,
+            d_c_batch,
+            d_m_batch,
+        })
+    }
+
+    fn contract_j(&self, v: &[f64], scale: f64, out: &mut [f64], gpu_k: &AtomicUsize) -> Result<bool, CalcError> {
+        if scale.abs() < 1e-15 {
+            out.fill(0.0);
+            return Ok(true);
+        }
+        let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+        if !self.d_v.upload_slice(0, &v32) {
+            return Ok(false);
+        }
+        // g = B_ov (n_eff x n_ov) * v (n_ov x 1)
+        if !cublas_sgemm_dev(self.n_eff, 1, self.n_ov, 1.0, &self.d_b_ov, 0, false, &self.d_v, 0, false, 0.0, &self.d_g, 0)? {
+            return Ok(false);
+        }
+        // out = scale * B_ov^T (n_ov x n_eff) * g (n_eff x 1)
+        if !cublas_sgemm_dev(1, self.n_ov, self.n_eff, scale as f32, &self.d_g, 0, false, &self.d_b_ov, 0, false, 0.0, &self.d_out, 0)? {
+            return Ok(false);
+        }
+        gpu_k.fetch_add(2, Ordering::Relaxed);
+        let mut out32 = vec![0.0f32; self.n_ov];
+        if !self.d_out.download_f32(&mut out32) {
+            return Ok(false);
+        }
+        for (d, &s) in out.iter_mut().zip(out32.iter()) {
+            *d = s as f64;
+        }
+        Ok(true)
+    }
+
+    fn contract_ka(&self, v: &[f64], out: &mut [f64], gpu_k: &AtomicUsize) -> Result<bool, CalcError> {
+        let (Some(ref boo), Some(ref bvv), Some(ref dt), Some(ref dc)) =
+            (&self.d_b_oo, &self.d_b_vv, &self.d_t_batch, &self.d_c_batch)
+        else {
+            return Ok(false);
+        };
+        let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+        if !self.d_v.upload_slice(0, &v32) || !self.d_out.zero() {
+            return Ok(false);
+        }
+        let oo_sz = self.n_occ * self.n_occ;
+        let vv_sz = self.n_vir * self.n_vir;
+        let mut a0 = 0usize;
+        while a0 < self.n_eff {
+            let len_a = self.a_chunk.min(self.n_eff - a0);
+            // T[la] = B_oo[a0+la] (o x o) * V (o x v)
+            let ok1 = cublas_sgemm_strided_batched_dev(
+                self.n_occ, self.n_vir, self.n_occ, 1.0,
+                boo, a0 * oo_sz, self.n_occ, oo_sz as i64, false,
+                &self.d_v, 0, self.n_vir, 0, false,
+                0.0,
+                dt, 0, self.n_vir, self.n_ov as i64,
+                len_a,
+            )?;
+            if !ok1 { return Ok(false); }
+            // C[la] = T[la] (o x v) * B_vv[a0+la]^T (v x v)
+            let ok2 = cublas_sgemm_strided_batched_dev(
+                self.n_occ, self.n_vir, self.n_vir, 1.0,
+                dt, 0, self.n_vir, self.n_ov as i64, false,
+                bvv, a0 * vv_sz, self.n_vir, vv_sz as i64, true,
+                0.0,
+                dc, 0, self.n_vir, self.n_ov as i64,
+                len_a,
+            )?;
+            if !ok2 { return Ok(false); }
+            // out += ones(1 x len_a) * C(len_a x n_ov)
+            let ok3 = cublas_sgemm_dev(
+                1, self.n_ov, len_a, 1.0,
+                &self.d_ones, 0, false,
+                dc, 0, false,
+                1.0,
+                &self.d_out, 0,
+            )?;
+            if !ok3 { return Ok(false); }
+            gpu_k.fetch_add(3, Ordering::Relaxed);
+            a0 += len_a;
+        }
+        let mut out32 = vec![0.0f32; self.n_ov];
+        if !self.d_out.download_f32(&mut out32) {
+            return Ok(false);
+        }
+        for (d, &s) in out.iter_mut().zip(out32.iter()) {
+            *d = s as f64;
+        }
+        Ok(true)
+    }
+
+    fn contract_kb(&self, v: &[f64], out: &mut [f64], gpu_k: &AtomicUsize) -> Result<bool, CalcError> {
+        let (Some(ref dm), Some(ref dc)) = (&self.d_m_batch, &self.d_c_batch) else {
+            return Ok(false);
+        };
+        let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+        if !self.d_v.upload_slice(0, &v32) || !self.d_out.zero() {
+            return Ok(false);
+        }
+        let oo_sz = self.n_occ * self.n_occ;
+        let mut a0 = 0usize;
+        while a0 < self.n_eff {
+            let len_a = self.a_chunk.min(self.n_eff - a0);
+            // M[la] = B_ov[a0+la] (o x v) * V^T (v x o)
+            let ok1 = cublas_sgemm_strided_batched_dev(
+                self.n_occ, self.n_occ, self.n_vir, 1.0,
+                &self.d_b_ov, a0 * self.n_ov, self.n_vir, self.n_ov as i64, false,
+                &self.d_v, 0, self.n_vir, 0, true,
+                0.0,
+                dm, 0, self.n_occ, oo_sz as i64,
+                len_a,
+            )?;
+            if !ok1 { return Ok(false); }
+            // C[la] = M[la] (o x o) * B_ov[a0+la] (o x v)
+            let ok2 = cublas_sgemm_strided_batched_dev(
+                self.n_occ, self.n_vir, self.n_occ, 1.0,
+                dm, 0, self.n_occ, oo_sz as i64, false,
+                &self.d_b_ov, a0 * self.n_ov, self.n_vir, self.n_ov as i64, false,
+                0.0,
+                dc, 0, self.n_vir, self.n_ov as i64,
+                len_a,
+            )?;
+            if !ok2 { return Ok(false); }
+            // out += ones(1 x len_a) * C(len_a x n_ov)
+            let ok3 = cublas_sgemm_dev(
+                1, self.n_ov, len_a, 1.0,
+                &self.d_ones, 0, false,
+                dc, 0, false,
+                1.0,
+                &self.d_out, 0,
+            )?;
+            if !ok3 { return Ok(false); }
+            gpu_k.fetch_add(3, Ordering::Relaxed);
+            a0 += len_a;
+        }
+        let mut out32 = vec![0.0f32; self.n_ov];
+        if !self.d_out.download_f32(&mut out32) {
+            return Ok(false);
+        }
+        for (d, &s) in out.iter_mut().zip(out32.iter()) {
+            *d = s as f64;
+        }
+        Ok(true)
+    }
 }
 
 /// Computes `sigma_J[v] = B_ov^T * (B_ov * v)` for a batch of OV vectors.
@@ -485,6 +727,7 @@ pub fn run_tddft_ris_from_scf(
     let gpu_fb = AtomicUsize::new(0);
     let use_gpu = ris_opts.use_gpu;
 
+    let t_ris_prof = std::time::Instant::now();
     let raw_ov = compute_ris_3center_mo_raw(
         basis,
         &aux,
@@ -504,6 +747,7 @@ pub fn run_tddft_ris_from_scf(
         &gpu_k,
         &gpu_fb,
     )?;
+    let t_bov = t_ris_prof.elapsed().as_secs_f64();
 
     let (b_oo, b_vv) = if has_exchange {
         let raw_oo = compute_ris_3center_mo_raw(
@@ -548,6 +792,9 @@ pub fn run_tddft_ris_from_scf(
     } else {
         (None, None)
     };
+    if std::env::var_os("CALCHEM_PROFILE").is_some() {
+        eprintln!("[ris_prof] b_ov={t_bov:.2}s b_oo_vv={:.2}s", t_ris_prof.elapsed().as_secs_f64() - t_bov);
+    }
 
     let mut diag = vec![0.0f64; n_ov];
     for i in 0..n_occ {
@@ -574,6 +821,19 @@ pub fn run_tddft_ris_from_scf(
     let mut iters_s = 0usize;
     let mut iters_t = 0usize;
 
+    let ris_gpu = if use_gpu {
+        RisGpuCtx::try_new(&b_ov, b_oo.as_deref(), b_vv.as_deref(), n_eff, n_occ, n_vir)
+    } else {
+        None
+    };
+    if std::env::var_os("CALCHEM_PROFILE").is_some() {
+        eprintln!(
+            "[ris] n_occ={n_occ} n_vir={n_vir} n_eff={n_eff} has_exx={has_exchange} gpu_resident={}",
+            ris_gpu.is_some()
+        );
+    }
+    let t_dav0 = std::time::Instant::now();
+
     let run_manifold = |triplet: bool| -> Result<(Vec<EigenMode>, usize), CalcError> {
         if opts.tda {
             let j_fac = if triplet { 0.0 } else { 2.0 * j_scale_base };
@@ -584,15 +844,43 @@ pub fn run_tddft_ris_from_scf(
                 opts.conv_tol,
                 opts.force_davidson,
                 |vecs| {
-                    let j_out = contract_ris_j_batch(
-                        &b_ov, n_eff, n_ov, vecs, j_fac, use_gpu, &gpu_k, &gpu_fb,
-                    )
-                    .expect("ris J contraction");
-                    let k_out = if let (Some(ref boo), Some(ref bvv)) = (&b_oo, &b_vv) {
-                        contract_ris_ka_batch(
-                            boo, bvv, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb,
+                    let j_out = if let Some(ref g) = ris_gpu {
+                        let mut res = Vec::with_capacity(vecs.len());
+                        for v in vecs {
+                            let mut buf = vec![0.0f64; n_ov];
+                            if g.contract_j(v, j_fac, &mut buf, &gpu_k).unwrap_or(false) {
+                                res.push(buf);
+                            } else {
+                                res = contract_ris_j_batch(&b_ov, n_eff, n_ov, vecs, j_fac, use_gpu, &gpu_k, &gpu_fb).expect("ris J contraction");
+                                break;
+                            }
+                        }
+                        res
+                    } else {
+                        contract_ris_j_batch(
+                            &b_ov, n_eff, n_ov, vecs, j_fac, use_gpu, &gpu_k, &gpu_fb,
                         )
-                        .expect("ris K_A contraction")
+                        .expect("ris J contraction")
+                    };
+                    let k_out = if let (Some(ref boo), Some(ref bvv)) = (&b_oo, &b_vv) {
+                        if let Some(ref g) = ris_gpu {
+                            let mut res = Vec::with_capacity(vecs.len());
+                            for v in vecs {
+                                let mut buf = vec![0.0f64; n_ov];
+                                if g.contract_ka(v, &mut buf, &gpu_k).unwrap_or(false) {
+                                    res.push(buf);
+                                } else {
+                                    res = contract_ris_ka_batch(boo, bvv, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb).expect("ris K_A contraction");
+                                    break;
+                                }
+                            }
+                            res
+                        } else {
+                            contract_ris_ka_batch(
+                                boo, bvv, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb,
+                            )
+                            .expect("ris K_A contraction")
+                        }
                     } else {
                         Vec::new()
                     };
@@ -625,21 +913,61 @@ pub fn run_tddft_ris_from_scf(
                 opts.conv_tol,
                 opts.force_davidson,
                 |vecs| {
-                    let j_out = contract_ris_j_batch(
-                        &b_ov, n_eff, n_ov, vecs, j_fac, use_gpu, &gpu_k, &gpu_fb,
-                    )
-                    .expect("ris J RPA contraction");
-                    let (ka_out, kb_out) = if let (Some(ref boo), Some(ref bvv)) = (&b_oo, &b_vv) {
-                        (
-                            contract_ris_ka_batch(
-                                boo, bvv, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb,
-                            )
-                            .expect("ris K_A RPA"),
-                            contract_ris_kb_batch(
-                                &b_ov, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb,
-                            )
-                            .expect("ris K_B RPA"),
+                    let j_out = if let Some(ref g) = ris_gpu {
+                        let mut res = Vec::with_capacity(vecs.len());
+                        for v in vecs {
+                            let mut buf = vec![0.0f64; n_ov];
+                            if g.contract_j(v, j_fac, &mut buf, &gpu_k).unwrap_or(false) {
+                                res.push(buf);
+                            } else {
+                                res = contract_ris_j_batch(&b_ov, n_eff, n_ov, vecs, j_fac, use_gpu, &gpu_k, &gpu_fb).expect("ris J RPA contraction");
+                                break;
+                            }
+                        }
+                        res
+                    } else {
+                        contract_ris_j_batch(
+                            &b_ov, n_eff, n_ov, vecs, j_fac, use_gpu, &gpu_k, &gpu_fb,
                         )
+                        .expect("ris J RPA contraction")
+                    };
+                    let (ka_out, kb_out) = if let (Some(ref boo), Some(ref bvv)) = (&b_oo, &b_vv) {
+                        if let Some(ref g) = ris_gpu {
+                            let mut res_a = Vec::with_capacity(vecs.len());
+                            let mut res_b = Vec::with_capacity(vecs.len());
+                            let mut ok_all = true;
+                            for v in vecs {
+                                let mut ba = vec![0.0f64; n_ov];
+                                let mut bb = vec![0.0f64; n_ov];
+                                if !g.contract_ka(v, &mut ba, &gpu_k).unwrap_or(false)
+                                    || !g.contract_kb(v, &mut bb, &gpu_k).unwrap_or(false)
+                                {
+                                    ok_all = false;
+                                    break;
+                                }
+                                res_a.push(ba);
+                                res_b.push(bb);
+                            }
+                            if ok_all {
+                                (res_a, res_b)
+                            } else {
+                                (
+                                    contract_ris_ka_batch(boo, bvv, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb).expect("ris K_A RPA"),
+                                    contract_ris_kb_batch(&b_ov, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb).expect("ris K_B RPA"),
+                                )
+                            }
+                        } else {
+                            (
+                                contract_ris_ka_batch(
+                                    boo, bvv, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb,
+                                )
+                                .expect("ris K_A RPA"),
+                                contract_ris_kb_batch(
+                                    &b_ov, n_eff, n_occ, n_vir, vecs, use_gpu, &gpu_k, &gpu_fb,
+                                )
+                                .expect("ris K_B RPA"),
+                            )
+                        }
                     } else {
                         (Vec::new(), Vec::new())
                     };
@@ -717,6 +1045,9 @@ pub fn run_tddft_ris_from_scf(
 
     let homo = wfn.mo_energies[n_occ - 1];
     let lumo = wfn.mo_energies[n_occ];
+    if std::env::var_os("CALCHEM_PROFILE").is_some() {
+        eprintln!("[ris_prof] davidson={:.2}s iters_s={iters_s} iters_t={iters_t}", t_dav0.elapsed().as_secs_f64());
+    }
 
     Ok(TddftResult {
         ground_energy_hartree: wfn.total_energy_hartree,

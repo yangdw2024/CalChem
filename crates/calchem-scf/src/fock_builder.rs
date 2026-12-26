@@ -1193,6 +1193,7 @@ impl RksFockAccumulator {
         }
 
         let mut force_full = iter == 1 || !use_direct || self.pending_tight_rebuild;
+        let mut fp32_floor_reset = false;
         let base_thresh = if self.pass == 1 {
             self.tight_base
         } else {
@@ -1216,19 +1217,24 @@ impl RksFockAccumulator {
             }
             dp_rms = (sum_sq / ((n * n).max(1) as f64)).sqrt();
             let fp32_dp_floor_chk = if self.has_lindep { 1.5e-3 } else { 2e-6 };
+            fp32_floor_reset = self.pass == 1 && self.had_f32_inc && dp_max < fp32_dp_floor_chk;
             if dp_rms >= 0.05
                 || (self.inc_steps > 0 && (dp_rms >= 0.015 || dp_max >= 0.30))
                 || self.cum_dp_rms + dp_rms >= 0.05
                 || self.cum_dp_max + dp_max >= 0.45
                 || self.inc_steps >= 20
-                || (self.pass == 1 && self.had_f32_inc && dp_max < fp32_dp_floor_chk)
+                || fp32_floor_reset
             {
                 force_full = true;
             }
         }
 
         let use_coarse_cosx = self.pass == 0;
-        let full_k_thresh = if self.pass == 1 && (((iter == 1 && last_rms_d == 0.0 && prev_diis_err == 0.0) && n < 256) || self.has_lindep) {
+        let full_k_thresh = if self.pass == 1
+            && (((iter == 1 && last_rms_d == 0.0 && prev_diis_err == 0.0) && n < 256)
+                || self.has_lindep
+                || fp32_floor_reset)
+        {
             base_thresh.min(5e-13)
         } else {
             base_thresh
@@ -1292,7 +1298,7 @@ impl RksFockAccumulator {
                     let k_thresh = if cosx_opt.is_some() {
                         if self.pass == 1 {
                             let fp32_dp_floor = if self.has_lindep { 1.5e-3 } else { 2e-6 };
-                            if dp_max >= fp32_dp_floor {
+                            if !self.last_full_was_df && dp_max >= fp32_dp_floor {
                                 self.had_f32_inc = true;
                                 (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(5e-12)
                             } else {

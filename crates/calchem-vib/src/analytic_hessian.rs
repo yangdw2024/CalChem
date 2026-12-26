@@ -336,6 +336,8 @@ pub(crate) fn compute_analytic_hessian_with_telemetry(
     let t_xc = t3.elapsed().as_secs_f64();
     if profile {
         eprintln!("[hess_stage] xc={t_xc:.3}s");
+    } else if n_atoms >= 6 {
+        eprintln!("[freq/hessian] XC 2nd-deriv stage done ({t_xc:.1}s)");
     }
     let t4 = std::time::Instant::now();
     // 4. Built-in wB97X-D CHG-D2 + optional empirical D3/D4/gCP nuclear Hessians (pure nuclear, zero orbital terms).
@@ -399,6 +401,8 @@ pub(crate) fn compute_analytic_hessian_with_telemetry(
     let t_cpks = t5.elapsed().as_secs_f64();
     if profile {
         eprintln!("[hess_stage] cpks={t_cpks:.3}s iters={}", cpks.iterations);
+    } else if n_atoms >= 6 {
+        eprintln!("[freq/hessian] CPKS done in {} iters ({t_cpks:.1}s)", cpks.iterations);
     }
     let t6 = std::time::Instant::now();
     // Enforce exact mathematical symmetry of Hessian H_{xy} = H_{yx}.

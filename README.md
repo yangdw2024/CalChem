@@ -192,7 +192,7 @@ See [docs/NATIVE_METHOD_BOUNDARIES.md](docs/NATIVE_METHOD_BOUNDARIES.md) and [do
 
 ## License
 
-MIT / Apache-2.0 — see repository [LICENSE](LICENSE).
+Apache-2.0 — see repository [LICENSE](LICENSE).
 
 ---
 

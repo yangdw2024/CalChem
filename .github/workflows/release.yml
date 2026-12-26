@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish/mirror (e.g. v0.6.0)"
+        description: "Release tag to publish/mirror (e.g. v0.9.0)"
         required: false
-        default: "v0.6.0"
+        default: "v0.9.0"
       skip_build:
         description: "Skip binary builds and GitHub Release upload (e.g. retry crates.io/mirrors only)"
         required: false
@@ -29,17 +29,20 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            asset: calchem_cli-windows-x86_64-cpu.zip
+            asset: calchem_cli-windows-x86_64.zip
             ext: ".exe"
             archive: zip
+            cuda: true
           - os: ubuntu-latest
-            asset: calchem_cli-linux-x86_64-cpu.tar.gz
+            asset: calchem_cli-linux-x86_64.tar.gz
             ext: ""
             archive: tar
+            cuda: true
           - os: macos-latest
             asset: calchem_cli-macos-arm64-cpu.tar.gz
             ext: ""
             archive: tar
+            cuda: false
     env:
       RAYON_NUM_THREADS: 4
       OMP_NUM_THREADS: 1
@@ -48,8 +51,66 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build Release Binary
+      - name: Set up minimal CUDA nvcc toolchain (Windows/Linux)
+        if: matrix.cuda
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: "12.8.0"
+          method: "network"
+          sub-packages: '["nvcc", "cudart"]'
+      - name: Build Release Binary (Universal Single Binary with Dynamic CUDA)
+        if: matrix.cuda
+        env:
+          CALCHEM_REQUIRE_CUDA: "1"
+        run: cargo build --release -p calchem-cli --jobs 2
+      - name: Build Release Binary (macOS CPU)
+        if: ${{ !matrix.cuda }}
         run: cargo build --release -p calchem-cli --jobs 4
+      - name: Gate - Audit Windows PE imports (zero hard CUDA deps)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $deps = & $dumpbin.FullName /dependents target/release/calchem_cli.exe | Out-String
+          Write-Host $deps
+          if ($deps -match '(?i)(cublas|cusolver|cudart)') {
+            throw "Hard CUDA library dependency detected in Windows binary!"
+          }
+      - name: Gate - Audit Linux ELF imports (zero hard CUDA deps)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          deps=$(ldd target/release/calchem_cli)
+          echo "$deps"
+          if echo "$deps" | grep -iE 'libcublas|libcusolver|libcudart'; then
+            echo "ERROR: Hard CUDA library dependency detected in Linux binary!"
+            exit 1
+          fi
+      - name: Gate - Smoke test GPU auto-fallback on headless runner (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $xyz = Join-Path $env:RUNNER_TEMP "h2_smoke.xyz"
+          "2`nH2 smoke`nH 0.0 0.0 0.0`nH 0.0 0.0 0.74" | Set-Content -Path $xyz -Encoding ascii
+          $out = & target/release/calchem_cli.exe --input $xyz --method rhf --basis sto-3g --gpu --json
+          if ($LASTEXITCODE -ne 0) { throw "Windows --gpu CPU fallback smoke failed: $LASTEXITCODE" }
+          $obj = $out | ConvertFrom-Json
+          if (-not $obj.converged) { throw "Windows smoke did not converge" }
+      - name: Gate - Smoke test GPU auto-fallback on headless runner (Linux/macOS)
+        if: matrix.os != 'windows-latest'
+        run: |
+          cat > "$RUNNER_TEMP/h2_smoke.xyz" <<'EOF'
+          2
+          H2 smoke
+          H 0.0 0.0 0.0
+          H 0.0 0.0 0.74
+          EOF
+          out=$(./target/release/calchem_cli --input "$RUNNER_TEMP/h2_smoke.xyz" --method rhf --basis sto-3g --gpu --json)
+          echo "$out" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('converged'), d"
       - name: Package Windows Archive
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -195,7 +256,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Mirror to Gitee
+      - name: Mirror to Gitee (with timeout retry)
+        continue-on-error: true
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -205,12 +267,24 @@ jobs:
             exit 0
           fi
           URL="https://dream-y_2_0:${GITEE_TOKEN}@gitee.com/dream-y_2_0/CalChem.git"
-          git push "$URL" HEAD:refs/heads/master
+          push_with_retry() {
+            local ref="$1"
+            for attempt in 1 2 3; do
+              echo "Gitee push attempt $attempt/3 for $ref"
+              if timeout 120 git -c http.postBuffer=524288000 push "$URL" "$ref"; then
+                return 0
+              fi
+              sleep $((attempt * 15))
+            done
+            echo "WARN: Gitee push failed after 3 attempts for $ref"
+            return 1
+          }
+          push_with_retry HEAD:refs/heads/master || exit 1
           if [[ "$TARGET_TAG" == v* ]] && git rev-parse -q --verify "refs/tags/${TARGET_TAG}" >/dev/null; then
-            if git ls-remote --tags "$URL" "refs/tags/${TARGET_TAG}" | grep -q .; then
+            if timeout 60 git ls-remote --tags "$URL" "refs/tags/${TARGET_TAG}" | grep -q .; then
               echo "Tag ${TARGET_TAG} already exists on Gitee; skipping."
             else
-              git push "$URL" "refs/tags/${TARGET_TAG}"
+              push_with_retry "refs/tags/${TARGET_TAG}" || exit 1
             fi
           fi
       - name: Mirror to GitLab

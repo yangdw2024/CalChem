@@ -1,117 +1,403 @@
-//! Native GPU linear algebra (cuBLAS GEMM & cuSOLVER symmetric/generalized eigensolvers)
-//! with strict `CALCHEM_MAX_GPU_MEM_MB` budgeting and graceful CPU fallback.
+//! Native GPU linear algebra (dynamically loaded cuBLAS GEMM & cuSOLVER
+//! symmetric/generalized eigensolvers) sharing the CUDA Driver API primary
+//! context, with strict `CALCHEM_MAX_GPU_MEM_MB` budgeting and graceful CPU
+//! fallback when CUDA libraries are absent or unavailable.
 
 use calchem_model::CalcError;
 
 #[cfg(not(no_cuda))]
 mod gpu {
     use super::*;
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void, CString};
+    use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
 
-    const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
-    const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
     const CUBLAS_OP_N: i32 = 0;
     const CUBLAS_OP_T: i32 = 1;
     const CUBLAS_FILL_MODE_LOWER: i32 = 0;
     const CUSOLVER_EIG_MODE_VECTOR: i32 = 1;
     const CUSOLVER_EIG_TYPE_1: i32 = 1;
 
+    // Shared Primary Context C ABI implemented in `cuda_kernels.cu`
     extern "C" {
-        fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> i32;
-        fn cudaFree(dev_ptr: *mut c_void) -> i32;
-        fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: i32) -> i32;
+        fn calchem_cuda_bind_context() -> i32;
+        fn calchem_cuda_mem_alloc(dev_ptr: *mut u64, bytes: usize) -> i32;
+        fn calchem_cuda_mem_free(dev_ptr: u64) -> i32;
+        fn calchem_cuda_mem_zero(dev_ptr: u64, bytes: usize) -> i32;
+        fn calchem_cuda_memcpy_htod(dst: u64, src: *const c_void, bytes: usize) -> i32;
+        fn calchem_cuda_memcpy_dtoh(dst: *mut c_void, src: u64, bytes: usize) -> i32;
+    }
 
-        fn cublasCreate_v2(handle: *mut *mut c_void) -> i32;
-        fn cublasDestroy_v2(handle: *mut c_void) -> i32;
-        fn cublasDgemm_v2(
-            handle: *mut c_void,
-            transa: i32,
-            transb: i32,
-            m: i32,
-            n: i32,
-            k: i32,
-            alpha: *const f64,
-            a: *const f64,
-            lda: i32,
-            b: *const f64,
-            ldb: i32,
-            beta: *const f64,
-            c: *mut f64,
-            ldc: i32,
-        ) -> i32;
-        fn cublasSgemm_v2(
-            handle: *mut c_void,
-            transa: i32,
-            transb: i32,
-            m: i32,
-            n: i32,
-            k: i32,
-            alpha: *const f32,
-            a: *const f32,
-            lda: i32,
-            b: *const f32,
-            ldb: i32,
-            beta: *const f32,
-            c: *mut f32,
-            ldc: i32,
-        ) -> i32;
+    type FnCublasCreate = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+    type FnCublasDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnCublasDgemm = unsafe extern "C" fn(
+        handle: *mut c_void,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: *const f64,
+        a: *const f64,
+        lda: i32,
+        b: *const f64,
+        ldb: i32,
+        beta: *const f64,
+        c: *mut f64,
+        ldc: i32,
+    ) -> i32;
+    type FnCublasSgemm = unsafe extern "C" fn(
+        handle: *mut c_void,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: *const f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: *const f32,
+        c: *mut f32,
+        ldc: i32,
+    ) -> i32;
+    type FnCublasSgemmStridedBatched = unsafe extern "C" fn(
+        handle: *mut c_void,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: *const f32,
+        a: *const f32,
+        lda: i32,
+        stride_a: i64,
+        b: *const f32,
+        ldb: i32,
+        stride_b: i64,
+        beta: *const f32,
+        c: *mut f32,
+        ldc: i32,
+        stride_c: i64,
+        batch_count: i32,
+    ) -> i32;
+    type FnCublasDgemmStridedBatched = unsafe extern "C" fn(
+        handle: *mut c_void,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: *const f64,
+        a: *const f64,
+        lda: i32,
+        stride_a: i64,
+        b: *const f64,
+        ldb: i32,
+        stride_b: i64,
+        beta: *const f64,
+        c: *mut f64,
+        ldc: i32,
+        stride_c: i64,
+        batch_count: i32,
+    ) -> i32;
 
-        fn cusolverDnCreate(handle: *mut *mut c_void) -> i32;
-        fn cusolverDnDestroy(handle: *mut c_void) -> i32;
-        fn cusolverDnDsyevd_bufferSize(
-            handle: *mut c_void,
-            jobz: i32,
-            uplo: i32,
-            n: i32,
-            a: *const f64,
-            lda: i32,
-            w: *const f64,
-            lwork: *mut i32,
-        ) -> i32;
-        fn cusolverDnDsyevd(
-            handle: *mut c_void,
-            jobz: i32,
-            uplo: i32,
-            n: i32,
-            a: *mut f64,
-            lda: i32,
-            w: *mut f64,
-            work: *mut f64,
-            lwork: i32,
-            info: *mut i32,
-        ) -> i32;
-        fn cusolverDnDsygvd_bufferSize(
-            handle: *mut c_void,
-            itype: i32,
-            jobz: i32,
-            uplo: i32,
-            n: i32,
-            a: *const f64,
-            lda: i32,
-            b: *const f64,
-            ldb: i32,
-            w: *const f64,
-            lwork: *mut i32,
-        ) -> i32;
-        fn cusolverDnDsygvd(
-            handle: *mut c_void,
-            itype: i32,
-            jobz: i32,
-            uplo: i32,
-            n: i32,
-            a: *mut f64,
-            lda: i32,
-            b: *mut f64,
-            ldb: i32,
-            w: *mut f64,
-            work: *mut f64,
-            lwork: i32,
-            info: *mut i32,
-        ) -> i32;
+    type FnCusolverCreate = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+    type FnCusolverDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnCusolverDsyevdBufSize = unsafe extern "C" fn(
+        handle: *mut c_void,
+        jobz: i32,
+        uplo: i32,
+        n: i32,
+        a: *const f64,
+        lda: i32,
+        w: *const f64,
+        lwork: *mut i32,
+    ) -> i32;
+    type FnCusolverDsyevd = unsafe extern "C" fn(
+        handle: *mut c_void,
+        jobz: i32,
+        uplo: i32,
+        n: i32,
+        a: *mut f64,
+        lda: i32,
+        w: *mut f64,
+        work: *mut f64,
+        lwork: i32,
+        info: *mut i32,
+    ) -> i32;
+    type FnCusolverDsygvdBufSize = unsafe extern "C" fn(
+        handle: *mut c_void,
+        itype: i32,
+        jobz: i32,
+        uplo: i32,
+        n: i32,
+        a: *const f64,
+        lda: i32,
+        b: *const f64,
+        ldb: i32,
+        w: *const f64,
+        lwork: *mut i32,
+    ) -> i32;
+    type FnCusolverDsygvd = unsafe extern "C" fn(
+        handle: *mut c_void,
+        itype: i32,
+        jobz: i32,
+        uplo: i32,
+        n: i32,
+        a: *mut f64,
+        lda: i32,
+        b: *mut f64,
+        ldb: i32,
+        w: *mut f64,
+        work: *mut f64,
+        lwork: i32,
+        info: *mut i32,
+    ) -> i32;
+
+    #[cfg(windows)]
+    mod os_dl {
+        use super::*;
+        use std::os::windows::ffi::OsStrExt;
+
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(
+                lib_file_name: *const u16,
+                file: *mut c_void,
+                flags: u32,
+            ) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
+        }
+
+        pub fn load_library(name_or_path: &Path) -> Option<*mut c_void> {
+            let mut wide: Vec<u16> = name_or_path.as_os_str().encode_wide().collect();
+            wide.push(0);
+            let flags = if name_or_path.is_absolute() {
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+            } else {
+                0
+            };
+            let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
+            if h.is_null() {
+                None
+            } else {
+                Some(h)
+            }
+        }
+
+        pub fn get_symbol(module: *mut c_void, name: &str) -> Option<*mut c_void> {
+            let cname = CString::new(name).ok()?;
+            let sym = unsafe { GetProcAddress(module, cname.as_ptr()) };
+            if sym.is_null() {
+                None
+            } else {
+                Some(sym)
+            }
+        }
+
+        pub const CUBLAS_NAMES: &[&str] = &["cublas64_13.dll", "cublas64_12.dll", "cublas64_11.dll"];
+        pub const CUSOLVER_NAMES: &[&str] = &[
+            "cusolver64_13.dll",
+            "cusolver64_12.dll",
+            "cusolver64_11.dll",
+        ];
+    }
+
+    #[cfg(unix)]
+    mod os_dl {
+        use super::*;
+        use std::os::unix::ffi::OsStrExt;
+
+        const RTLD_LAZY: i32 = 1;
+        const RTLD_LOCAL: i32 = 0;
+
+        extern "C" {
+            fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+
+        pub fn load_library(name_or_path: &Path) -> Option<*mut c_void> {
+            let cpath = CString::new(name_or_path.as_os_str().as_bytes()).ok()?;
+            let h = unsafe { dlopen(cpath.as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+            if h.is_null() {
+                None
+            } else {
+                Some(h)
+            }
+        }
+
+        pub fn get_symbol(module: *mut c_void, name: &str) -> Option<*mut c_void> {
+            let cname = CString::new(name).ok()?;
+            let sym = unsafe { dlsym(module, cname.as_ptr()) };
+            if sym.is_null() {
+                None
+            } else {
+                Some(sym)
+            }
+        }
+
+        pub const CUBLAS_NAMES: &[&str] = &[
+            "libcublas.so.13",
+            "libcublas.so.12",
+            "libcublas.so.11",
+            "libcublas.so",
+        ];
+        pub const CUSOLVER_NAMES: &[&str] = &[
+            "libcusolver.so.13",
+            "libcusolver.so.12",
+            "libcusolver.so.11",
+            "libcusolver.so",
+        ];
+    }
+
+    fn candidate_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        // 1. Explicit override directory
+        if let Ok(raw) = std::env::var("CALCHEM_CUDA_LIB_DIR") {
+            let p = PathBuf::from(raw.trim());
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+        // 2. CUDA_PATH (including CUDA 13 bin\x64 layout)
+        if let Ok(raw) = std::env::var("CUDA_PATH") {
+            let base = PathBuf::from(raw.trim());
+            for sub in [
+                &["bin", "x64"][..],
+                &["bin"][..],
+                &["lib64"][..],
+                &["lib", "x64"][..],
+                &["lib"][..],
+            ] {
+                let mut p = base.clone();
+                for s in sub {
+                    p.push(s);
+                }
+                if p.is_dir() && !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+        // 3. Conda environment (Colab / conda-forge CUDA packages)
+        if let Ok(raw) = std::env::var("CONDA_PREFIX") {
+            let base = PathBuf::from(raw.trim());
+            for sub in [
+                &["Library", "bin"][..],
+                &["lib64"][..],
+                &["lib"][..],
+            ] {
+                let mut p = base.clone();
+                for s in sub {
+                    p.push(s);
+                }
+                if p.is_dir() && !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+        dirs
+    }
+
+    fn try_load_any(dirs: &[PathBuf], names: &[&str]) -> Option<*mut c_void> {
+        for dir in dirs {
+            for &name in names {
+                let full = dir.join(name);
+                if full.is_file() {
+                    if let Some(h) = os_dl::load_library(&full) {
+                        return Some(h);
+                    }
+                }
+            }
+        }
+        // 4. System default search paths
+        for &name in names {
+            if let Some(h) = os_dl::load_library(Path::new(name)) {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    struct DynLinalgApi {
+        _cublas_lib: *mut c_void,
+        _cusolver_lib: *mut c_void,
+        cublas_create: FnCublasCreate,
+        cublas_destroy: FnCublasDestroy,
+        cublas_dgemm: FnCublasDgemm,
+        cublas_sgemm: FnCublasSgemm,
+        cublas_dgemm_strided_batched: Option<FnCublasDgemmStridedBatched>,
+        cublas_sgemm_strided_batched: Option<FnCublasSgemmStridedBatched>,
+        cusolver_create: FnCusolverCreate,
+        cusolver_destroy: FnCusolverDestroy,
+        cusolver_dsyevd_bufsize: FnCusolverDsyevdBufSize,
+        cusolver_dsyevd: FnCusolverDsyevd,
+        cusolver_dsygvd_bufsize: FnCusolverDsygvdBufSize,
+        cusolver_dsygvd: FnCusolverDsygvd,
+    }
+    unsafe impl Send for DynLinalgApi {}
+    unsafe impl Sync for DynLinalgApi {}
+
+    impl DynLinalgApi {
+        fn load() -> Option<Self> {
+            let dirs = candidate_dirs();
+            let cb_lib = try_load_any(&dirs, os_dl::CUBLAS_NAMES)?;
+            let cs_lib = try_load_any(&dirs, os_dl::CUSOLVER_NAMES)?;
+            unsafe {
+                let cublas_create: FnCublasCreate =
+                    std::mem::transmute(os_dl::get_symbol(cb_lib, "cublasCreate_v2")?);
+                let cublas_destroy: FnCublasDestroy =
+                    std::mem::transmute(os_dl::get_symbol(cb_lib, "cublasDestroy_v2")?);
+                let cublas_dgemm: FnCublasDgemm =
+                    std::mem::transmute(os_dl::get_symbol(cb_lib, "cublasDgemm_v2")?);
+                let cublas_sgemm: FnCublasSgemm =
+                    std::mem::transmute(os_dl::get_symbol(cb_lib, "cublasSgemm_v2")?);
+                let cublas_dgemm_strided_batched: Option<FnCublasDgemmStridedBatched> =
+                    os_dl::get_symbol(cb_lib, "cublasDgemmStridedBatched")
+                        .map(|s| std::mem::transmute(s));
+                let cublas_sgemm_strided_batched: Option<FnCublasSgemmStridedBatched> =
+                    os_dl::get_symbol(cb_lib, "cublasSgemmStridedBatched")
+                        .map(|s| std::mem::transmute(s));
+
+                let cusolver_create: FnCusolverCreate =
+                    std::mem::transmute(os_dl::get_symbol(cs_lib, "cusolverDnCreate")?);
+                let cusolver_destroy: FnCusolverDestroy =
+                    std::mem::transmute(os_dl::get_symbol(cs_lib, "cusolverDnDestroy")?);
+                let cusolver_dsyevd_bufsize: FnCusolverDsyevdBufSize =
+                    std::mem::transmute(os_dl::get_symbol(cs_lib, "cusolverDnDsyevd_bufferSize")?);
+                let cusolver_dsyevd: FnCusolverDsyevd =
+                    std::mem::transmute(os_dl::get_symbol(cs_lib, "cusolverDnDsyevd")?);
+                let cusolver_dsygvd_bufsize: FnCusolverDsygvdBufSize =
+                    std::mem::transmute(os_dl::get_symbol(cs_lib, "cusolverDnDsygvd_bufferSize")?);
+                let cusolver_dsygvd: FnCusolverDsygvd =
+                    std::mem::transmute(os_dl::get_symbol(cs_lib, "cusolverDnDsygvd")?);
+
+                Some(Self {
+                    _cublas_lib: cb_lib,
+                    _cusolver_lib: cs_lib,
+                    cublas_create,
+                    cublas_destroy,
+                    cublas_dgemm,
+                    cublas_sgemm,
+                    cublas_dgemm_strided_batched,
+                    cublas_sgemm_strided_batched,
+                    cusolver_create,
+                    cusolver_destroy,
+                    cusolver_dsyevd_bufsize,
+                    cusolver_dsyevd,
+                    cusolver_dsygvd_bufsize,
+                    cusolver_dsygvd,
+                })
+            }
+        }
     }
 
     struct LinalgHandles {
+        api: &'static DynLinalgApi,
         cublas: *mut c_void,
         cusolver: *mut c_void,
     }
@@ -121,32 +407,51 @@ mod gpu {
         fn drop(&mut self) {
             unsafe {
                 if !self.cusolver.is_null() {
-                    cusolverDnDestroy(self.cusolver);
+                    (self.api.cusolver_destroy)(self.cusolver);
                 }
                 if !self.cublas.is_null() {
-                    cublasDestroy_v2(self.cublas);
+                    (self.api.cublas_destroy)(self.cublas);
                 }
             }
         }
     }
 
+    fn dyn_api() -> Option<&'static DynLinalgApi> {
+        static API: OnceLock<Option<DynLinalgApi>> = OnceLock::new();
+        API.get_or_init(DynLinalgApi::load).as_ref()
+    }
+
+    pub fn is_gpu_linalg_available() -> bool {
+        with_handles(|_| Some(())).is_some()
+    }
+
     fn with_handles<T>(f: impl FnOnce(&LinalgHandles) -> Option<T>) -> Option<T> {
+        // Always bind the shared primary context on the calling thread first
+        // so Rayon worker threads never run cuBLAS/cuSOLVER with a null context.
+        if !crate::is_cuda_available() {
+            return None;
+        }
+        if unsafe { calchem_cuda_bind_context() } != 0 {
+            return None;
+        }
+
         static HANDLES: OnceLock<Mutex<Option<LinalgHandles>>> = OnceLock::new();
         let mtx = HANDLES.get_or_init(|| {
-            if !crate::is_cuda_available() {
+            let Some(api) = dyn_api() else {
                 return Mutex::new(None);
-            }
+            };
             unsafe {
                 let mut cb: *mut c_void = std::ptr::null_mut();
                 let mut cs: *mut c_void = std::ptr::null_mut();
-                if cublasCreate_v2(&mut cb) != 0 || cb.is_null() {
+                if (api.cublas_create)(&mut cb) != 0 || cb.is_null() {
                     return Mutex::new(None);
                 }
-                if cusolverDnCreate(&mut cs) != 0 || cs.is_null() {
-                    cublasDestroy_v2(cb);
+                if (api.cusolver_create)(&mut cs) != 0 || cs.is_null() {
+                    (api.cublas_destroy)(cb);
                     return Mutex::new(None);
                 }
                 Mutex::new(Some(LinalgHandles {
+                    api,
                     cublas: cb,
                     cusolver: cs,
                 }))
@@ -158,7 +463,7 @@ mod gpu {
     }
 
     struct DevBuf {
-        ptr: *mut c_void,
+        ptr: u64,
     }
 
     impl DevBuf {
@@ -166,9 +471,9 @@ mod gpu {
             if bytes == 0 {
                 return None;
             }
-            let mut ptr: *mut c_void = std::ptr::null_mut();
-            let rc = unsafe { cudaMalloc(&mut ptr, bytes) };
-            if rc != 0 || ptr.is_null() {
+            let mut ptr: u64 = 0;
+            let rc = unsafe { calchem_cuda_mem_alloc(&mut ptr, bytes) };
+            if rc != 0 || ptr == 0 {
                 return None;
             }
             Some(Self { ptr })
@@ -176,40 +481,30 @@ mod gpu {
 
         fn upload<T>(&self, src: &[T]) -> bool {
             let bytes = match src.len().checked_mul(std::mem::size_of::<T>()) {
-                Some(b) => b,
-                None => return false,
+                Some(b) if b > 0 => b,
+                _ => return false,
             };
             unsafe {
-                cudaMemcpy(
-                    self.ptr,
-                    src.as_ptr() as *const c_void,
-                    bytes,
-                    CUDA_MEMCPY_HOST_TO_DEVICE,
-                ) == 0
+                calchem_cuda_memcpy_htod(self.ptr, src.as_ptr() as *const c_void, bytes) == 0
             }
         }
 
         fn download<T>(&self, dst: &mut [T]) -> bool {
             let bytes = match dst.len().checked_mul(std::mem::size_of::<T>()) {
-                Some(b) => b,
-                None => return false,
+                Some(b) if b > 0 => b,
+                _ => return false,
             };
             unsafe {
-                cudaMemcpy(
-                    dst.as_mut_ptr() as *mut c_void,
-                    self.ptr as *const c_void,
-                    bytes,
-                    CUDA_MEMCPY_DEVICE_TO_HOST,
-                ) == 0
+                calchem_cuda_memcpy_dtoh(dst.as_mut_ptr() as *mut c_void, self.ptr, bytes) == 0
             }
         }
     }
 
     impl Drop for DevBuf {
         fn drop(&mut self) {
-            if !self.ptr.is_null() {
+            if self.ptr != 0 {
                 unsafe {
-                    cudaFree(self.ptr);
+                    let _ = calchem_cuda_mem_free(self.ptr);
                 }
             }
         }
@@ -217,6 +512,409 @@ mod gpu {
 
     fn fits_gpu_budget(bytes: usize) -> bool {
         bytes <= crate::resolve_gpu_memory_limit()
+    }
+
+    /// Public RAII device-resident `f32` buffer sharing the CUDA primary context.
+    pub struct GpuBufF32 {
+        ptr: u64,
+        len: usize,
+    }
+    unsafe impl Send for GpuBufF32 {}
+
+    impl GpuBufF32 {
+        pub fn alloc_f32(len: usize) -> Option<Self> {
+            let bytes = len.checked_mul(std::mem::size_of::<f32>())?;
+            if bytes == 0 || !crate::is_cuda_available() || !fits_gpu_budget(bytes) {
+                return None;
+            }
+            let mut ptr: u64 = 0;
+            let rc = unsafe { calchem_cuda_mem_alloc(&mut ptr, bytes) };
+            if rc != 0 || ptr == 0 {
+                return None;
+            }
+            Some(Self { ptr, len })
+        }
+
+        pub fn upload_f32(src: &[f32]) -> Option<Self> {
+            let buf = Self::alloc_f32(src.len())?;
+            if !buf.upload_slice(0, src) {
+                return None;
+            }
+            Some(buf)
+        }
+
+        pub fn upload_slice(&self, offset: usize, src: &[f32]) -> bool {
+            let Some(end) = offset.checked_add(src.len()) else { return false; };
+            if end > self.len { return false; }
+            if src.is_empty() { return true; }
+            let (Some(bo), Some(bytes)) = (offset.checked_mul(4), src.len().checked_mul(4)) else { return false; };
+            unsafe {
+                calchem_cuda_memcpy_htod(self.ptr.wrapping_add(bo as u64), src.as_ptr() as *const c_void, bytes) == 0
+            }
+        }
+
+        pub fn download_f32(&self, dst: &mut [f32]) -> bool {
+            if dst.len() != self.len { return false; }
+            let Some(bytes) = dst.len().checked_mul(4) else { return false; };
+            if bytes == 0 { return true; }
+            unsafe {
+                calchem_cuda_memcpy_dtoh(dst.as_mut_ptr() as *mut c_void, self.ptr, bytes) == 0
+            }
+        }
+
+        pub fn zero(&self) -> bool {
+            let Some(bytes) = self.len.checked_mul(4) else { return false; };
+            if bytes == 0 { return true; }
+            unsafe { calchem_cuda_mem_zero(self.ptr, bytes) == 0 }
+        }
+
+        #[inline]
+        pub fn as_dev_ptr(&self) -> u64 { self.ptr }
+        #[inline]
+        pub fn len(&self) -> usize { self.len }
+        #[inline]
+        pub fn is_empty(&self) -> bool { self.len == 0 }
+    }
+
+    impl Drop for GpuBufF32 {
+        fn drop(&mut self) {
+            if self.ptr != 0 {
+                unsafe { let _ = calchem_cuda_mem_free(self.ptr); }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_sgemm_dev(
+        m: usize, n: usize, k: usize, alpha: f32,
+        a: &GpuBufF32, a_off: usize, trans_a: bool,
+        b: &GpuBufF32, b_off: usize, trans_b: bool,
+        beta: f32, c: &GpuBufF32, c_off: usize,
+    ) -> Result<bool, CalcError> {
+        if m == 0 || n == 0 || k == 0 { return Ok(true); }
+        let a_cols = if trans_a { m } else { k };
+        let b_cols = if trans_b { k } else { n };
+        if m > i32::MAX as usize || n > i32::MAX as usize || k > i32::MAX as usize {
+            return Ok(false);
+        }
+        let ok = with_handles(|h| {
+            let op_a = if trans_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
+            let op_b = if trans_b { CUBLAS_OP_T } else { CUBLAS_OP_N };
+            let pa = a.ptr.wrapping_add((a_off * 4) as u64) as *const f32;
+            let pb = b.ptr.wrapping_add((b_off * 4) as u64) as *const f32;
+            let pc = c.ptr.wrapping_add((c_off * 4) as u64) as *mut f32;
+            let rc = unsafe {
+                (h.api.cublas_sgemm)(
+                    h.cublas, op_b, op_a,
+                    n as i32, m as i32, k as i32,
+                    &alpha, pb, b_cols as i32, pa, a_cols as i32, &beta, pc, n as i32,
+                )
+            };
+            if rc == 0 { Some(()) } else { None }
+        });
+        Ok(ok.is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_sgemm_strided_batched_dev(
+        m: usize, n: usize, k: usize, alpha: f32,
+        a: &GpuBufF32, a_off: usize, lda: usize, stride_a: i64, trans_a: bool,
+        b: &GpuBufF32, b_off: usize, ldb: usize, stride_b: i64, trans_b: bool,
+        beta: f32, c: &GpuBufF32, c_off: usize, ldc: usize, stride_c: i64,
+        batch_count: usize,
+    ) -> Result<bool, CalcError> {
+        if m == 0 || n == 0 || k == 0 || batch_count == 0 { return Ok(true); }
+        if m > i32::MAX as usize || n > i32::MAX as usize || k > i32::MAX as usize || batch_count > i32::MAX as usize {
+            return Ok(false);
+        }
+        let ok = with_handles(|h| {
+            let fn_sb = h.api.cublas_sgemm_strided_batched?;
+            let op_a = if trans_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
+            let op_b = if trans_b { CUBLAS_OP_T } else { CUBLAS_OP_N };
+            let pa = a.ptr.wrapping_add((a_off * 4) as u64) as *const f32;
+            let pb = b.ptr.wrapping_add((b_off * 4) as u64) as *const f32;
+            let pc = c.ptr.wrapping_add((c_off * 4) as u64) as *mut f32;
+            let rc = unsafe {
+                fn_sb(
+                    h.cublas, op_b, op_a,
+                    n as i32, m as i32, k as i32,
+                    &alpha, pb, ldb as i32, stride_b,
+                    pa, lda as i32, stride_a,
+                    &beta, pc, ldc as i32, stride_c,
+                    batch_count as i32,
+                )
+            };
+            if rc == 0 { Some(()) } else { None }
+        });
+        Ok(ok.is_some())
+    }
+
+    /// Public RAII device-resident `f64` buffer sharing the CUDA primary context.
+    pub struct GpuBuf {
+        ptr: u64,
+        len: usize,
+    }
+    unsafe impl Send for GpuBuf {}
+
+    impl GpuBuf {
+        pub fn alloc_f64(len: usize) -> Option<Self> {
+            let bytes = len.checked_mul(std::mem::size_of::<f64>())?;
+            if bytes == 0 || !crate::is_cuda_available() {
+                return None;
+            }
+            if !fits_gpu_budget(bytes) {
+                return None;
+            }
+            let mut ptr: u64 = 0;
+            let rc = unsafe { calchem_cuda_mem_alloc(&mut ptr, bytes) };
+            if rc != 0 || ptr == 0 {
+                return None;
+            }
+            Some(Self { ptr, len })
+        }
+
+        pub fn upload_f64(src: &[f64]) -> Option<Self> {
+            let buf = Self::alloc_f64(src.len())?;
+            if !buf.upload_slice(0, src) {
+                return None;
+            }
+            Some(buf)
+        }
+
+        pub fn upload_slice(&self, offset: usize, src: &[f64]) -> bool {
+            let Some(end) = offset.checked_add(src.len()) else {
+                return false;
+            };
+            if end > self.len {
+                return false;
+            }
+            if src.is_empty() {
+                return true;
+            }
+            let Some(byte_off) = offset.checked_mul(8) else {
+                return false;
+            };
+            let Some(bytes) = src.len().checked_mul(8) else {
+                return false;
+            };
+            unsafe {
+                calchem_cuda_memcpy_htod(
+                    self.ptr.wrapping_add(byte_off as u64),
+                    src.as_ptr() as *const c_void,
+                    bytes,
+                ) == 0
+            }
+        }
+
+        pub fn download_slice(&self, offset: usize, dst: &mut [f64]) -> bool {
+            let Some(end) = offset.checked_add(dst.len()) else {
+                return false;
+            };
+            if end > self.len {
+                return false;
+            }
+            if dst.is_empty() {
+                return true;
+            }
+            let Some(byte_off) = offset.checked_mul(8) else {
+                return false;
+            };
+            let Some(bytes) = dst.len().checked_mul(8) else {
+                return false;
+            };
+            unsafe {
+                calchem_cuda_memcpy_dtoh(
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.ptr.wrapping_add(byte_off as u64),
+                    bytes,
+                ) == 0
+            }
+        }
+
+        pub fn download_f64(&self, dst: &mut [f64]) -> bool {
+            if dst.len() != self.len {
+                return false;
+            }
+            self.download_slice(0, dst)
+        }
+
+        pub fn zero(&self) -> bool {
+            let Some(bytes) = self.len.checked_mul(8) else {
+                return false;
+            };
+            if bytes == 0 {
+                return true;
+            }
+            unsafe { calchem_cuda_mem_zero(self.ptr, bytes) == 0 }
+        }
+
+        #[inline]
+        pub fn as_dev_ptr(&self) -> u64 {
+            self.ptr
+        }
+
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+    }
+
+    impl Drop for GpuBuf {
+        fn drop(&mut self) {
+            if self.ptr != 0 {
+                unsafe {
+                    let _ = calchem_cuda_mem_free(self.ptr);
+                }
+            }
+        }
+    }
+
+    /// Device-resident row-major `C = alpha * op(A) * op(B) + beta * C` with ZERO HtoD/DtoH.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_dgemm_dev(
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f64,
+        a: &GpuBuf,
+        a_off: usize,
+        trans_a: bool,
+        b: &GpuBuf,
+        b_off: usize,
+        trans_b: bool,
+        beta: f64,
+        c: &GpuBuf,
+        c_off: usize,
+    ) -> Result<bool, CalcError> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(true);
+        }
+        let a_rows = if trans_a { k } else { m };
+        let a_cols = if trans_a { m } else { k };
+        let b_rows = if trans_b { n } else { k };
+        let b_cols = if trans_b { k } else { n };
+        let Some(a_elems) = a_rows.checked_mul(a_cols) else {
+            return Ok(false);
+        };
+        let Some(b_elems) = b_rows.checked_mul(b_cols) else {
+            return Ok(false);
+        };
+        let Some(c_elems) = m.checked_mul(n) else {
+            return Ok(false);
+        };
+        if a_off.saturating_add(a_elems) > a.len()
+            || b_off.saturating_add(b_elems) > b.len()
+            || c_off.saturating_add(c_elems) > c.len()
+        {
+            return Err(CalcError::LinearAlgebra("cuBLAS dgemm_dev bounds error".into()));
+        }
+        if m > i32::MAX as usize || n > i32::MAX as usize || k > i32::MAX as usize {
+            return Ok(false);
+        }
+        let ok = with_handles(|h| {
+            let op_a = if trans_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
+            let op_b = if trans_b { CUBLAS_OP_T } else { CUBLAS_OP_N };
+            let pa = a.ptr.wrapping_add((a_off * 8) as u64) as *const f64;
+            let pb = b.ptr.wrapping_add((b_off * 8) as u64) as *const f64;
+            let pc = c.ptr.wrapping_add((c_off * 8) as u64) as *mut f64;
+            let rc = unsafe {
+                (h.api.cublas_dgemm)(
+                    h.cublas,
+                    op_b,
+                    op_a,
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    &alpha,
+                    pb,
+                    b_cols as i32,
+                    pa,
+                    a_cols as i32,
+                    &beta,
+                    pc,
+                    n as i32,
+                )
+            };
+            if rc == 0 { Some(()) } else { None }
+        });
+        Ok(ok.is_some())
+    }
+
+    /// Device-resident strided-batched row-major DGEMM:
+    /// `C[g] = alpha * op(A[g]) * op(B[g]) + beta * C[g]` for `g = 0..batch_count`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_dgemm_strided_batched_dev(
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f64,
+        a: &GpuBuf,
+        a_off: usize,
+        lda: usize,
+        stride_a: i64,
+        trans_a: bool,
+        b: &GpuBuf,
+        b_off: usize,
+        ldb: usize,
+        stride_b: i64,
+        trans_b: bool,
+        beta: f64,
+        c: &GpuBuf,
+        c_off: usize,
+        ldc: usize,
+        stride_c: i64,
+        batch_count: usize,
+    ) -> Result<bool, CalcError> {
+        if m == 0 || n == 0 || k == 0 || batch_count == 0 {
+            return Ok(true);
+        }
+        if m > i32::MAX as usize
+            || n > i32::MAX as usize
+            || k > i32::MAX as usize
+            || lda > i32::MAX as usize
+            || ldb > i32::MAX as usize
+            || ldc > i32::MAX as usize
+            || batch_count > i32::MAX as usize
+        {
+            return Ok(false);
+        }
+        let ok = with_handles(|h| {
+            let fn_sb = h.api.cublas_dgemm_strided_batched?;
+            let op_a = if trans_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
+            let op_b = if trans_b { CUBLAS_OP_T } else { CUBLAS_OP_N };
+            let pa = a.ptr.wrapping_add((a_off * 8) as u64) as *const f64;
+            let pb = b.ptr.wrapping_add((b_off * 8) as u64) as *const f64;
+            let pc = c.ptr.wrapping_add((c_off * 8) as u64) as *mut f64;
+            let rc = unsafe {
+                fn_sb(
+                    h.cublas,
+                    op_b,
+                    op_a,
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    &alpha,
+                    pb,
+                    ldb as i32,
+                    stride_b,
+                    pa,
+                    lda as i32,
+                    stride_a,
+                    &beta,
+                    pc,
+                    ldc as i32,
+                    stride_c,
+                    batch_count as i32,
+                )
+            };
+            if rc == 0 { Some(()) } else { None }
+        });
+        Ok(ok.is_some())
     }
 
     pub fn cublas_dgemm_row_major(
@@ -262,9 +960,9 @@ mod gpu {
         }
 
         let ok = with_handles(|h| {
-            let da = DevBuf::alloc(a_elems * 8)?;
-            let db = DevBuf::alloc(b_elems * 8)?;
-            let dc = DevBuf::alloc(c_elems * 8)?;
+            let da = DevBuf::alloc(a_elems.checked_mul(8)?)?;
+            let db = DevBuf::alloc(b_elems.checked_mul(8)?)?;
+            let dc = DevBuf::alloc(c_elems.checked_mul(8)?)?;
             if !da.upload(a) || !db.upload(b) {
                 return None;
             }
@@ -274,7 +972,7 @@ mod gpu {
             let op_a = if trans_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
             let op_b = if trans_b { CUBLAS_OP_T } else { CUBLAS_OP_N };
             let rc = unsafe {
-                cublasDgemm_v2(
+                (h.api.cublas_dgemm)(
                     h.cublas,
                     op_b,
                     op_a,
@@ -342,9 +1040,9 @@ mod gpu {
         }
 
         let ok = with_handles(|h| {
-            let da = DevBuf::alloc(a_elems * 4)?;
-            let db = DevBuf::alloc(b_elems * 4)?;
-            let dc = DevBuf::alloc(c_elems * 4)?;
+            let da = DevBuf::alloc(a_elems.checked_mul(4)?)?;
+            let db = DevBuf::alloc(b_elems.checked_mul(4)?)?;
+            let dc = DevBuf::alloc(c_elems.checked_mul(4)?)?;
             if !da.upload(a) || !db.upload(b) {
                 return None;
             }
@@ -354,7 +1052,7 @@ mod gpu {
             let op_a = if trans_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
             let op_b = if trans_b { CUBLAS_OP_T } else { CUBLAS_OP_N };
             let rc = unsafe {
-                cublasSgemm_v2(
+                (h.api.cublas_sgemm)(
                     h.cublas,
                     op_b,
                     op_a,
@@ -379,7 +1077,10 @@ mod gpu {
         Ok(ok.is_some())
     }
 
-    pub fn cusolver_dsyevd(n: usize, a_row_major: &[f64]) -> Result<Option<(Vec<f64>, Vec<f64>)>, CalcError> {
+    pub fn cusolver_dsyevd(
+        n: usize,
+        a_row_major: &[f64],
+    ) -> Result<Option<(Vec<f64>, Vec<f64>)>, CalcError> {
         if n == 0 {
             return Ok(Some((Vec::new(), Vec::new())));
         }
@@ -395,7 +1096,6 @@ mod gpu {
         if n > i32::MAX as usize {
             return Ok(None);
         }
-        // Symmetrize so row-major == col-major
         let mut sym = vec![0.0f64; nn];
         for i in 0..n {
             for j in i..n {
@@ -410,15 +1110,15 @@ mod gpu {
         }
 
         let res = with_handles(|h| {
-            let da = DevBuf::alloc(nn * 8)?;
-            let dw = DevBuf::alloc(n * 8)?;
+            let da = DevBuf::alloc(nn.checked_mul(8)?)?;
+            let dw = DevBuf::alloc(n.checked_mul(8)?)?;
             let dinfo = DevBuf::alloc(4)?;
             if !da.upload(&sym) {
                 return None;
             }
             let mut lwork: i32 = 0;
             let rc_buf = unsafe {
-                cusolverDnDsyevd_bufferSize(
+                (h.api.cusolver_dsyevd_bufsize)(
                     h.cusolver,
                     CUSOLVER_EIG_MODE_VECTOR,
                     CUBLAS_FILL_MODE_LOWER,
@@ -438,7 +1138,7 @@ mod gpu {
             }
             let dwork = DevBuf::alloc(work_bytes)?;
             let rc = unsafe {
-                cusolverDnDsyevd(
+                (h.api.cusolver_dsyevd)(
                     h.cusolver,
                     CUSOLVER_EIG_MODE_VECTOR,
                     CUBLAS_FILL_MODE_LOWER,
@@ -463,7 +1163,6 @@ mod gpu {
             if !dw.download(&mut evals) || !da.download(&mut evecs_col) {
                 return None;
             }
-            // Transpose col-major eigenvectors to row-major (row i, col j)
             let mut evecs_row = vec![0.0f64; nn];
             for i in 0..n {
                 for j in 0..n {
@@ -517,16 +1216,16 @@ mod gpu {
         }
 
         let res = with_handles(|h| {
-            let da = DevBuf::alloc(nn * 8)?;
-            let db = DevBuf::alloc(nn * 8)?;
-            let dw = DevBuf::alloc(n * 8)?;
+            let da = DevBuf::alloc(nn.checked_mul(8)?)?;
+            let db = DevBuf::alloc(nn.checked_mul(8)?)?;
+            let dw = DevBuf::alloc(n.checked_mul(8)?)?;
             let dinfo = DevBuf::alloc(4)?;
             if !da.upload(&sym_a) || !db.upload(&sym_b) {
                 return None;
             }
             let mut lwork: i32 = 0;
             let rc_buf = unsafe {
-                cusolverDnDsygvd_bufferSize(
+                (h.api.cusolver_dsygvd_bufsize)(
                     h.cusolver,
                     CUSOLVER_EIG_TYPE_1,
                     CUSOLVER_EIG_MODE_VECTOR,
@@ -549,7 +1248,7 @@ mod gpu {
             }
             let dwork = DevBuf::alloc(work_bytes)?;
             let rc = unsafe {
-                cusolverDnDsygvd(
+                (h.api.cusolver_dsygvd)(
                     h.cusolver,
                     CUSOLVER_EIG_TYPE_1,
                     CUSOLVER_EIG_MODE_VECTOR,
@@ -593,6 +1292,69 @@ mod gpu {
 mod gpu {
     use super::*;
 
+    pub struct GpuBufF32;
+    impl GpuBufF32 {
+        pub fn alloc_f32(_len: usize) -> Option<Self> { None }
+        pub fn upload_f32(_src: &[f32]) -> Option<Self> { None }
+        pub fn upload_slice(&self, _offset: usize, _src: &[f32]) -> bool { false }
+        pub fn download_f32(&self, _dst: &mut [f32]) -> bool { false }
+        pub fn zero(&self) -> bool { false }
+        pub fn as_dev_ptr(&self) -> u64 { 0 }
+        pub fn len(&self) -> usize { 0 }
+        pub fn is_empty(&self) -> bool { true }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_sgemm_dev(
+        _m: usize, _n: usize, _k: usize, _alpha: f32,
+        _a: &GpuBufF32, _a_off: usize, _trans_a: bool,
+        _b: &GpuBufF32, _b_off: usize, _trans_b: bool,
+        _beta: f32, _c: &GpuBufF32, _c_off: usize,
+    ) -> Result<bool, CalcError> { Ok(false) }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_sgemm_strided_batched_dev(
+        _m: usize, _n: usize, _k: usize, _alpha: f32,
+        _a: &GpuBufF32, _a_off: usize, _lda: usize, _stride_a: i64, _trans_a: bool,
+        _b: &GpuBufF32, _b_off: usize, _ldb: usize, _stride_b: i64, _trans_b: bool,
+        _beta: f32, _c: &GpuBufF32, _c_off: usize, _ldc: usize, _stride_c: i64,
+        _batch_count: usize,
+    ) -> Result<bool, CalcError> { Ok(false) }
+
+    pub struct GpuBuf;
+    impl GpuBuf {
+        pub fn alloc_f64(_len: usize) -> Option<Self> { None }
+        pub fn upload_f64(_src: &[f64]) -> Option<Self> { None }
+        pub fn upload_slice(&self, _offset: usize, _src: &[f64]) -> bool { false }
+        pub fn download_slice(&self, _offset: usize, _dst: &mut [f64]) -> bool { false }
+        pub fn download_f64(&self, _dst: &mut [f64]) -> bool { false }
+        pub fn zero(&self) -> bool { false }
+        pub fn as_dev_ptr(&self) -> u64 { 0 }
+        pub fn len(&self) -> usize { 0 }
+        pub fn is_empty(&self) -> bool { true }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_dgemm_dev(
+        _m: usize, _n: usize, _k: usize, _alpha: f64,
+        _a: &GpuBuf, _a_off: usize, _trans_a: bool,
+        _b: &GpuBuf, _b_off: usize, _trans_b: bool,
+        _beta: f64, _c: &GpuBuf, _c_off: usize,
+    ) -> Result<bool, CalcError> { Ok(false) }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_dgemm_strided_batched_dev(
+        _m: usize, _n: usize, _k: usize, _alpha: f64,
+        _a: &GpuBuf, _a_off: usize, _lda: usize, _stride_a: i64, _trans_a: bool,
+        _b: &GpuBuf, _b_off: usize, _ldb: usize, _stride_b: i64, _trans_b: bool,
+        _beta: f64, _c: &GpuBuf, _c_off: usize, _ldc: usize, _stride_c: i64,
+        _batch_count: usize,
+    ) -> Result<bool, CalcError> { Ok(false) }
+
+    pub fn is_gpu_linalg_available() -> bool {
+        false
+    }
+
     pub fn cublas_dgemm_row_major(
         _m: usize,
         _n: usize,
@@ -623,7 +1385,10 @@ mod gpu {
         Ok(false)
     }
 
-    pub fn cusolver_dsyevd(_n: usize, _a_row_major: &[f64]) -> Result<Option<(Vec<f64>, Vec<f64>)>, CalcError> {
+    pub fn cusolver_dsyevd(
+        _n: usize,
+        _a_row_major: &[f64],
+    ) -> Result<Option<(Vec<f64>, Vec<f64>)>, CalcError> {
         Ok(None)
     }
 
@@ -636,7 +1401,11 @@ mod gpu {
     }
 }
 
-pub use gpu::{cublas_dgemm_row_major, cublas_sgemm_row_major, cusolver_dsyevd, cusolver_dsygvd};
+pub use gpu::{
+    cublas_dgemm_dev, cublas_dgemm_row_major, cublas_dgemm_strided_batched_dev,
+    cublas_sgemm_dev, cublas_sgemm_row_major, cublas_sgemm_strided_batched_dev,
+    cusolver_dsyevd, cusolver_dsygvd, is_gpu_linalg_available, GpuBuf, GpuBufF32,
+};
 
 #[cfg(test)]
 mod tests {
@@ -653,7 +1422,11 @@ mod tests {
             for j in i..n {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let val = ((s >> 33) as f64) / ((1u64 << 31) as f64) - 1.0;
-                let entry = if i == j { (n as f64) * 0.5 + val.abs() + 2.0 } else { 0.05 * val };
+                let entry = if i == j {
+                    (n as f64) * 0.5 + val.abs() + 2.0
+                } else {
+                    0.05 * val
+                };
                 a[i * n + j] = entry;
                 a[j * n + i] = entry;
             }
@@ -664,7 +1437,7 @@ mod tests {
     #[test]
     fn test_cublas_dgemm_sgemm_and_cusolver_512_parity() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if !crate::is_cuda_available() {
+        if !crate::is_cuda_available() || !is_gpu_linalg_available() {
             return;
         }
         let n = 512usize;
@@ -684,7 +1457,6 @@ mod tests {
             .fold(0.0f64, f64::max);
         assert!(max_gemm_err < 1e-10, "dgemm err = {max_gemm_err}");
 
-        // SGEMM check
         let a32: Vec<f32> = a.iter().map(|&v| v as f32).collect();
         let b32: Vec<f32> = b.iter().map(|&v| v as f32).collect();
         let mut c32 = vec![0.0f32; n * n];
@@ -697,7 +1469,6 @@ mod tests {
             .fold(0.0f64, f64::max);
         assert!(max_s_rel_err < 1e-4, "sgemm rel err = {max_s_rel_err}");
 
-        // cusolverDnDsyevd vs faer eigh_sym
         let (evals_gpu, evecs_gpu) = cusolver_dsyevd(n, &a).unwrap().expect("dsyevd should succeed");
         let (evals_cpu, _) = eigh_sym(&ma, 100, 1e-14).unwrap();
         let max_eig_err = evals_gpu
@@ -707,7 +1478,6 @@ mod tests {
             .fold(0.0f64, f64::max);
         assert!(max_eig_err < 1e-11, "dsyevd eigenvalue err = {max_eig_err}");
 
-        // Check A * V = V * Lambda residual on first 3 columns
         for col in [0usize, 255, 511] {
             let lam = evals_gpu[col];
             let mut max_res = 0.0f64;
@@ -721,7 +1491,6 @@ mod tests {
             assert!(max_res < 1e-10, "dsyevd residual col {col} = {max_res}");
         }
 
-        // cusolverDnDsygvd check: A V = B V Lambda -> V^T B V = I, V^T A V = Lambda
         let (g_evals, g_evecs) = cusolver_dsygvd(n, &a, &b).unwrap().expect("dsygvd should succeed");
         assert_eq!(g_evals.len(), n);
         assert_eq!(g_evecs.len(), n * n);

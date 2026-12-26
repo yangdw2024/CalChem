@@ -341,6 +341,73 @@ extern "C" {
     fn calchem_cuda_is_available() -> i32;
     fn calchem_cuda_get_memory_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
     fn calchem_cuda_total_allocated_bytes() -> usize;
+    fn calchem_cuda_adc2_transpose_01(
+        d_src: u64,
+        d_dst: u64,
+        d0: i32,
+        d1: i32,
+        d2: i32,
+    ) -> i32;
+    fn calchem_cuda_adc2_transpose_01_f32(
+        d_src: u64,
+        d_dst: u64,
+        d0: i32,
+        d1: i32,
+        d2: i32,
+    ) -> i32;
+    fn calchem_cuda_adc2_y_slice(
+        d_w_ij: u64,
+        d_w_ji: u64,
+        d_eps_occ: u64,
+        d_eps_vir: u64,
+        i0: i32,
+        j0: i32,
+        len_i: i32,
+        len_j: i32,
+        n_vir: i32,
+        is_diag_tile: i32,
+        omega: f64,
+        c_os: f64,
+        c_ss: f64,
+        os_sign: f64,
+        d_y_out: u64,
+        h_d2_out: *mut f64,
+    ) -> i32;
+    fn calchem_cuda_adc2_y_slice_f32(
+        d_w_ij: u64,
+        d_w_ji: u64,
+        d_eps_occ: u64,
+        d_eps_vir: u64,
+        i0: i32,
+        j0: i32,
+        len_i: i32,
+        len_j: i32,
+        n_vir: i32,
+        is_diag_tile: i32,
+        omega: f64,
+        c_os: f64,
+        c_ss: f64,
+        os_sign: f64,
+        d_y_out: u64,
+        h_d2_out: *mut f64,
+    ) -> i32;
+    fn calchem_cuda_giao_vxc_rks(
+        h_shells: *const AoShellGpu,
+        n_shells: i32,
+        h_prims: *const AoPrimGpu,
+        n_prims: i32,
+        h_comps: *const AoCompGpu,
+        n_comps: i32,
+        h_ao_centers: *const f64,
+        h_pt_coords: *const f64,
+        h_pt_weights: *const f64,
+        n_pts: i32,
+        h_p_tot: *const f64,
+        n_ao: i32,
+        func_id: i32,
+        h_vxc_out: *mut f64,
+        memory_limit_bytes: usize,
+    ) -> i32;
     fn calchem_cuda_rij_contract_coulomb_tagged(
         h_b_block: *const f64,
         h_x_block: *const f64,
@@ -500,6 +567,16 @@ extern "C" {
         n_pts: i32,
     ) -> i32;
     fn calchem_cuda_fxc_contract_batch(
+        grid_id: u64,
+        n_vecs: i32,
+        h_d_sym_packed: *const f64,
+        triplet: i32,
+        is_gga: i32,
+        h_v_out_packed: *mut f64,
+        n_pts: i32,
+        n_ao: i32,
+    ) -> i32;
+    fn calchem_cuda_fxc_contract_batch_fp64(
         grid_id: u64,
         n_vecs: i32,
         h_d_sym_packed: *const f64,
@@ -1992,6 +2069,18 @@ impl GpuVxcGrid {
         is_gga: bool,
         v_out_packed: &mut [f64],
     ) -> bool {
+        self.contract_fxc_batch_ex(n_vecs, d_sym_packed, triplet, is_gga, v_out_packed, false)
+    }
+
+    pub fn contract_fxc_batch_ex(
+        &self,
+        n_vecs: usize,
+        d_sym_packed: &[f64],
+        triplet: bool,
+        is_gga: bool,
+        v_out_packed: &mut [f64],
+        force_fp64: bool,
+    ) -> bool {
         if !is_cuda_available() || n_vecs == 0 || n_vecs > i32::MAX as usize {
             return false;
         }
@@ -2007,24 +2096,37 @@ impl GpuVxcGrid {
         }
         #[cfg(not(no_cuda))]
         unsafe {
-            let ret = calchem_cuda_fxc_contract_batch(
-                self.grid_id,
-                n_vecs as i32,
-                d_sym_packed.as_ptr(),
-                if triplet { 1 } else { 0 },
-                if is_gga { 1 } else { 0 },
-                v_out_packed.as_mut_ptr(),
-                self.n_pts as i32,
-                self.n_ao as i32,
-            );
+            let ret = if force_fp64 {
+                calchem_cuda_fxc_contract_batch_fp64(
+                    self.grid_id,
+                    n_vecs as i32,
+                    d_sym_packed.as_ptr(),
+                    if triplet { 1 } else { 0 },
+                    if is_gga { 1 } else { 0 },
+                    v_out_packed.as_mut_ptr(),
+                    self.n_pts as i32,
+                    self.n_ao as i32,
+                )
+            } else {
+                calchem_cuda_fxc_contract_batch(
+                    self.grid_id,
+                    n_vecs as i32,
+                    d_sym_packed.as_ptr(),
+                    if triplet { 1 } else { 0 },
+                    if is_gga { 1 } else { 0 },
+                    v_out_packed.as_mut_ptr(),
+                    self.n_pts as i32,
+                    self.n_ao as i32,
+                )
+            };
             if ret != 0 && std::env::var_os("CALCHEM_PROFILE").is_some() {
-                eprintln!("[cuda_fxc_err] ret={ret} grid={} vecs={n_vecs} pts={}", self.grid_id, self.n_pts);
+                eprintln!("[cuda_fxc_err] ret={ret} grid={} vecs={n_vecs} pts={} fp64={force_fp64}", self.grid_id, self.n_pts);
             }
             ret == 0
         }
         #[cfg(no_cuda)]
         {
-            let _ = (triplet, is_gga);
+            let _ = (triplet, is_gga, force_fp64);
             false
         }
     }
@@ -3706,5 +3808,276 @@ impl Drop for GpuCosxHessTerm3cCtx {
                 calchem_cuda_cosx_hess_term3c_free(self.id);
             }
         }
+    }
+}
+
+/// Transposes a 3D GPU-resident `f64` tensor `(d0, d1, d2)` -> `(d1, d0, d2)`.
+pub fn adc2_transpose_01_dev(
+    src: &linalg::GpuBuf,
+    dst: &linalg::GpuBuf,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+) -> bool {
+    if !is_cuda_available() || d0 == 0 || d1 == 0 || d2 == 0 {
+        return false;
+    }
+    let Some(total) = d0.checked_mul(d1).and_then(|v| v.checked_mul(d2)) else {
+        return false;
+    };
+    if src.len() < total || dst.len() < total {
+        return false;
+    }
+    #[cfg(not(no_cuda))]
+    unsafe {
+        calchem_cuda_adc2_transpose_01(
+            src.as_dev_ptr(),
+            dst.as_dev_ptr(),
+            d0 as i32,
+            d1 as i32,
+            d2 as i32,
+        ) == 0
+    }
+    #[cfg(no_cuda)]
+    {
+        false
+    }
+}
+
+/// GPU-resident `RI-ADC(2)` / `SOS-ADC(2)` doubles denominator scaling kernel.
+/// Returns `Some(tile_d2_norm_sq)` on success, or `None` if unavailable/failed.
+#[allow(clippy::too_many_arguments)]
+pub fn adc2_y_slice_dev(
+    w_ij: &linalg::GpuBuf,
+    w_ji: Option<&linalg::GpuBuf>,
+    eps_occ: &linalg::GpuBuf,
+    eps_vir: &linalg::GpuBuf,
+    i0: usize,
+    j0: usize,
+    len_i: usize,
+    len_j: usize,
+    n_vir: usize,
+    is_diag_tile: bool,
+    omega: f64,
+    c_os: f64,
+    c_ss: f64,
+    os_sign: f64,
+    y_out: &linalg::GpuBuf,
+) -> Option<f64> {
+    if !is_cuda_available() || len_i == 0 || len_j == 0 || n_vir == 0 {
+        return None;
+    }
+    let m_ij = len_i.checked_mul(len_j)?.checked_mul(n_vir)?.checked_mul(n_vir)?;
+    if w_ij.len() < m_ij || y_out.len() < m_ij {
+        return None;
+    }
+    let wji_ptr = if is_diag_tile {
+        w_ij.as_dev_ptr()
+    } else {
+        let wji = w_ji?;
+        if wji.len() < m_ij {
+            return None;
+        }
+        wji.as_dev_ptr()
+    };
+    if eps_occ.len() < i0.saturating_add(len_i).max(j0.saturating_add(len_j))
+        || eps_vir.len() < n_vir
+    {
+        return None;
+    }
+    #[cfg(not(no_cuda))]
+    unsafe {
+        let mut d2_out = 0.0f64;
+        let rc = calchem_cuda_adc2_y_slice(
+            w_ij.as_dev_ptr(),
+            wji_ptr,
+            eps_occ.as_dev_ptr(),
+            eps_vir.as_dev_ptr(),
+            i0 as i32,
+            j0 as i32,
+            len_i as i32,
+            len_j as i32,
+            n_vir as i32,
+            if is_diag_tile { 1 } else { 0 },
+            omega,
+            c_os,
+            c_ss,
+            os_sign,
+            y_out.as_dev_ptr(),
+            &mut d2_out,
+        );
+        if rc == 0 { Some(d2_out) } else { None }
+    }
+    #[cfg(no_cuda)]
+    {
+        let _ = (wji_ptr, omega, c_os, c_ss, os_sign);
+        None
+    }
+}
+
+/// Transposes a 3D GPU-resident `f32` tensor `(d0, d1, d2)` -> `(d1, d0, d2)`.
+pub fn adc2_transpose_01_f32_dev(
+    src: &linalg::GpuBufF32,
+    dst: &linalg::GpuBufF32,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+) -> bool {
+    if !is_cuda_available() || d0 == 0 || d1 == 0 || d2 == 0 {
+        return false;
+    }
+    let Some(total) = d0.checked_mul(d1).and_then(|v| v.checked_mul(d2)) else {
+        return false;
+    };
+    if src.len() < total || dst.len() < total {
+        return false;
+    }
+    #[cfg(not(no_cuda))]
+    unsafe {
+        calchem_cuda_adc2_transpose_01_f32(
+            src.as_dev_ptr(),
+            dst.as_dev_ptr(),
+            d0 as i32,
+            d1 as i32,
+            d2 as i32,
+        ) == 0
+    }
+    #[cfg(no_cuda)]
+    {
+        false
+    }
+}
+
+/// GPU-resident FP32-storage `RI-ADC(2)` / `SOS-ADC(2)` doubles denominator scaling kernel.
+/// Keeps orbital energies in `f64` for exact denominator precision and returns `Some(tile_d2_norm_sq)`.
+#[allow(clippy::too_many_arguments)]
+pub fn adc2_y_slice_f32_dev(
+    w_ij: &linalg::GpuBufF32,
+    w_ji: Option<&linalg::GpuBufF32>,
+    eps_occ: &linalg::GpuBuf,
+    eps_vir: &linalg::GpuBuf,
+    i0: usize,
+    j0: usize,
+    len_i: usize,
+    len_j: usize,
+    n_vir: usize,
+    is_diag_tile: bool,
+    omega: f64,
+    c_os: f64,
+    c_ss: f64,
+    os_sign: f64,
+    y_out: &linalg::GpuBufF32,
+) -> Option<f64> {
+    if !is_cuda_available() || len_i == 0 || len_j == 0 || n_vir == 0 {
+        return None;
+    }
+    let m_ij = len_i.checked_mul(len_j)?.checked_mul(n_vir)?.checked_mul(n_vir)?;
+    if w_ij.len() < m_ij || y_out.len() < m_ij {
+        return None;
+    }
+    let wji_ptr = if is_diag_tile {
+        w_ij.as_dev_ptr()
+    } else {
+        let wji = w_ji?;
+        if wji.len() < m_ij {
+            return None;
+        }
+        wji.as_dev_ptr()
+    };
+    if eps_occ.len() < i0.saturating_add(len_i).max(j0.saturating_add(len_j))
+        || eps_vir.len() < n_vir
+    {
+        return None;
+    }
+    #[cfg(not(no_cuda))]
+    unsafe {
+        let mut d2_out = 0.0f64;
+        let rc = calchem_cuda_adc2_y_slice_f32(
+            w_ij.as_dev_ptr(),
+            wji_ptr,
+            eps_occ.as_dev_ptr(),
+            eps_vir.as_dev_ptr(),
+            i0 as i32,
+            j0 as i32,
+            len_i as i32,
+            len_j as i32,
+            n_vir as i32,
+            if is_diag_tile { 1 } else { 0 },
+            omega,
+            c_os,
+            c_ss,
+            os_sign,
+            y_out.as_dev_ptr(),
+            &mut d2_out,
+        );
+        if rc == 0 { Some(d2_out) } else { None }
+    }
+    #[cfg(no_cuda)]
+    {
+        let _ = (wji_ptr, omega, c_os, c_ss, os_sign);
+        None
+    }
+}
+
+/// Computes the exact antisymmetric GIAO XC phase derivative matrix triple on GPU
+/// for LDA/GGA/Hybrid/RSH functionals (`func_id` in `0..=8`).
+/// Returns `true` on success, `false` if unavailable, overflowing `MAX_ACT=512`, or over VRAM budget.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_giao_vxc_rks_gpu(
+    shells: &[AoShellGpu],
+    prims: &[AoPrimGpu],
+    comps: &[AoCompGpu],
+    ao_centers: &[f64],
+    pt_coords: &[f64],
+    pt_weights: &[f64],
+    p_tot: &[f64],
+    n_ao: usize,
+    func_id: i32,
+    vxc_out: &mut [f64],
+) -> bool {
+    let n_pts = pt_weights.len();
+    let Some(nn) = n_ao.checked_mul(n_ao) else {
+        return false;
+    };
+    let Some(nn3) = nn.checked_mul(3) else {
+        return false;
+    };
+    if !is_cuda_available()
+        || shells.is_empty()
+        || prims.is_empty()
+        || comps.is_empty()
+        || n_pts == 0
+        || n_ao == 0
+        || !(0..=8).contains(&func_id)
+        || ao_centers.len() != n_ao * 3
+        || pt_coords.len() != n_pts * 3
+        || p_tot.len() != nn
+        || vxc_out.len() != nn3
+    {
+        return false;
+    }
+    #[cfg(not(no_cuda))]
+    unsafe {
+        calchem_cuda_giao_vxc_rks(
+            shells.as_ptr(),
+            shells.len() as i32,
+            prims.as_ptr(),
+            prims.len() as i32,
+            comps.as_ptr(),
+            comps.len() as i32,
+            ao_centers.as_ptr(),
+            pt_coords.as_ptr(),
+            pt_weights.as_ptr(),
+            n_pts as i32,
+            p_tot.as_ptr(),
+            n_ao as i32,
+            func_id,
+            vxc_out.as_mut_ptr(),
+            resolve_gpu_memory_limit(),
+        ) == 0
+    }
+    #[cfg(no_cuda)]
+    {
+        false
     }
 }

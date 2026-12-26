@@ -7,6 +7,10 @@
 //! with zero `O(N^4)` resident memory.
 
 use calchem_basis::BasisSet;
+use calchem_cuda::{adc2_transpose_01_f32_dev, adc2_y_slice_f32_dev};
+use calchem_cuda::linalg::{
+    cublas_sgemm_dev, cublas_sgemm_strided_batched_dev, is_gpu_linalg_available, GpuBuf, GpuBufF32,
+};
 use calchem_int::density_fitting::AuxiliaryBasisSet;
 use calchem_model::{CalcError, Molecule, ScfWavefunction};
 use calchem_scf::mp2::{
@@ -111,9 +115,213 @@ fn extract_mo_block(mo_coeffs: &[f64], stride: usize, n_ao: usize, start: usize,
     out
 }
 
+/// Builds `B_ov`, `B_oo`, and `B_vv` in `(n_p, n_q, n_aux_eff)` row-major order using
+/// ONE SINGLE pass over the 3-center AO integrals `(P | mu, nu)` (chunked over auxiliary shells
+/// to stay memory-bounded) instead of recomputing `(P | mu, nu)` separately per occupied/virtual block.
+#[allow(clippy::too_many_arguments)]
+fn build_b_ov_oo_vv_once(
+    primary: &BasisSet,
+    aux: &AuxiliaryBasisSet,
+    m_inv_sqrt: &[f64], // (n_aux_eff, n_aux_cart)
+    n_aux_eff: usize,
+    c_occ: &[f64], // (n_ao, n_act)
+    n_act: usize,
+    c_vir: &[f64], // (n_ao, n_vir)
+    n_vir: usize,
+    active_pairs: &[(usize, usize)],
+    use_gpu: bool,
+    gpu_k: &AtomicUsize,
+    gpu_fb: &AtomicUsize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), CalcError> {
+    use calchem_int::density_fitting::shell_3center_block_into;
+    use calchem_tensor::gemm_nn_into;
+
+    let n_ao = primary.n_ao;
+    let n_aux_cart = aux.n_aux;
+    let n_ov = n_act * n_vir;
+    let n_oo = n_act * n_act;
+    let n_vv = n_vir * n_vir;
+    let n_all = n_act + n_vir;
+
+    let ov_total = n_ov
+        .checked_mul(n_aux_eff)
+        .ok_or_else(|| CalcError::LinearAlgebra("RI-ADC(2) B_ov size overflow".into()))?;
+    let oo_total = n_oo
+        .checked_mul(n_aux_eff)
+        .ok_or_else(|| CalcError::LinearAlgebra("RI-ADC(2) B_oo size overflow".into()))?;
+    let vv_total = n_vv
+        .checked_mul(n_aux_eff)
+        .ok_or_else(|| CalcError::LinearAlgebra("RI-ADC(2) B_vv size overflow".into()))?;
+
+    // Build combined MO coefficient matrix [C_occ | C_vir] of shape (n_ao, n_all)
+    let mut c_all = vec![0.0f64; n_ao * n_all];
+    for mu in 0..n_ao {
+        let row_dst = &mut c_all[mu * n_all..(mu + 1) * n_all];
+        row_dst[..n_act].copy_from_slice(&c_occ[mu * n_act..(mu + 1) * n_act]);
+        row_dst[n_act..].copy_from_slice(&c_vir[mu * n_vir..(mu + 1) * n_vir]);
+    }
+
+    // Allocate final tensors in (n_p, n_q, n_aux_eff) order
+    let mut b_ov = vec![0.0f64; ov_total];
+    let mut b_oo = vec![0.0f64; oo_total];
+    let mut b_vv = vec![0.0f64; vv_total];
+
+    // Chunk auxiliary shells so temporary (chunk_aux, n_vv) stays under ~128 MiB
+    let max_bytes = 128usize << 20;
+    let bytes_per_aux = (n_vv + n_ov + n_oo).saturating_mul(8).max(1);
+    let max_chunk_aux = (max_bytes / bytes_per_aux).clamp(16, 256);
+
+    let mut sh_start = 0usize;
+    while sh_start < aux.shells.len() {
+        let mut sh_end = sh_start;
+        let mut chunk_aux = 0usize;
+        while sh_end < aux.shells.len() {
+            let nf = aux.shells[sh_end].n_functions();
+            if chunk_aux > 0 && chunk_aux + nf > max_chunk_aux {
+                break;
+            }
+            chunk_aux += nf;
+            sh_end += 1;
+        }
+        let ao_base = aux.shells[sh_start].ao_offset;
+        let chunk_shells = &aux.shells[sh_start..sh_end];
+        let mut ov_blk = vec![0.0f64; chunk_aux * n_ov];
+        let mut oo_blk = vec![0.0f64; chunk_aux * n_oo];
+        let mut vv_blk = vec![0.0f64; chunk_aux * n_vv];
+
+        let mut ov_slices: Vec<&mut [f64]> = Vec::with_capacity(chunk_shells.len());
+        let mut oo_slices: Vec<&mut [f64]> = Vec::with_capacity(chunk_shells.len());
+        let mut vv_slices: Vec<&mut [f64]> = Vec::with_capacity(chunk_shells.len());
+        let mut rem_ov = ov_blk.as_mut_slice();
+        let mut rem_oo = oo_blk.as_mut_slice();
+        let mut rem_vv = vv_blk.as_mut_slice();
+        for p_sh in chunk_shells {
+            let nf = p_sh.n_functions();
+            let (hov, tov) = rem_ov.split_at_mut(nf * n_ov);
+            let (hoo, too) = rem_oo.split_at_mut(nf * n_oo);
+            let (hvv, tvv) = rem_vv.split_at_mut(nf * n_vv);
+            ov_slices.push(hov);
+            oo_slices.push(hoo);
+            vv_slices.push(hvv);
+            rem_ov = tov;
+            rem_oo = too;
+            rem_vv = tvv;
+        }
+
+        ov_slices
+            .into_par_iter()
+            .zip(oo_slices.into_par_iter())
+            .zip(vv_slices.into_par_iter())
+            .enumerate()
+            .for_each(|(loc_idx, ((dst_ov, dst_oo), dst_vv))| {
+                let p_sh = &chunk_shells[loc_idx];
+                let np = p_sh.n_functions();
+                let mut half = vec![0.0f64; np * n_all * n_ao];
+                let mut blk3c = Vec::new();
+                for &(si, sj) in active_pairs {
+                    let sh_i = &primary.shells[si];
+                    let sh_j = &primary.shells[sj];
+                    let ni = sh_i.n_functions();
+                    let nj = sh_j.n_functions();
+                    let oi = sh_i.ao_offset;
+                    let oj = sh_j.ao_offset;
+                    shell_3center_block_into(p_sh, sh_i, sh_j, &mut blk3c);
+                    let sym = si != sj;
+                    for p in 0..np {
+                        let h_p = &mut half[p * n_all * n_ao..(p + 1) * n_all * n_ao];
+                        let b_p = &blk3c[p * ni * nj..(p + 1) * ni * nj];
+                        for ii in 0..ni {
+                            let mu = oi + ii;
+                            let c_mu = &c_all[mu * n_all..(mu + 1) * n_all];
+                            for jj in 0..nj {
+                                let nu = oj + jj;
+                                let val = b_p[ii * nj + jj];
+                                if val.abs() < 1e-14 {
+                                    continue;
+                                }
+                                for m in 0..n_all {
+                                    h_p[m * n_ao + nu] += val * c_mu[m];
+                                }
+                            }
+                        }
+                        if sym {
+                            for jj in 0..nj {
+                                let nu = oj + jj;
+                                let c_nu = &c_all[nu * n_all..(nu + 1) * n_all];
+                                for ii in 0..ni {
+                                    let mu = oi + ii;
+                                    let val = b_p[ii * nj + jj];
+                                    if val.abs() < 1e-14 {
+                                        continue;
+                                    }
+                                    for m in 0..n_all {
+                                        h_p[m * n_ao + mu] += val * c_nu[m];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Transform nu -> [occ | vir] for each p in 0..np using BLAS-3 GEMM
+                let mut mo_p = vec![0.0f64; n_all * n_all];
+                for p in 0..np {
+                    let h_p = &half[p * n_all * n_ao..(p + 1) * n_all * n_ao];
+                    gemm_nn_into(n_all, n_all, n_ao, h_p, &c_all, &mut mo_p);
+                    let ov_p = &mut dst_ov[p * n_ov..(p + 1) * n_ov];
+                    let oo_p = &mut dst_oo[p * n_oo..(p + 1) * n_oo];
+                    for i in 0..n_act {
+                        let row = &mo_p[i * n_all..(i + 1) * n_all];
+                        oo_p[i * n_act..(i + 1) * n_act].copy_from_slice(&row[..n_act]);
+                        ov_p[i * n_vir..(i + 1) * n_vir].copy_from_slice(&row[n_act..]);
+                    }
+                    let vv_p = &mut dst_vv[p * n_vv..(p + 1) * n_vv];
+                    for a in 0..n_vir {
+                        let row = &mo_p[(n_act + a) * n_all..(n_act + a + 1) * n_all];
+                        vv_p[a * n_vir..(a + 1) * n_vir].copy_from_slice(&row[n_act..]);
+                    }
+                }
+            });
+
+        // Slice M[:, ao_base..ao_base+chunk_aux] of shape (n_aux_eff, chunk_aux)
+        let mut m_sub = vec![0.0f64; n_aux_eff * chunk_aux];
+        for q in 0..n_aux_eff {
+            let src = &m_inv_sqrt[q * n_aux_cart + ao_base..q * n_aux_cart + ao_base + chunk_aux];
+            m_sub[q * chunk_aux..(q + 1) * chunk_aux].copy_from_slice(src);
+        }
+
+        // Accumulate into (n_pq, n_aux_eff) via one GEMM per block (transposed)
+        let mut acc_ov = vec![0.0f64; n_aux_eff * n_ov];
+        let mut acc_oo = vec![0.0f64; n_aux_eff * n_oo];
+        let mut acc_vv = vec![0.0f64; n_aux_eff * n_vv];
+        matmul_nn_maybe_gpu(n_aux_eff, n_ov, chunk_aux, &m_sub, &ov_blk, &mut acc_ov, use_gpu, gpu_k, gpu_fb)?;
+        matmul_nn_maybe_gpu(n_aux_eff, n_oo, chunk_aux, &m_sub, &oo_blk, &mut acc_oo, use_gpu, gpu_k, gpu_fb)?;
+        matmul_nn_maybe_gpu(n_aux_eff, n_vv, chunk_aux, &m_sub, &vv_blk, &mut acc_vv, use_gpu, gpu_k, gpu_fb)?;
+
+        b_ov.par_chunks_exact_mut(n_aux_eff).enumerate().for_each(|(idx, dst)| {
+            for q in 0..n_aux_eff {
+                dst[q] += acc_ov[q * n_ov + idx];
+            }
+        });
+        b_oo.par_chunks_exact_mut(n_aux_eff).enumerate().for_each(|(idx, dst)| {
+            for q in 0..n_aux_eff {
+                dst[q] += acc_oo[q * n_oo + idx];
+            }
+        });
+        b_vv.par_chunks_exact_mut(n_aux_eff).enumerate().for_each(|(idx, dst)| {
+            for q in 0..n_aux_eff {
+                dst[q] += acc_vv[q * n_vv + idx];
+            }
+        });
+
+        sh_start = sh_end;
+    }
+
+    Ok((b_ov, b_oo, b_vv))
+}
+
 /// Builds `B_pq^Q` in row-major `(n_p, n_q, n_aux_eff)` by reusing `calchem_scf::mp2::build_b_occ_block`
 /// in memory-bounded blocks over `p`.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn build_b_tensor_blocked(
     primary: &BasisSet,
     aux: &AuxiliaryBasisSet,
@@ -263,7 +471,390 @@ fn compute_mp2_and_m11_self_energy(
     Ok((e_os, e_ss, m11_vv, m11_oo))
 }
 
-/// Computes the off-diagonal occupied self-energy contribution `Sigma_oo[i, j]` via streaming `(k, a, b)`.
+/// VRAM-resident FP32 workspace for `RI-ADC(2)` / `SOS-ADC(2)` keeping `B_oo_T`, `B_ov`, `B_vv`
+/// in `f32`, orbital energies in `f64`, and doubles-tile buffers 100% resident on GPU across all
+/// CIS & Davidson steps. Uses `cublasSgemmStridedBatched` + `adc2_transpose_01_f32_kernel` +
+/// `adc2_y_slice_f32_kernel` (avoiding the 1/64 FP64 throttle on consumer GPUs while keeping
+/// denominators in FP64).
+struct Adc2GpuCtx {
+    n_act: usize,
+    n_vir: usize,
+    n_aux_eff: usize,
+    i_chunk: usize,
+    j_chunk: usize,
+    d_b_oo_t: GpuBufF32, // (n_act [j/i], n_act [i/k], n_aux_eff)
+    d_b_ov: GpuBufF32,
+    d_b_vv: GpuBufF32,
+    d_eps_occ: GpuBuf,
+    d_eps_vir: GpuBuf,
+    d_r1: GpuBufF32,
+    d_r1_t: GpuBufF32,
+    d_f_aiq: GpuBufF32, // (n_vir, n_act, n_aux_eff)
+    d_p_ov_q: GpuBufF32, // (n_act, n_vir, n_aux_eff)
+    d_sigma_p: GpuBufF32, // (n_act, n_vir, n_aux_eff)
+    d_w_ij: GpuBufF32,
+    d_w_ji: GpuBufF32,
+    d_y: GpuBufF32,
+    d_g_q: GpuBufF32,
+    d_s1_batch: GpuBufF32, // (max(n_vir, n_act), n_ov)
+    d_ones: GpuBufF32,
+    d_out: GpuBufF32,
+}
+
+impl Adc2GpuCtx {
+    fn try_new(
+        b_oo: &[f64],
+        b_ov: &[f64],
+        b_vv: &[f64],
+        eps_occ: &[f64],
+        eps_vir: &[f64],
+        n_act: usize,
+        n_vir: usize,
+        n_aux_eff: usize,
+    ) -> Option<Self> {
+        if !is_gpu_linalg_available() || n_act == 0 || n_vir == 0 || n_aux_eff == 0 {
+            return None;
+        }
+        let n_ov = n_act.checked_mul(n_vir)?;
+        let vv_stride = n_vir.checked_mul(n_aux_eff)?;
+        let vv_size = n_vir.checked_mul(n_vir)?;
+        let p_elems = n_act.checked_mul(vv_stride)?;
+
+        let lim = calchem_cuda::resolve_gpu_memory_limit();
+        let free = calchem_cuda::get_cuda_memory_info()
+            .map(|(f, _)| f)
+            .unwrap_or(lim);
+        let budget = lim.min(free).saturating_sub(384usize << 20);
+
+        const SLAB_BUDGET_BYTES: usize = 64usize << 20;
+        let bytes_per_pair = vv_size.saturating_mul(4).max(1);
+        let max_pairs_per_slab = (SLAB_BUDGET_BYTES / bytes_per_pair).max(1);
+        let j_chunk = max_pairs_per_slab.min(n_act.max(1));
+        let i_chunk = (max_pairs_per_slab / j_chunk).max(1).min(n_act.max(1));
+        let max_m_i = i_chunk * n_vir;
+        let max_m_j = j_chunk * n_vir;
+        let tile_elems = max_m_i.checked_mul(max_m_j)?;
+        let max_va = n_vir.max(n_act);
+
+        let total_elems_f32 = b_oo
+            .len()
+            .saturating_add(b_ov.len())
+            .saturating_add(b_vv.len())
+            .saturating_add(p_elems.saturating_mul(3))
+            .saturating_add(tile_elems.saturating_mul(3))
+            .saturating_add(max_va.checked_mul(n_ov)?)
+            .saturating_add(n_ov.saturating_mul(3))
+            .saturating_add(n_aux_eff)
+            .saturating_add(max_va);
+        let total_bytes = total_elems_f32
+            .saturating_mul(4)
+            .saturating_add(eps_occ.len().saturating_add(eps_vir.len()).saturating_mul(8));
+        if total_bytes > budget {
+            return None;
+        }
+
+        // Pre-transpose B_oo[k, i, Q] -> B_oo_t[i, k, Q] once on host before upload
+        let oo_stride = n_act * n_aux_eff;
+        let mut b_oo_t = vec![0.0f32; b_oo.len()];
+        for i in 0..n_act {
+            for k in 0..n_act {
+                let src = &b_oo[k * oo_stride + i * n_aux_eff..k * oo_stride + (i + 1) * n_aux_eff];
+                let dst = &mut b_oo_t[i * oo_stride + k * n_aux_eff..i * oo_stride + (k + 1) * n_aux_eff];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s as f32;
+                }
+            }
+        }
+        let b_ov_f32: Vec<f32> = b_ov.iter().map(|&x| x as f32).collect();
+        let b_vv_f32: Vec<f32> = b_vv.iter().map(|&x| x as f32).collect();
+        let ones = vec![1.0f32; max_va];
+
+        Some(Self {
+            n_act,
+            n_vir,
+            n_aux_eff,
+            i_chunk,
+            j_chunk,
+            d_b_oo_t: GpuBufF32::upload_f32(&b_oo_t)?,
+            d_b_ov: GpuBufF32::upload_f32(&b_ov_f32)?,
+            d_b_vv: GpuBufF32::upload_f32(&b_vv_f32)?,
+            d_eps_occ: GpuBuf::upload_f64(eps_occ)?,
+            d_eps_vir: GpuBuf::upload_f64(eps_vir)?,
+            d_r1: GpuBufF32::alloc_f32(n_ov)?,
+            d_r1_t: GpuBufF32::alloc_f32(n_ov)?,
+            d_f_aiq: GpuBufF32::alloc_f32(p_elems)?,
+            d_p_ov_q: GpuBufF32::alloc_f32(p_elems)?,
+            d_sigma_p: GpuBufF32::alloc_f32(p_elems)?,
+            d_w_ij: GpuBufF32::alloc_f32(tile_elems)?,
+            d_w_ji: GpuBufF32::alloc_f32(tile_elems)?,
+            d_y: GpuBufF32::alloc_f32(tile_elems)?,
+            d_g_q: GpuBufF32::alloc_f32(n_aux_eff)?,
+            d_s1_batch: GpuBufF32::alloc_f32(max_va.checked_mul(n_ov)?)?,
+            d_ones: GpuBufF32::upload_f32(&ones)?,
+            d_out: GpuBufF32::alloc_f32(n_ov)?,
+        })
+    }
+
+    fn apply_cis_singles(
+        &self,
+        diag: &[f64],
+        v: &[f64],
+        triplet: bool,
+        gpu_k: &AtomicUsize,
+    ) -> Result<Option<Vec<f64>>, CalcError> {
+        let n_act = self.n_act;
+        let n_vir = self.n_vir;
+        let n_aux = self.n_aux_eff;
+        let n_ov = n_act * n_vir;
+        let vv_stride = n_vir * n_aux;
+        let oo_stride = n_act * n_aux;
+
+        let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+        if !self.d_r1.upload_slice(0, &v32) || !self.d_out.zero() {
+            return Ok(None);
+        }
+        // Term 1: F[a, j, Q] = V (o x v) * B_vv[a] (v x Q) — 1 batched launch!
+        if !cublas_sgemm_strided_batched_dev(
+            n_act, n_aux, n_vir, 1.0,
+            &self.d_r1, 0, n_vir, 0, false,
+            &self.d_b_vv, 0, n_aux, vv_stride as i64, false,
+            0.0,
+            &self.d_f_aiq, 0, n_aux, (n_act * n_aux) as i64,
+            n_vir,
+        )? {
+            return Ok(None);
+        }
+        // Transpose (n_vir, n_act, n_aux) -> (n_act, n_vir, n_aux) on GPU
+        if !adc2_transpose_01_f32_dev(&self.d_f_aiq, &self.d_p_ov_q, n_vir, n_act, n_aux) {
+            return Ok(None);
+        }
+        // S_j[j] = B_oo_t[j] (o x Q) * T[j]^T (Q x v) — 1 batched launch!
+        if !cublas_sgemm_strided_batched_dev(
+            n_act, n_vir, n_aux, -1.0,
+            &self.d_b_oo_t, 0, n_aux, oo_stride as i64, false,
+            &self.d_p_ov_q, 0, n_aux, vv_stride as i64, true,
+            0.0,
+            &self.d_s1_batch, 0, n_vir, n_ov as i64,
+            n_act,
+        )? {
+            return Ok(None);
+        }
+        // Sum over j into d_out
+        if !cublas_sgemm_dev(
+            1, n_ov, n_act, 1.0,
+            &self.d_ones, 0, false,
+            &self.d_s1_batch, 0, false,
+            0.0,
+            &self.d_out, 0,
+        )? {
+            return Ok(None);
+        }
+        // Singlet Coulomb: +2 * B_ov * (B_ov^T * v)
+        if !triplet {
+            if !cublas_sgemm_dev(
+                1, n_aux, n_ov, 1.0,
+                &self.d_r1, 0, false,
+                &self.d_b_ov, 0, false,
+                0.0,
+                &self.d_g_q, 0,
+            )? || !cublas_sgemm_dev(
+                n_ov, 1, n_aux, 2.0,
+                &self.d_b_ov, 0, false,
+                &self.d_g_q, 0, false,
+                1.0,
+                &self.d_out, 0,
+            )? {
+                return Ok(None);
+            }
+            gpu_k.fetch_add(2, Ordering::Relaxed);
+        }
+        gpu_k.fetch_add(4, Ordering::Relaxed);
+
+        let mut out32 = vec![0.0f32; n_ov];
+        if !self.d_out.download_f32(&mut out32) {
+            return Ok(None);
+        }
+        let mut out = vec![0.0f64; n_ov];
+        for idx in 0..n_ov {
+            out[idx] = out32[idx] as f64 + diag[idx] * v[idx];
+        }
+        Ok(Some(out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn contract_doubles_schur(
+        &self,
+        omega: f64,
+        r1: &[f64],
+        triplet: bool,
+        c_os: f64,
+        c_ss: f64,
+        gpu_k: &AtomicUsize,
+    ) -> Result<Option<(Vec<f64>, f64)>, CalcError> {
+        let n_act = self.n_act;
+        let n_vir = self.n_vir;
+        let n_aux_eff = self.n_aux_eff;
+        let n_ov = n_act * n_vir;
+        let vv_stride = n_vir * n_aux_eff;
+        let oo_stride = n_act * n_aux_eff;
+        let os_sign = if triplet { -1.0 } else { 1.0 };
+
+        let r1_32: Vec<f32> = r1.iter().map(|&x| x as f32).collect();
+        if !self.d_r1.upload_slice(0, &r1_32) || !self.d_sigma_p.zero() {
+            return Ok(None);
+        }
+        let mut r1_t = vec![0.0f32; n_ov];
+        for i in 0..n_act {
+            for a in 0..n_vir {
+                r1_t[a * n_act + i] = r1_32[i * n_vir + a];
+            }
+        }
+        if !self.d_r1_t.upload_slice(0, &r1_t) {
+            return Ok(None);
+        }
+
+        // Term 1 (1 batched launch + 1 GPU transpose, ZERO PCIe traffic!)
+        if !cublas_sgemm_strided_batched_dev(
+            n_act, n_aux_eff, n_vir, 1.0,
+            &self.d_r1, 0, n_vir, 0, false,
+            &self.d_b_vv, 0, n_aux_eff, vv_stride as i64, false,
+            0.0,
+            &self.d_f_aiq, 0, n_aux_eff, (n_act * n_aux_eff) as i64,
+            n_vir,
+        )? {
+            return Ok(None);
+        }
+        if !adc2_transpose_01_f32_dev(&self.d_f_aiq, &self.d_p_ov_q, n_vir, n_act, n_aux_eff) {
+            return Ok(None);
+        }
+        // Term 2: P_ov_q[i] -= R1^T * B_oo_t[i] (1 batched launch, ZERO PCIe traffic!)
+        if !cublas_sgemm_strided_batched_dev(
+            n_vir, n_aux_eff, n_act, -1.0,
+            &self.d_r1_t, 0, n_act, 0, false,
+            &self.d_b_oo_t, 0, n_aux_eff, oo_stride as i64, false,
+            1.0,
+            &self.d_p_ov_q, 0, n_aux_eff, vv_stride as i64,
+            n_act,
+        )? {
+            return Ok(None);
+        }
+        gpu_k.fetch_add(3, Ordering::Relaxed);
+
+        // Tile loop: W_ij, W_ji, Y_slice (GPU kernel!), and sigma_p ALL 100% resident on GPU!
+        let mut d2_norm_sq = 0.0f64;
+        let mut i0 = 0usize;
+        while i0 < n_act {
+            let len_i = self.i_chunk.min(n_act - i0);
+            let m_i = len_i * n_vir;
+            let mut j0 = 0usize;
+            while j0 < n_act {
+                let len_j = self.j_chunk.min(n_act - j0);
+                let m_j = len_j * n_vir;
+                let is_diag_tile = i0 == j0 && len_i == len_j;
+
+                if !cublas_sgemm_dev(
+                    m_i, m_j, n_aux_eff, 1.0,
+                    &self.d_p_ov_q, i0 * vv_stride, false,
+                    &self.d_b_ov, j0 * vv_stride, true,
+                    0.0,
+                    &self.d_w_ij, 0,
+                )? {
+                    return Ok(None);
+                }
+                gpu_k.fetch_add(1, Ordering::Relaxed);
+
+                if !is_diag_tile {
+                    if !cublas_sgemm_dev(
+                        m_j, m_i, n_aux_eff, 1.0,
+                        &self.d_p_ov_q, j0 * vv_stride, false,
+                        &self.d_b_ov, i0 * vv_stride, true,
+                        0.0,
+                        &self.d_w_ji, 0,
+                    )? {
+                        return Ok(None);
+                    }
+                    gpu_k.fetch_add(1, Ordering::Relaxed);
+                }
+
+                let Some(tile_d2) = adc2_y_slice_f32_dev(
+                    &self.d_w_ij,
+                    if is_diag_tile { None } else { Some(&self.d_w_ji) },
+                    &self.d_eps_occ,
+                    &self.d_eps_vir,
+                    i0, j0, len_i, len_j, n_vir,
+                    is_diag_tile, omega, c_os, c_ss, os_sign,
+                    &self.d_y,
+                ) else {
+                    return Ok(None);
+                };
+                d2_norm_sq += tile_d2;
+                gpu_k.fetch_add(1, Ordering::Relaxed);
+
+                if !cublas_sgemm_dev(
+                    m_i, n_aux_eff, m_j, 1.0,
+                    &self.d_y, 0, false,
+                    &self.d_b_ov, j0 * vv_stride, false,
+                    1.0,
+                    &self.d_sigma_p, i0 * vv_stride,
+                )? {
+                    return Ok(None);
+                }
+                gpu_k.fetch_add(1, Ordering::Relaxed);
+                j0 += len_j;
+            }
+            i0 += len_i;
+        }
+
+        // Back-contract Term 1: transpose (i, a, Q) -> (a, i, Q), then 1 batched launch + sum
+        if !adc2_transpose_01_f32_dev(&self.d_sigma_p, &self.d_f_aiq, n_act, n_vir, n_aux_eff) {
+            return Ok(None);
+        }
+        if !cublas_sgemm_strided_batched_dev(
+            n_act, n_vir, n_aux_eff, 1.0,
+            &self.d_f_aiq, 0, n_aux_eff, (n_act * n_aux_eff) as i64, false,
+            &self.d_b_vv, 0, n_aux_eff, vv_stride as i64, true,
+            0.0,
+            &self.d_s1_batch, 0, n_vir, n_ov as i64,
+            n_vir,
+        )? || !cublas_sgemm_dev(
+            1, n_ov, n_vir, 1.0,
+            &self.d_ones, 0, false,
+            &self.d_s1_batch, 0, false,
+            0.0,
+            &self.d_out, 0,
+        )? {
+            return Ok(None);
+        }
+        // Back-contract Term 2: 1 batched launch + sum (subtracted)
+        if !cublas_sgemm_strided_batched_dev(
+            n_act, n_vir, n_aux_eff, -1.0,
+            &self.d_b_oo_t, 0, n_aux_eff, oo_stride as i64, false,
+            &self.d_sigma_p, 0, n_aux_eff, vv_stride as i64, true,
+            0.0,
+            &self.d_s1_batch, 0, n_vir, n_ov as i64,
+            n_act,
+        )? || !cublas_sgemm_dev(
+            1, n_ov, n_act, 1.0,
+            &self.d_ones, 0, false,
+            &self.d_s1_batch, 0, false,
+            1.0,
+            &self.d_out, 0,
+        )? {
+            return Ok(None);
+        }
+        gpu_k.fetch_add(5, Ordering::Relaxed);
+
+        let mut sigma1_32 = vec![0.0f32; n_ov];
+        if !self.d_out.download_f32(&mut sigma1_32) {
+            return Ok(None);
+        }
+        let sigma1: Vec<f64> = sigma1_32.into_iter().map(|x| x as f64).collect();
+        Ok(Some((sigma1, d2_norm_sq)))
+    }
+}
+
+/// Computes the off-diagonal occupied self-energy contribution `Sigma_oo[i, j]` via BLAS-3 GEMM
+/// (`0.5 * (T_k K_k^T + K_k T_k^T)` per `k`), replacing the old `O(n_act^3 n_vir^2)` scalar loop.
 #[allow(clippy::too_many_arguments)]
 fn compute_m11_oo_offdiag(
     b_ov: &[f64],
@@ -321,8 +912,10 @@ fn compute_m11_oo_offdiag(
     };
 
     if i_chunk >= n_act {
-        // Fast path: entire `n_act * n_vir^2` slab fits within budget (1 DGEMM per `k`).
+        // Fast BLAS-3 path: build T_k (n_act x n_vir^2) and evaluate dM = T_k * K_k^T in ONE GEMM per `k`.
         let mut k_slice = vec![0.0f64; n_act * vv_size];
+        let mut t_slice = vec![0.0f64; n_act * vv_size];
+        let mut dm = vec![0.0f64; n_act * n_act];
         for k in 0..n_act {
             let bk = &b_ov[k * stride_i..(k + 1) * stride_i];
             matmul_nt_maybe_gpu(
@@ -336,13 +929,38 @@ fn compute_m11_oo_offdiag(
                 gpu_k,
                 gpu_fb,
             )?;
+            let ek = eps_occ[k];
+            t_slice
+                .par_chunks_mut(vv_size)
+                .enumerate()
+                .for_each(|(i, t_row)| {
+                    let k_row = &k_slice[i * vv_size..(i + 1) * vv_size];
+                    let e_ik = eps_occ[i] + ek;
+                    for a in 0..n_vir {
+                        let row = a * n_vir;
+                        let ea = eps_vir[a];
+                        for b in 0..n_vir {
+                            let d_ik = ea + eps_vir[b] - e_ik;
+                            let iakb = k_row[row + b];
+                            let ibka = k_row[b * n_vir + a];
+                            t_row[row + b] = ((c_os + c_ss) * iakb - c_ss * ibka) / d_ik;
+                        }
+                    }
+                });
+            matmul_nt_maybe_gpu(
+                n_act,
+                n_act,
+                vv_size,
+                &t_slice,
+                &k_slice,
+                &mut dm,
+                use_gpu,
+                gpu_k,
+                gpu_fb,
+            )?;
             for i in 0..n_act {
-                let k_ik = &k_slice[i * vv_size..(i + 1) * vv_size];
-                let e_ik = eps_occ[i] + eps_occ[k];
                 for j in (i + 1)..n_act {
-                    let k_jk = &k_slice[j * vv_size..(j + 1) * vv_size];
-                    let e_jk = eps_occ[j] + eps_occ[k];
-                    let acc = accumulate_pair(k_ik, k_jk, e_ik, e_jk, n_vir, eps_vir, c_os, c_ss);
+                    let acc = 0.5 * (dm[i * n_act + j] + dm[j * n_act + i]);
                     m11_oo[i * n_act + j] += acc;
                     m11_oo[j * n_act + i] += acc;
                 }
@@ -838,26 +1456,29 @@ pub fn run_ri_adc2_from_scf(
     let gpu_fb = AtomicUsize::new(0);
     let use_gpu = opts.use_gpu;
 
-    let b_ov = build_b_tensor_blocked(
+    let t_adc_p0 = std::time::Instant::now();
+    let (b_ov, b_oo, b_vv) = build_b_ov_oo_vv_once(
         basis, &aux, &m_inv_sqrt, n_aux_eff, &c_occ, n_act, &c_vir, n_vir, &pairs, use_gpu, &gpu_k,
         &gpu_fb,
     )?;
-    let b_oo = build_b_tensor_blocked(
-        basis, &aux, &m_inv_sqrt, n_aux_eff, &c_occ, n_act, &c_occ, n_act, &pairs, use_gpu, &gpu_k,
-        &gpu_fb,
-    )?;
-    let b_vv = build_b_tensor_blocked(
-        basis, &aux, &m_inv_sqrt, n_aux_eff, &c_vir, n_vir, &c_vir, n_vir, &pairs, use_gpu, &gpu_k,
-        &gpu_fb,
-    )?;
+    let t_b_done = t_adc_p0.elapsed().as_secs_f64();
 
     let (e_os, e_ss, m11_vv, mut m11_oo) = compute_mp2_and_m11_self_energy(
         &b_ov, n_act, n_vir, n_aux_eff, eps_occ, eps_vir, c_os, c_ss, use_gpu, &gpu_k, &gpu_fb,
     )?;
+    let t_m11_diag = t_adc_p0.elapsed().as_secs_f64();
     compute_m11_oo_offdiag(
         &b_ov, n_act, n_vir, n_aux_eff, eps_occ, eps_vir, c_os, c_ss, &mut m11_oo, use_gpu, &gpu_k,
         &gpu_fb,
     )?;
+    let t_m11_off = t_adc_p0.elapsed().as_secs_f64();
+    if std::env::var_os("CALCHEM_PROFILE").is_some() {
+        eprintln!(
+            "[adc2_prof] build_b={t_b_done:.2}s mp2_m11diag={:.2}s m11_offdiag={:.2}s",
+            t_m11_diag - t_b_done,
+            t_m11_off - t_m11_diag
+        );
+    }
 
     let e_mp2 = e_os + e_ss;
     let ground_energy = wfn.total_energy_hartree + e_mp2;
@@ -887,6 +1508,16 @@ pub fn run_ri_adc2_from_scf(
         crate::ao_to_ov(&ao_dip[2], &c_occ_t, &c_vir_mat),
     ];
 
+    let adc_gpu = if use_gpu {
+        Adc2GpuCtx::try_new(&b_oo, &b_ov, &b_vv, eps_occ, eps_vir, n_act, n_vir, n_aux_eff)
+    } else {
+        None
+    };
+    eprintln!(
+        "[adc2] tensors ready: n_act={n_act} n_vir={n_vir} n_aux_eff={n_aux_eff} gpu_resident={}",
+        adc_gpu.is_some()
+    );
+
     let mut states = Vec::new();
     let mut solve_spin = |triplet: bool| -> Result<(), CalcError> {
         let mult = if triplet { 3usize } else { 1usize };
@@ -894,9 +1525,15 @@ pub fn run_ri_adc2_from_scf(
 
         // Step 1: CIS seed modes (generous max_iter and slightly larger pool for state reordering)
         let n_seed = n_roots.min(n_ov);
+        let t_cis0 = std::time::Instant::now();
         let (cis_modes, _) = solve_tda(&diag, n_seed, 200, 1e-5, false, |vecs| {
             vecs.iter()
                 .map(|v| {
+                    if let Some(ref g) = adc_gpu {
+                        if let Ok(Some(res)) = g.apply_cis_singles(&diag, v, triplet, &gpu_k) {
+                            return res;
+                        }
+                    }
                     apply_cis_singles(
                         &b_oo, &b_ov, &b_vv, n_act, n_vir, n_aux_eff, &diag, v, triplet, use_gpu,
                         &gpu_k, &gpu_fb,
@@ -905,6 +1542,7 @@ pub fn run_ri_adc2_from_scf(
                 })
                 .collect()
         })?;
+        eprintln!("[adc2] CIS seed done ({:.2}s, {} roots)", t_cis0.elapsed().as_secs_f64(), cis_modes.len());
 
         // Two-pass Modified Gram-Schmidt orthogonalization against `basis_a` and `basis_b`
         let mgs_orth = |mut v: Vec<f64>, basis_a: &[Vec<f64>], basis_b: &[Vec<f64>]| -> Option<Vec<f64>> {
@@ -934,14 +1572,34 @@ pub fn run_ri_adc2_from_scf(
         // an experimental matrix-free M_11^(2,C) = -0.5*(T*V_cis + V_cis*T) shifted
         // C4H4S/Pyrrole T1 by +0.87..+0.90 eV and added ~80x per-root cost.
         let apply_meff = |omega: f64, v: &[f64]| -> Result<(Vec<f64>, f64), CalcError> {
-            let cis_s = apply_cis_singles(
-                &b_oo, &b_ov, &b_vv, n_act, n_vir, n_aux_eff, &diag, v, triplet, use_gpu, &gpu_k,
-                &gpu_fb,
-            )?;
-            let (s21, d2_cur) = contract_doubles_schur_complement(
-                &b_oo, &b_ov, &b_vv, n_act, n_vir, n_aux_eff, eps_occ, eps_vir, omega, v, triplet,
-                c_os, c_ss, use_gpu, &gpu_k, &gpu_fb,
-            )?;
+            let cis_s = if let Some(ref g) = adc_gpu {
+                match g.apply_cis_singles(&diag, v, triplet, &gpu_k)? {
+                    Some(res) => res,
+                    None => apply_cis_singles(
+                        &b_oo, &b_ov, &b_vv, n_act, n_vir, n_aux_eff, &diag, v, triplet, use_gpu,
+                        &gpu_k, &gpu_fb,
+                    )?,
+                }
+            } else {
+                apply_cis_singles(
+                    &b_oo, &b_ov, &b_vv, n_act, n_vir, n_aux_eff, &diag, v, triplet, use_gpu,
+                    &gpu_k, &gpu_fb,
+                )?
+            };
+            let (s21, d2_cur) = if let Some(ref g) = adc_gpu {
+                match g.contract_doubles_schur(omega, v, triplet, c_os, c_ss, &gpu_k)? {
+                    Some(res) => res,
+                    None => contract_doubles_schur_complement(
+                        &b_oo, &b_ov, &b_vv, n_act, n_vir, n_aux_eff, eps_occ, eps_vir, omega, v, triplet,
+                        c_os, c_ss, use_gpu, &gpu_k, &gpu_fb,
+                    )?,
+                }
+            } else {
+                contract_doubles_schur_complement(
+                    &b_oo, &b_ov, &b_vv, n_act, n_vir, n_aux_eff, eps_occ, eps_vir, omega, v, triplet,
+                    c_os, c_ss, use_gpu, &gpu_k, &gpu_fb,
+                )?
+            };
             let mut sigma = vec![0.0f64; n_ov];
             for i in 0..n_act {
                 for a in 0..n_vir {
@@ -1212,6 +1870,9 @@ pub fn run_ri_adc2_from_scf(
     }
     if matches!(opts.manifold, SpinManifold::Triplet | SpinManifold::Both) {
         solve_spin(true)?;
+    }
+    if std::env::var_os("CALCHEM_PROFILE").is_some() {
+        eprintln!("[adc2_prof] total_post_setup={:.2}s", t_adc_p0.elapsed().as_secs_f64() - t_m11_off);
     }
 
     let optical_gap_ev = states

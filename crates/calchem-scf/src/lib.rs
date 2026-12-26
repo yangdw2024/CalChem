@@ -348,19 +348,12 @@ pub fn diagonalize_fock_with_shift_gpu(
     if level_shift > 0.0 {
         if let Some(cp_old) = cp_prev {
             if cp_old.rows == n_mo && cp_old.cols == n_mo {
+                let p_shift = gpu_occ_density_matrix(cp_old, n_occ, level_shift, use_gpu, counters);
                 for i in 0..n_mo {
                     fp.data[i * n_mo + i] += level_shift;
-                    for j in 0..=i {
-                        let mut p_occ_ij = 0.0;
-                        for m in 0..n_occ {
-                            p_occ_ij += cp_old.data[i * n_mo + m] * cp_old.data[j * n_mo + m];
-                        }
-                        let delta = level_shift * p_occ_ij;
-                        fp.data[i * n_mo + j] -= delta;
-                        if i != j {
-                            fp.data[j * n_mo + i] -= delta;
-                        }
-                    }
+                }
+                for (dst, &s) in fp.data.iter_mut().zip(p_shift.data.iter()) {
+                    *dst -= s;
                 }
             }
         }

@@ -1,4 +1,8 @@
+#ifndef CALCHEM_HOST_ONLY
 #include <cuda_runtime.h>
+#else
+struct float4 { float x, y, z, w; };
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -237,6 +241,109 @@ struct Comp6 {
     signed char sub[3];
     signed char add[3];
 };
+
+// Host/device shared POD structs and worklist bucket constants
+struct CosxGradPairGpu {
+    double pair_bound;
+    double p_center[3];
+    double p_radius;
+    double q_grad[8];
+    int atom_a;
+    int atom_b;
+    int ao_off_a;
+    int ao_off_b;
+    int na;
+    int nb;
+    int l_sum;
+    int prim_start;
+    int n_prims;
+    int n_herm;
+    int n_herm_g;
+    int _pad;
+};
+
+struct CosxGradPrimGpu {
+    double gamma;
+    double p[3];
+    double prefac;
+    uint64_t h_offset;
+    uint64_t da_offset;
+};
+
+struct WorkItem {
+    uint32_t pi;
+    uint32_t qi;
+};
+
+struct CosxHessPairGpu {
+    double pair_bound;
+    double p_center[3];
+    double p_radius;
+    double q_multipole[7];
+    int atom_a;
+    int atom_b;
+    int ao_off_a;
+    int ao_off_b;
+    int na;
+    int nb;
+    int l_sum;
+    int prim_start;
+    int n_prims;
+    int n_herm;
+    int n_herm_d1;
+    int n_herm_d2;
+};
+
+struct CosxHessPrimGpu {
+    double gamma;
+    double p[3];
+    double prefac;
+    uint64_t h_offset;
+    uint64_t da_offset;
+    uint64_t daa_offset;
+};
+
+#define WL_HIT 0
+#define WL_SSSS_64 1
+#define WL_SSSS_32 2
+#define WL_SP_64 3
+#define WL_SP_32 4
+#define WL_D_LOW_64 5
+#define WL_D_LOW_32 6
+#define WL_D_64 7
+#define WL_D_32 8
+#define WL_F_LOW_64 9
+#define WL_F_LOW_32 10
+#define WL_F_64 11
+#define NUM_WL_BUCKETS 12
+
+#define DLOW_VRR_OFF 0
+#define DLOW_VA_OFF 350
+#define DLOW_VC1_OFF (350 + 245)
+#define DLOW_STRIDE_T (350 + 245 + 210)
+
+#define DWARP_VRR_OFF 0
+#define DWARP_VA_OFF 1225
+#define DWARP_VC1_OFF (1225 + 315)
+#define DWARP_VC2_OFF (1225 + 315 + 420)
+#define DWARP_VC3_OFF (1225 + 315 + 420 + 630)
+#define DWARP_STRIDE_T 3290
+
+#define FLOW_VRR_OFF 0
+#define FLOW_VA_OFF (84 * 10)
+#define FLOW_VC1_OFF (84 * 10 + 84 * 9)
+#define FLOW_STRIDE_D (84 * 10 + 84 * 9 + 3 * 84 * 2)
+#define FLOW_STRIDE_T FLOW_STRIDE_D
+
+#define WL_GRAD_SSSS  0
+#define WL_GRAD_SP    1
+#define WL_GRAD_D     2
+#define WL_GRAD_F     3
+#define WL_GRAD_SP_32 4
+#define WL_GRAD_D_32  5
+#define NUM_GRAD_WL_BUCKETS 6
+
+#ifndef CALCHEM_HOST_ONLY
 
 __device__ __forceinline__ void pow_d0_d1_dev(double x, int l, double& p, double& dp) {
     if (l == 0) {
@@ -2959,6 +3066,371 @@ __device__ __forceinline__ XcPointDev eval_xc_rks_dev(int func_id, double rho_s,
     return out;
 }
 
+
+extern "C" __global__ void adc2_y_slice_kernel(
+    const double* __restrict__ w_ij,
+    const double* __restrict__ w_ji,
+    const double* __restrict__ eps_occ,
+    const double* __restrict__ eps_vir,
+    int i0,
+    int j0,
+    int len_i,
+    int len_j,
+    int n_vir,
+    int is_diag_tile,
+    double omega,
+    double c_os,
+    double c_ss,
+    double os_sign,
+    double* __restrict__ y_out,
+    double* __restrict__ d2_out
+) {
+    const int m_i = len_i * n_vir;
+    const int m_j = len_j * n_vir;
+    const size_t total = (size_t)len_i * (size_t)len_j * (size_t)n_vir * (size_t)n_vir;
+    const size_t vv = (size_t)n_vir * (size_t)n_vir;
+    const int has_ss = (fabs(c_ss) > 1e-12) ? 1 : 0;
+    const double* wji_ptr = is_diag_tile ? w_ij : w_ji;
+
+    double local_d2 = 0.0;
+    size_t tid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+    for (size_t idx = tid; idx < total; idx += stride) {
+        size_t rem = idx;
+        const int b = (int)(rem % (size_t)n_vir); rem /= (size_t)n_vir;
+        const int a = (int)(rem % (size_t)n_vir); rem /= (size_t)n_vir;
+        const int lj = (int)(rem % (size_t)len_j); rem /= (size_t)len_j;
+        const int li = (int)rem;
+
+        const double e_ij = eps_occ[i0 + li] + eps_occ[j0 + lj];
+        double denom = omega - (eps_vir[a] + eps_vir[b] - e_ij);
+        if (fabs(denom) < 1e-4) {
+            denom = (denom < 0.0) ? -1e-4 : 1e-4;
+        }
+        const double inv_d = 1.0 / denom;
+
+        const int row_i = li * n_vir;
+        const int col_j = lj * n_vir;
+        const double wab = w_ij[(size_t)(row_i + a) * (size_t)m_j + (size_t)(col_j + b)];
+        const double wji_ba = wji_ptr[(size_t)(col_j + b) * (size_t)m_i + (size_t)(row_i + a)];
+        const double u_os = wab + os_sign * wji_ba;
+        const double z_os = u_os * inv_d;
+
+        double y_val;
+        if (has_ss) {
+            const double wba = w_ij[(size_t)(row_i + b) * (size_t)m_j + (size_t)(col_j + a)];
+            const double wji_ab = wji_ptr[(size_t)(col_j + a) * (size_t)m_i + (size_t)(row_i + b)];
+            const double u_ss = (wab + wji_ba) - (wba + wji_ab);
+            const double z_ss = u_ss * inv_d;
+            local_d2 += 0.5 * c_os * z_os * z_os + 0.25 * c_ss * z_ss * z_ss;
+            y_val = c_os * z_os + c_ss * z_ss;
+        } else {
+            local_d2 += 0.5 * c_os * z_os * z_os;
+            y_val = c_os * z_os;
+        }
+        y_out[(size_t)(row_i + a) * (size_t)m_j + (size_t)(col_j + b)] = y_val;
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        local_d2 += __shfl_down_sync(0xffffffffu, local_d2, off);
+    }
+    if ((threadIdx.x & 31) == 0 && local_d2 != 0.0) {
+        atomicAdd(d2_out, local_d2);
+    }
+    (void)vv;
+}
+
+
+// Transposes a 3D f64 tensor between (d0, d1, d2) and (d1, d0, d2) row-major layouts.
+extern "C" __global__ void adc2_transpose_01_kernel(
+    const double* __restrict__ src,
+    double* __restrict__ dst,
+    int d0,
+    int d1,
+    int d2
+) {
+    const size_t total = (size_t)d0 * (size_t)d1 * (size_t)d2;
+    size_t tid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+    for (size_t idx = tid; idx < total; idx += stride) {
+        size_t rem = idx;
+        const int c = (int)(rem % (size_t)d2); rem /= (size_t)d2;
+        const int j = (int)(rem % (size_t)d1); rem /= (size_t)d1;
+        const int i = (int)rem;
+        dst[((size_t)j * (size_t)d0 + (size_t)i) * (size_t)d2 + (size_t)c] = src[idx];
+    }
+}
+
+
+extern "C" __global__ void adc2_y_slice_f32_kernel(
+    const float* __restrict__ w_ij,
+    const float* __restrict__ w_ji,
+    const double* __restrict__ eps_occ,
+    const double* __restrict__ eps_vir,
+    int i0,
+    int j0,
+    int len_i,
+    int len_j,
+    int n_vir,
+    int is_diag_tile,
+    double omega,
+    double c_os,
+    double c_ss,
+    double os_sign,
+    float* __restrict__ y_out,
+    double* __restrict__ d2_out
+) {
+    const int m_i = len_i * n_vir;
+    const int m_j = len_j * n_vir;
+    const size_t total = (size_t)len_i * (size_t)len_j * (size_t)n_vir * (size_t)n_vir;
+    const int has_ss = (fabs(c_ss) > 1e-12) ? 1 : 0;
+    const float* wji_ptr = is_diag_tile ? w_ij : w_ji;
+
+    double local_d2 = 0.0;
+    size_t tid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+    for (size_t idx = tid; idx < total; idx += stride) {
+        size_t rem = idx;
+        const int b = (int)(rem % (size_t)n_vir); rem /= (size_t)n_vir;
+        const int a = (int)(rem % (size_t)n_vir); rem /= (size_t)n_vir;
+        const int lj = (int)(rem % (size_t)len_j); rem /= (size_t)len_j;
+        const int li = (int)rem;
+
+        const double e_ij = eps_occ[i0 + li] + eps_occ[j0 + lj];
+        double denom = omega - (eps_vir[a] + eps_vir[b] - e_ij);
+        if (fabs(denom) < 1e-4) {
+            denom = (denom < 0.0) ? -1e-4 : 1e-4;
+        }
+        const double inv_d = 1.0 / denom;
+
+        const int row_i = li * n_vir;
+        const int col_j = lj * n_vir;
+        const double wab = (double)w_ij[(size_t)(row_i + a) * (size_t)m_j + (size_t)(col_j + b)];
+        const double wji_ba = (double)wji_ptr[(size_t)(col_j + b) * (size_t)m_i + (size_t)(row_i + a)];
+        const double u_os = wab + os_sign * wji_ba;
+        const double z_os = u_os * inv_d;
+
+        double y_val;
+        if (has_ss) {
+            const double wba = (double)w_ij[(size_t)(row_i + b) * (size_t)m_j + (size_t)(col_j + a)];
+            const double wji_ab = (double)wji_ptr[(size_t)(col_j + a) * (size_t)m_i + (size_t)(row_i + b)];
+            const double u_ss = (wab + wji_ba) - (wba + wji_ab);
+            const double z_ss = u_ss * inv_d;
+            local_d2 += 0.5 * c_os * z_os * z_os + 0.25 * c_ss * z_ss * z_ss;
+            y_val = c_os * z_os + c_ss * z_ss;
+        } else {
+            local_d2 += 0.5 * c_os * z_os * z_os;
+            y_val = c_os * z_os;
+        }
+        y_out[(size_t)(row_i + a) * (size_t)m_j + (size_t)(col_j + b)] = (float)y_val;
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        local_d2 += __shfl_down_sync(0xffffffffu, local_d2, off);
+    }
+    if ((threadIdx.x & 31) == 0 && local_d2 != 0.0) {
+        atomicAdd(d2_out, local_d2);
+    }
+}
+
+extern "C" __global__ void adc2_transpose_01_f32_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int d0,
+    int d1,
+    int d2
+) {
+    const size_t total = (size_t)d0 * (size_t)d1 * (size_t)d2;
+    size_t tid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+    for (size_t idx = tid; idx < total; idx += stride) {
+        size_t rem = idx;
+        const int c = (int)(rem % (size_t)d2); rem /= (size_t)d2;
+        const int j = (int)(rem % (size_t)d1); rem /= (size_t)d1;
+        const int i = (int)rem;
+        dst[((size_t)j * (size_t)d0 + (size_t)i) * (size_t)d2 + (size_t)c] = src[idx];
+    }
+}
+
+#define GIAO_VXC_MAX_ACT 896
+
+extern "C" __global__ void giao_vxc_rks_kernel(
+    const AoShellGpu* __restrict__ shells,
+    const AoPrimGpu* __restrict__ prims,
+    const AoCompGpu* __restrict__ comps,
+    const double* __restrict__ ao_centers,
+    const double* __restrict__ pt_coords,
+    const double* __restrict__ pt_weights,
+    const double* __restrict__ p_tot,
+    int n_shells,
+    int n_ao,
+    int n_pts,
+    int func_id,
+    double* __restrict__ vxc_out,
+    int* __restrict__ ovf_flag
+) {
+    __shared__ int s_idx[GIAO_VXC_MAX_ACT];
+    __shared__ double s_val[GIAO_VXC_MAX_ACT];
+    __shared__ double s_gx[GIAO_VXC_MAX_ACT];
+    __shared__ double s_gy[GIAO_VXC_MAX_ACT];
+    __shared__ double s_gz[GIAO_VXC_MAX_ACT];
+    __shared__ double s_z[GIAO_VXC_MAX_ACT];
+    __shared__ int s_m;
+    __shared__ double s_rho;
+    __shared__ double s_grx, s_gry, s_grz;
+    __shared__ double s_half_wv, s_ux, s_uy, s_uz;
+    __shared__ double s_w;
+
+    const int nn = n_ao * n_ao;
+    const int tid = (int)threadIdx.x;
+    const int bdim = (int)blockDim.x;
+
+    for (int g = (int)blockIdx.x; g < n_pts; g += (int)gridDim.x) {
+        const double w = pt_weights[g];
+        if (w <= 0.0) continue;
+        const double rx = pt_coords[3 * (size_t)g + 0];
+        const double ry = pt_coords[3 * (size_t)g + 1];
+        const double rz = pt_coords[3 * (size_t)g + 2];
+
+        if (tid == 0) {
+            s_m = 0;
+            s_rho = 0.0;
+            s_grx = s_gry = s_grz = 0.0;
+            s_w = w;
+        }
+        __syncthreads();
+
+        for (int s = tid; s < n_shells; s += bdim) {
+            const AoShellGpu sh = shells[s];
+            const double dx = rx - sh.center[0];
+            const double dy = ry - sh.center[1];
+            const double dz = rz - sh.center[2];
+            const double r2 = dx * dx + dy * dy + dz * dz;
+            if (sh.r2_cutoff > 0.0 && r2 > sh.r2_cutoff) continue;
+
+            double c_sum = 0.0;
+            double dc_sum = 0.0;
+            for (int p = 0; p < sh.n_prims; ++p) {
+                const AoPrimGpu pr = prims[sh.prim_start + p];
+                const double e = exp(-pr.exponent * r2);
+                if (e < 1e-22) continue;
+                const double c = pr.weighted_norm * e;
+                c_sum += c;
+                dc_sum += -2.0 * pr.exponent * c;
+            }
+            if (fabs(c_sum) < 1e-18 && fabs(dc_sum) < 1e-18) continue;
+
+            for (int ia = 0; ia < sh.n_funcs; ++ia) {
+                const AoCompGpu cp = comps[sh.comp_start + ia];
+                double px, dpx, py, dpy, pz, dpz;
+                pow_d0_d1_dev(dx, cp.lx, px, dpx);
+                pow_d0_d1_dev(dy, cp.ly, py, dpy);
+                pow_d0_d1_dev(dz, cp.lz, pz, dpz);
+                const double ang = px * py * pz;
+                const double val = cp.scale * ang * c_sum;
+                const double gx = cp.scale * (dpx * py * pz * c_sum + ang * dx * dc_sum);
+                const double gy = cp.scale * (px * dpy * pz * c_sum + ang * dy * dc_sum);
+                const double gz = cp.scale * (px * py * dpz * c_sum + ang * dz * dc_sum);
+                if (fabs(val) > 1e-16 || fabs(gx) > 1e-16 || fabs(gy) > 1e-16 || fabs(gz) > 1e-16) {
+                    const int slot = atomicAdd(&s_m, 1);
+                    if (slot < GIAO_VXC_MAX_ACT) {
+                        s_idx[slot] = sh.ao_offset + ia;
+                        s_val[slot] = val;
+                        s_gx[slot] = gx;
+                        s_gy[slot] = gy;
+                        s_gz[slot] = gz;
+                    } else {
+                        atomicExch(ovf_flag, 1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        const int m = (s_m < GIAO_VXC_MAX_ACT) ? s_m : GIAO_VXC_MAX_ACT;
+        if (m == 0) continue;
+
+        double l_rho = 0.0, l_grx = 0.0, l_gry = 0.0, l_grz = 0.0;
+        for (int i = tid; i < m; i += bdim) {
+            const int mu = s_idx[i];
+            const double* row = p_tot + (size_t)mu * (size_t)n_ao;
+            double s_pv = 0.0;
+            for (int j = 0; j < m; ++j) {
+                s_pv += row[s_idx[j]] * s_val[j];
+            }
+            l_rho += s_val[i] * s_pv;
+            l_grx += 2.0 * s_gx[i] * s_pv;
+            l_gry += 2.0 * s_gy[i] * s_pv;
+            l_grz += 2.0 * s_gz[i] * s_pv;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            l_rho += __shfl_down_sync(0xffffffffu, l_rho, off);
+            l_grx += __shfl_down_sync(0xffffffffu, l_grx, off);
+            l_gry += __shfl_down_sync(0xffffffffu, l_gry, off);
+            l_grz += __shfl_down_sync(0xffffffffu, l_grz, off);
+        }
+        if ((tid & 31) == 0) {
+            atomicAdd(&s_rho, l_rho);
+            atomicAdd(&s_grx, l_grx);
+            atomicAdd(&s_gry, l_gry);
+            atomicAdd(&s_grz, l_grz);
+        }
+        __syncthreads();
+
+        if (s_rho < 1e-15) continue;
+
+        if (tid == 0) {
+            const double rho_s = 0.5 * s_rho;
+            const double g_ss = 0.25 * (s_grx * s_grx + s_gry * s_gry + s_grz * s_grz);
+            const XcPointDev xc = eval_xc_rks_dev(func_id, rho_s, g_ss);
+            const double u_scale = xc.v_gamma_aa + 0.5 * xc.v_gamma_ab;
+            s_ux = u_scale * s_grx;
+            s_uy = u_scale * s_gry;
+            s_uz = u_scale * s_grz;
+            s_half_wv = 0.5 * s_w * xc.v_rho_a;
+        }
+        __syncthreads();
+
+        for (int i = tid; i < m; i += bdim) {
+            s_z[i] = s_half_wv * s_val[i] + s_w * (s_ux * s_gx[i] + s_uy * s_gy[i] + s_uz * s_gz[i]);
+        }
+        __syncthreads();
+
+        const double ux = s_ux, uy = s_uy, uz = s_uz;
+        const int total_pairs = (m * (m - 1)) / 2;
+        for (int p = tid; p < total_pairs; p += bdim) {
+            // Map upper-triangle linear index p -> (i < j)
+            int i = (int)((2.0 * (double)m - 1.0 - sqrt((2.0 * (double)m - 1.0) * (2.0 * (double)m - 1.0) - 8.0 * (double)p)) * 0.5);
+            while (i > 0 && ((2 * m - 1 - i) * i) / 2 > p) --i;
+            while (i + 1 < m && ((2 * m - 2 - i) * (i + 1)) / 2 <= p) ++i;
+            const int j = i + 1 + (p - ((2 * m - 1 - i) * i) / 2);
+
+            const int mu = s_idx[i];
+            const int nu = s_idx[j];
+            const double rab_x = ao_centers[3 * mu + 0] - ao_centers[3 * nu + 0];
+            const double rab_y = ao_centers[3 * mu + 1] - ao_centers[3 * nu + 1];
+            const double rab_z = ao_centers[3 * mu + 2] - ao_centers[3 * nu + 2];
+            if (rab_x == 0.0 && rab_y == 0.0 && rab_z == 0.0) continue;
+
+            const double phi_i = s_val[i];
+            const double phi_j = s_val[j];
+            const double elem = s_z[i] * phi_j + phi_i * s_z[j];
+            const double f = 0.5 * elem;
+            const double fp = 0.5 * s_w * phi_i * phi_j;
+            const double c0 = f * (rab_y * rz - rab_z * ry) + fp * (rab_y * uz - rab_z * uy);
+            const double c1 = f * (rab_z * rx - rab_x * rz) + fp * (rab_z * ux - rab_x * uz);
+            const double c2 = f * (rab_x * ry - rab_y * rx) + fp * (rab_x * uy - rab_y * ux);
+
+            const size_t mn = (size_t)mu * (size_t)n_ao + (size_t)nu;
+            const size_t nm = (size_t)nu * (size_t)n_ao + (size_t)mu;
+            if (c0 != 0.0) { atomicAdd(&vxc_out[mn], c0); atomicAdd(&vxc_out[nm], -c0); }
+            if (c1 != 0.0) { atomicAdd(&vxc_out[(size_t)nn + mn], c1); atomicAdd(&vxc_out[(size_t)nn + nm], -c1); }
+            if (c2 != 0.0) { atomicAdd(&vxc_out[(size_t)2 * nn + mn], c2); atomicAdd(&vxc_out[(size_t)2 * nn + nm], -c2); }
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" __global__ void vxc_eval_local_xc_rks_kernel(
     const double* __restrict__ rg_in,
     const double* __restrict__ weights,
@@ -4908,32 +5380,7 @@ extern "C" __global__ void vxc_accum_batch_syr2k_f32_kernel(
 // GPU-resident COSX GEMM kernels: eliminate host CPU GEMM and F/G PCIe transfers completely.
 // F_out[v, mu, g] = sum_nu M_eff_f32[v, mu, nu] * X_f32[nu, pt_offset + g]
 
-struct CosxGradPairGpu {
-    double pair_bound;
-    double p_center[3];
-    double p_radius;
-    double q_grad[8];
-    int atom_a;
-    int atom_b;
-    int ao_off_a;
-    int ao_off_b;
-    int na;
-    int nb;
-    int l_sum;
-    int prim_start;
-    int n_prims;
-    int n_herm;
-    int n_herm_g;
-    int _pad;
-};
 
-struct CosxGradPrimGpu {
-    double gamma;
-    double p[3];
-    double prefac;
-    uint64_t h_offset;
-    uint64_t da_offset;
-};
 
 __device__ __forceinline__ double cosx_grad_eff_bound_pt(
     const CosxGradPairGpu& sp,
@@ -9017,10 +9464,6 @@ extern "C" __global__ void rij_contract_v_batch_kernel(
 // Direct-JK / Direct-K CUDA Kernels (Worklist, Cache, SSSS/SP/D_WARP/F_BLOCK)
 // ============================================================================
 
-struct WorkItem {
-    uint32_t pi;
-    uint32_t qi;
-};
 
 // Bucket indices:
 // 0: cached hit
@@ -9028,19 +9471,6 @@ struct WorkItem {
 // 3: SP_LOW FP64, 4: SP_LOW FP32
 // 5: D_WARP FP64, 6: D_WARP FP32
 // 7: F_BLOCK FP64
-#define WL_HIT 0
-#define WL_SSSS_64 1
-#define WL_SSSS_32 2
-#define WL_SP_64 3
-#define WL_SP_32 4
-#define WL_D_LOW_64 5
-#define WL_D_LOW_32 6
-#define WL_D_64 7
-#define WL_D_32 8
-#define WL_F_LOW_64 9
-#define WL_F_LOW_32 10
-#define WL_F_64 11
-#define NUM_WL_BUCKETS 12
 
 extern "C" __global__ void direct_filter_worklist_kernel(
     const DirectShellGpu* __restrict__ shells,
@@ -9997,10 +10427,6 @@ extern "C" __global__ void direct_eval_sp_f32_kernel(
 //   Vc1:   3 * 35 * 2 = 210
 // Total per warp = 805 T elements (6,440 B in double; 3,220 B in float).
 // With 4 warps/block = 25,760 B in double; 12,880 B in float.
-#define DLOW_VRR_OFF 0
-#define DLOW_VA_OFF 350
-#define DLOW_VC1_OFF (350 + 245)
-#define DLOW_STRIDE_T (350 + 245 + 210)
 
 template <typename T>
 __device__ __forceinline__ void eval_d_low_warp_impl(
@@ -10453,12 +10879,6 @@ extern "C" __global__ void direct_eval_d_low_f32_kernel(
 //   Vc3:  10 * 35 * 2 = 700
 // Total per warp = 3290 T elements (26,320 B in double; 13,160 B in float).
 // With 2 warps/block = 52,640 B in double (< 64 KB via cuFuncSetAttribute).
-#define DWARP_VRR_OFF 0
-#define DWARP_VA_OFF 1225
-#define DWARP_VC1_OFF (1225 + 315)
-#define DWARP_VC2_OFF (1225 + 315 + 420)
-#define DWARP_VC3_OFF (1225 + 315 + 420 + 630)
-#define DWARP_STRIDE_T 3290
 
 template <typename T>
 __device__ __forceinline__ void eval_d_warp_impl(
@@ -11082,11 +11502,6 @@ __device__ __forceinline__ void hrr_bra_L3_flat(
 
 // F_LOW_WARP: (max_ab >= 5, max_cd <= 2) or symmetric swap, 1 warp (32 threads) per quartet.
 // Shared memory = 2100 * sizeof(T) per warp (FP64: 2 warps = 33,600 B; FP32: 4 warps = 33,600 B).
-#define FLOW_VRR_OFF 0
-#define FLOW_VA_OFF (84 * 10)
-#define FLOW_VC1_OFF (84 * 10 + 84 * 9)
-#define FLOW_STRIDE_D (84 * 10 + 84 * 9 + 3 * 84 * 2)
-#define FLOW_STRIDE_T FLOW_STRIDE_D
 
 template <typename T>
 __device__ __forceinline__ void eval_f_lowket_impl(
@@ -15133,13 +15548,6 @@ extern "C" __global__ void rij_grad_3c_kernel(
     }
 }
 
-#define WL_GRAD_SSSS  0
-#define WL_GRAD_SP    1
-#define WL_GRAD_D     2
-#define WL_GRAD_F     3
-#define WL_GRAD_SP_32 4
-#define WL_GRAD_D_32  5
-#define NUM_GRAD_WL_BUCKETS 6
 
 extern "C" __global__ void grad4c_filter_worklist_kernel(
     const Grad4cShellGpu* __restrict__ shells,
@@ -15699,6 +16107,7 @@ extern "C" __global__ void grad4c_eval_f_f64_kernel(
         d_boys_f64, nullptr, comps7, blk_scratch, pt, pa, pb, grad_out
     );
 }
+#endif // !CALCHEM_HOST_ONLY (device kernels block 1)
 
 #ifdef CALCHEM_USE_RUST_FATBIN
 extern "C" const unsigned char* calchem_rust_fatbin_ptr();
@@ -15978,30 +16387,85 @@ static void build_host_comps6(Comp6* out120) {
 }
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
-typedef int (__stdcall *PFN_cuInit)(unsigned int);
-typedef int (__stdcall *PFN_cuDriverGetVersion)(int*);
-typedef int (__stdcall *PFN_cuDeviceGetCount)(int*);
-typedef int (__stdcall *PFN_cuDeviceGet)(int*, int);
-typedef int (__stdcall *PFN_cuDevicePrimaryCtxRetain)(void**, int);
-typedef int (__stdcall *PFN_cuDevicePrimaryCtxRelease)(int);
-typedef int (__stdcall *PFN_cuCtxSetCurrent)(void*);
-typedef int (__stdcall *PFN_cuMemGetInfo_v2)(size_t*, size_t*);
-typedef int (__stdcall *PFN_cuMemAlloc_v2)(uint64_t*, size_t);
-typedef int (__stdcall *PFN_cuMemFree_v2)(uint64_t);
-typedef int (__stdcall *PFN_cuMemcpyHtoD_v2)(uint64_t, const void*, size_t);
-typedef int (__stdcall *PFN_cuMemcpyDtoH_v2)(void*, uint64_t, size_t);
-typedef int (__stdcall *PFN_cuMemsetD8_v2)(uint64_t, unsigned char, size_t);
-typedef int (__stdcall *PFN_cuModuleLoadData)(void**, const void*);
-typedef int (__stdcall *PFN_cuModuleUnload)(void*);
-typedef int (__stdcall *PFN_cuModuleGetFunction)(void**, void*, const char*);
-typedef int (__stdcall *PFN_cuFuncSetAttribute)(void*, int, int);
-typedef int (__stdcall *PFN_cuLaunchKernel)(
+#define CALCHEM_CUDAAPI __stdcall
+using CudaLibHandle = HMODULE;
+static inline bool calchem_env_get(const char* name, char* buf, size_t buf_sz) {
+    if (!name || !buf || buf_sz == 0) return false;
+    DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)buf_sz);
+    return n > 0 && n < (DWORD)buf_sz;
+}
+static inline bool calchem_env_flag_set(const char* name) {
+    char buf[16];
+    return calchem_env_get(name, buf, sizeof(buf));
+}
+static inline CudaLibHandle calchem_load_cuda_driver() {
+    return LoadLibraryA("nvcuda.dll");
+}
+static inline void* calchem_get_sym(CudaLibHandle h, const char* name) {
+    return (void*)GetProcAddress(h, name);
+}
+static inline void calchem_close_lib(CudaLibHandle h) {
+    if (h) FreeLibrary(h);
+}
+#else
+#include <dlfcn.h>
+#define CALCHEM_CUDAAPI
+using CudaLibHandle = void*;
+static inline bool calchem_env_get(const char* name, char* buf, size_t buf_sz) {
+    if (!name || !buf || buf_sz == 0) return false;
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return false;
+    size_t len = std::strlen(v);
+    if (len >= buf_sz) len = buf_sz - 1;
+    std::memcpy(buf, v, len);
+    buf[len] = '\0';
+    return true;
+}
+static inline bool calchem_env_flag_set(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0';
+}
+static inline CudaLibHandle calchem_load_cuda_driver() {
+    CudaLibHandle h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) {
+        h = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    return h;
+}
+static inline void* calchem_get_sym(CudaLibHandle h, const char* name) {
+    return dlsym(h, name);
+}
+static inline void calchem_close_lib(CudaLibHandle h) {
+    if (h) dlclose(h);
+}
+#endif
+typedef int (CALCHEM_CUDAAPI *PFN_cuInit)(unsigned int);
+typedef int (CALCHEM_CUDAAPI *PFN_cuDriverGetVersion)(int*);
+typedef int (CALCHEM_CUDAAPI *PFN_cuDeviceGetCount)(int*);
+typedef int (CALCHEM_CUDAAPI *PFN_cuDeviceGet)(int*, int);
+typedef int (CALCHEM_CUDAAPI *PFN_cuDevicePrimaryCtxRetain)(void**, int);
+typedef int (CALCHEM_CUDAAPI *PFN_cuDevicePrimaryCtxRelease)(int);
+typedef int (CALCHEM_CUDAAPI *PFN_cuCtxSetCurrent)(void*);
+typedef int (CALCHEM_CUDAAPI *PFN_cuMemGetInfo_v2)(size_t*, size_t*);
+typedef int (CALCHEM_CUDAAPI *PFN_cuMemAlloc_v2)(uint64_t*, size_t);
+typedef int (CALCHEM_CUDAAPI *PFN_cuMemFree_v2)(uint64_t);
+typedef int (CALCHEM_CUDAAPI *PFN_cuMemcpyHtoD_v2)(uint64_t, const void*, size_t);
+typedef int (CALCHEM_CUDAAPI *PFN_cuMemcpyDtoH_v2)(void*, uint64_t, size_t);
+typedef int (CALCHEM_CUDAAPI *PFN_cuMemsetD8_v2)(uint64_t, unsigned char, size_t);
+typedef int (CALCHEM_CUDAAPI *PFN_cuModuleLoadData)(void**, const void*);
+typedef int (CALCHEM_CUDAAPI *PFN_cuModuleUnload)(void*);
+typedef int (CALCHEM_CUDAAPI *PFN_cuModuleGetFunction)(void**, void*, const char*);
+typedef int (CALCHEM_CUDAAPI *PFN_cuFuncSetAttribute)(void*, int, int);
+typedef int (CALCHEM_CUDAAPI *PFN_cuLaunchKernel)(
     void*, unsigned int, unsigned int, unsigned int,
     unsigned int, unsigned int, unsigned int,
     unsigned int, void*, void**, void**
 );
-typedef int (__stdcall *PFN_cuCtxSynchronize)(void);
+typedef int (CALCHEM_CUDAAPI *PFN_cuCtxSynchronize)(void);
 
 struct VxcGridEntry {
     int n_pts = 0;
@@ -16327,7 +16791,7 @@ struct CosxContextEntry {
 };
 
 struct CudaDriverApi {
-    HMODULE hMod = nullptr;
+    CudaLibHandle hMod = nullptr;
     PFN_cuInit cuInit = nullptr;
     PFN_cuDriverGetVersion cuDriverGetVersion = nullptr;
     PFN_cuDeviceGetCount cuDeviceGetCount = nullptr;
@@ -16375,6 +16839,11 @@ struct CudaDriverApi {
     void* fn_rij_accum_batch_f32 = nullptr;
     void* fn_rij_v_batch_f32 = nullptr;
     void* fn_zero_doubles = nullptr;
+    void* fn_adc2_y_slice = nullptr;
+    void* fn_adc2_transpose_01 = nullptr;
+    void* fn_adc2_y_slice_f32 = nullptr;
+    void* fn_adc2_transpose_01_f32 = nullptr;
+    void* fn_giao_vxc = nullptr;
     void* fn_vxc_rho = nullptr;
     void* fn_vxc_accum = nullptr;
     void* fn_vxc_eval_batch = nullptr;
@@ -16603,7 +17072,7 @@ struct CudaDriverApi {
             primaryCtx = nullptr;
         }
         if (hMod) {
-            FreeLibrary(hMod);
+            calchem_close_lib(hMod);
             hMod = nullptr;
         }
     }
@@ -16615,7 +17084,7 @@ struct CudaDriverApi {
             primaryCtx = nullptr;
         }
         if (hMod) {
-            FreeLibrary(hMod);
+            calchem_close_lib(hMod);
             hMod = nullptr;
         }
         return false;
@@ -16625,36 +17094,36 @@ struct CudaDriverApi {
         if (initialized) return true;
         if (attempted) return false;
         attempted = true;
-        hMod = LoadLibraryA("nvcuda.dll");
+        hMod = calchem_load_cuda_driver();
         if (!hMod) return false;
-        cuInit = (PFN_cuInit)GetProcAddress(hMod, "cuInit");
-        cuDriverGetVersion = (PFN_cuDriverGetVersion)GetProcAddress(hMod, "cuDriverGetVersion");
-        cuDeviceGetCount = (PFN_cuDeviceGetCount)GetProcAddress(hMod, "cuDeviceGetCount");
-        cuDeviceGet = (PFN_cuDeviceGet)GetProcAddress(hMod, "cuDeviceGet");
-        cuDevicePrimaryCtxRetain = (PFN_cuDevicePrimaryCtxRetain)GetProcAddress(hMod, "cuDevicePrimaryCtxRetain");
-        cuDevicePrimaryCtxRelease = (PFN_cuDevicePrimaryCtxRelease)GetProcAddress(hMod, "cuDevicePrimaryCtxRelease");
+        cuInit = (PFN_cuInit)calchem_get_sym(hMod, "cuInit");
+        cuDriverGetVersion = (PFN_cuDriverGetVersion)calchem_get_sym(hMod, "cuDriverGetVersion");
+        cuDeviceGetCount = (PFN_cuDeviceGetCount)calchem_get_sym(hMod, "cuDeviceGetCount");
+        cuDeviceGet = (PFN_cuDeviceGet)calchem_get_sym(hMod, "cuDeviceGet");
+        cuDevicePrimaryCtxRetain = (PFN_cuDevicePrimaryCtxRetain)calchem_get_sym(hMod, "cuDevicePrimaryCtxRetain");
+        cuDevicePrimaryCtxRelease = (PFN_cuDevicePrimaryCtxRelease)calchem_get_sym(hMod, "cuDevicePrimaryCtxRelease");
         if (!cuDevicePrimaryCtxRelease) {
-            cuDevicePrimaryCtxRelease = (PFN_cuDevicePrimaryCtxRelease)GetProcAddress(hMod, "cuDevicePrimaryCtxRelease_v2");
+            cuDevicePrimaryCtxRelease = (PFN_cuDevicePrimaryCtxRelease)calchem_get_sym(hMod, "cuDevicePrimaryCtxRelease_v2");
         }
-        cuCtxSetCurrent = (PFN_cuCtxSetCurrent)GetProcAddress(hMod, "cuCtxSetCurrent");
-        cuMemGetInfo = (PFN_cuMemGetInfo_v2)GetProcAddress(hMod, "cuMemGetInfo_v2");
-        if (!cuMemGetInfo) cuMemGetInfo = (PFN_cuMemGetInfo_v2)GetProcAddress(hMod, "cuMemGetInfo");
-        cuMemAlloc = (PFN_cuMemAlloc_v2)GetProcAddress(hMod, "cuMemAlloc_v2");
-        if (!cuMemAlloc) cuMemAlloc = (PFN_cuMemAlloc_v2)GetProcAddress(hMod, "cuMemAlloc");
-        cuMemFree = (PFN_cuMemFree_v2)GetProcAddress(hMod, "cuMemFree_v2");
-        if (!cuMemFree) cuMemFree = (PFN_cuMemFree_v2)GetProcAddress(hMod, "cuMemFree");
-        cuMemcpyHtoD = (PFN_cuMemcpyHtoD_v2)GetProcAddress(hMod, "cuMemcpyHtoD_v2");
-        if (!cuMemcpyHtoD) cuMemcpyHtoD = (PFN_cuMemcpyHtoD_v2)GetProcAddress(hMod, "cuMemcpyHtoD");
-        cuMemcpyDtoH = (PFN_cuMemcpyDtoH_v2)GetProcAddress(hMod, "cuMemcpyDtoH_v2");
-        if (!cuMemcpyDtoH) cuMemcpyDtoH = (PFN_cuMemcpyDtoH_v2)GetProcAddress(hMod, "cuMemcpyDtoH");
-        cuMemsetD8 = (PFN_cuMemsetD8_v2)GetProcAddress(hMod, "cuMemsetD8_v2");
-        if (!cuMemsetD8) cuMemsetD8 = (PFN_cuMemsetD8_v2)GetProcAddress(hMod, "cuMemsetD8");
-        cuModuleLoadData = (PFN_cuModuleLoadData)GetProcAddress(hMod, "cuModuleLoadData");
-        cuModuleUnload = (PFN_cuModuleUnload)GetProcAddress(hMod, "cuModuleUnload");
-        cuModuleGetFunction = (PFN_cuModuleGetFunction)GetProcAddress(hMod, "cuModuleGetFunction");
-        cuFuncSetAttribute = (PFN_cuFuncSetAttribute)GetProcAddress(hMod, "cuFuncSetAttribute");
-        cuLaunchKernel = (PFN_cuLaunchKernel)GetProcAddress(hMod, "cuLaunchKernel");
-        cuCtxSynchronize = (PFN_cuCtxSynchronize)GetProcAddress(hMod, "cuCtxSynchronize");
+        cuCtxSetCurrent = (PFN_cuCtxSetCurrent)calchem_get_sym(hMod, "cuCtxSetCurrent");
+        cuMemGetInfo = (PFN_cuMemGetInfo_v2)calchem_get_sym(hMod, "cuMemGetInfo_v2");
+        if (!cuMemGetInfo) cuMemGetInfo = (PFN_cuMemGetInfo_v2)calchem_get_sym(hMod, "cuMemGetInfo");
+        cuMemAlloc = (PFN_cuMemAlloc_v2)calchem_get_sym(hMod, "cuMemAlloc_v2");
+        if (!cuMemAlloc) cuMemAlloc = (PFN_cuMemAlloc_v2)calchem_get_sym(hMod, "cuMemAlloc");
+        cuMemFree = (PFN_cuMemFree_v2)calchem_get_sym(hMod, "cuMemFree_v2");
+        if (!cuMemFree) cuMemFree = (PFN_cuMemFree_v2)calchem_get_sym(hMod, "cuMemFree");
+        cuMemcpyHtoD = (PFN_cuMemcpyHtoD_v2)calchem_get_sym(hMod, "cuMemcpyHtoD_v2");
+        if (!cuMemcpyHtoD) cuMemcpyHtoD = (PFN_cuMemcpyHtoD_v2)calchem_get_sym(hMod, "cuMemcpyHtoD");
+        cuMemcpyDtoH = (PFN_cuMemcpyDtoH_v2)calchem_get_sym(hMod, "cuMemcpyDtoH_v2");
+        if (!cuMemcpyDtoH) cuMemcpyDtoH = (PFN_cuMemcpyDtoH_v2)calchem_get_sym(hMod, "cuMemcpyDtoH");
+        cuMemsetD8 = (PFN_cuMemsetD8_v2)calchem_get_sym(hMod, "cuMemsetD8_v2");
+        if (!cuMemsetD8) cuMemsetD8 = (PFN_cuMemsetD8_v2)calchem_get_sym(hMod, "cuMemsetD8");
+        cuModuleLoadData = (PFN_cuModuleLoadData)calchem_get_sym(hMod, "cuModuleLoadData");
+        cuModuleUnload = (PFN_cuModuleUnload)calchem_get_sym(hMod, "cuModuleUnload");
+        cuModuleGetFunction = (PFN_cuModuleGetFunction)calchem_get_sym(hMod, "cuModuleGetFunction");
+        cuFuncSetAttribute = (PFN_cuFuncSetAttribute)calchem_get_sym(hMod, "cuFuncSetAttribute");
+        cuLaunchKernel = (PFN_cuLaunchKernel)calchem_get_sym(hMod, "cuLaunchKernel");
+        cuCtxSynchronize = (PFN_cuCtxSynchronize)calchem_get_sym(hMod, "cuCtxSynchronize");
 
         if (!cuInit || !cuDriverGetVersion || !cuDeviceGetCount || !cuDeviceGet ||
             !cuDevicePrimaryCtxRetain || !cuDevicePrimaryCtxRelease || !cuCtxSetCurrent || !cuMemGetInfo ||
@@ -16870,6 +17339,11 @@ struct CudaDriverApi {
         cuModuleGetFunction(&fn_fxc_build_z_mgga_f32_multi, rij_mod, "fxc_build_z_mgga_from_ao_f32_multi_kernel");
         cuModuleGetFunction(&fn_vxc_accum_tau_batch_f32_multi, rij_mod, "vxc_accum_batch_tau_f32_multi_kernel");
         cuModuleGetFunction(&fn_xc_hess_part_a_f32, rij_mod, "xc_hess_part_a_f32_kernel");
+        cuModuleGetFunction(&fn_adc2_y_slice, rij_mod, "adc2_y_slice_kernel");
+        cuModuleGetFunction(&fn_adc2_transpose_01, rij_mod, "adc2_transpose_01_kernel");
+        cuModuleGetFunction(&fn_adc2_y_slice_f32, rij_mod, "adc2_y_slice_f32_kernel");
+        cuModuleGetFunction(&fn_adc2_transpose_01_f32, rij_mod, "adc2_transpose_01_f32_kernel");
+        cuModuleGetFunction(&fn_giao_vxc, rij_mod, "giao_vxc_rks_kernel");
 
         if (cuFuncSetAttribute) {
             // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES == 8
@@ -16899,7 +17373,7 @@ struct CudaDriverApi {
             size_t effective_free = free_mem + will_free_bytes;
             if (effective_free < alloc_needed || effective_free - alloc_needed < 64ULL * 1024ULL * 1024ULL) {
                 char cuda_prof_buf[8] = {};
-                if (GetEnvironmentVariableA("CALCHEM_CUDA_PROFILE", cuda_prof_buf, sizeof(cuda_prof_buf)) > 0) {
+                if (calchem_env_flag_set("CALCHEM_CUDA_PROFILE")) {
                     fprintf(stderr, "[cuda_budget_err3] need=%.1fMB free=%.1fMB tot=%.1fMB cur=%.1fMB\n",
                         (double)alloc_needed / 1048576.0, (double)free_mem / 1048576.0,
                         (double)total_mem / 1048576.0, (double)cur / 1048576.0);
@@ -17009,41 +17483,311 @@ struct CudaDriverApi {
 };
 
 static CudaDriverApi g_drv;
-#endif
 
 extern "C" {
 
 int calchem_cuda_is_available() {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     return g_drv.bind_context() ? 1 : 0;
-#else
-    int count = 0;
-    cudaError_t err = cudaGetDeviceCount(&count);
-    return (err == cudaSuccess && count > 0) ? 1 : 0;
-#endif
 }
 
 int calchem_cuda_get_memory_info(size_t* free_bytes, size_t* total_bytes) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!free_bytes || !total_bytes) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -1;
     return g_drv.cuMemGetInfo(free_bytes, total_bytes);
-#else
-    cudaError_t err = cudaMemGetInfo(free_bytes, total_bytes);
-    return (err == cudaSuccess) ? 0 : (int)err;
-#endif
 }
 
 size_t calchem_cuda_total_allocated_bytes() {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     return g_drv.total_allocated_bytes();
-#else
-    return 0;
-#endif
 }
+
+int calchem_cuda_bind_context() {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    return g_drv.bind_context() ? 0 : -1;
+}
+
+int calchem_cuda_mem_alloc(uint64_t* dev_ptr, size_t bytes) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!dev_ptr || bytes == 0) return -1;
+    if (!g_drv.bind_context()) return -3;
+    return g_drv.cuMemAlloc(dev_ptr, bytes);
+}
+
+int calchem_cuda_mem_free(uint64_t dev_ptr) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (dev_ptr == 0) return 0;
+    if (!g_drv.bind_context()) return -3;
+    return g_drv.cuMemFree(dev_ptr);
+}
+
+int calchem_cuda_memcpy_htod(uint64_t dst, const void* src, size_t bytes) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (dst == 0 || !src || bytes == 0) return -1;
+    if (!g_drv.bind_context()) return -3;
+    return g_drv.cuMemcpyHtoD(dst, src, bytes);
+}
+
+int calchem_cuda_memcpy_dtoh(void* dst, uint64_t src, size_t bytes) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!dst || src == 0 || bytes == 0) return -1;
+    if (!g_drv.bind_context()) return -3;
+    return g_drv.cuMemcpyDtoH(dst, src, bytes);
+}
+
+
+int calchem_cuda_adc2_transpose_01(
+    uint64_t d_src,
+    uint64_t d_dst,
+    int d0,
+    int d1,
+    int d2
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!d_src || !d_dst || d0 <= 0 || d1 <= 0 || d2 <= 0) return -1;
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_adc2_transpose_01) return -5;
+    const size_t total = (size_t)d0 * (size_t)d1 * (size_t)d2;
+    unsigned int threads = 256;
+    unsigned int blocks = (unsigned int)((total + threads - 1) / threads);
+    if (blocks > 65535) blocks = 65535;
+    if (blocks == 0) blocks = 1;
+    void* params[5] = { &d_src, &d_dst, &d0, &d1, &d2 };
+    int rc = g_drv.cuLaunchKernel(g_drv.fn_adc2_transpose_01, blocks, 1, 1, threads, 1, 1, 0, nullptr, params, nullptr);
+    return (rc == 0) ? 0 : -5;
+}
+
+
+int calchem_cuda_adc2_transpose_01_f32(
+    uint64_t d_src,
+    uint64_t d_dst,
+    int d0,
+    int d1,
+    int d2
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!d_src || !d_dst || d0 <= 0 || d1 <= 0 || d2 <= 0) return -1;
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_adc2_transpose_01_f32) return -5;
+    const size_t total = (size_t)d0 * (size_t)d1 * (size_t)d2;
+    unsigned int threads = 256;
+    unsigned int blocks = (unsigned int)((total + threads - 1) / threads);
+    if (blocks > 65535) blocks = 65535;
+    if (blocks == 0) blocks = 1;
+    void* params[5] = { &d_src, &d_dst, &d0, &d1, &d2 };
+    int rc = g_drv.cuLaunchKernel(g_drv.fn_adc2_transpose_01_f32, blocks, 1, 1, threads, 1, 1, 0, nullptr, params, nullptr);
+    return (rc == 0) ? 0 : -5;
+}
+
+int calchem_cuda_adc2_y_slice_f32(
+    uint64_t d_w_ij,
+    uint64_t d_w_ji,
+    uint64_t d_eps_occ,
+    uint64_t d_eps_vir,
+    int i0,
+    int j0,
+    int len_i,
+    int len_j,
+    int n_vir,
+    int is_diag_tile,
+    double omega,
+    double c_os,
+    double c_ss,
+    double os_sign,
+    uint64_t d_y_out,
+    double* h_d2_out
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!d_w_ij || !d_eps_occ || !d_eps_vir || !d_y_out || !h_d2_out) return -1;
+    if (len_i <= 0 || len_j <= 0 || n_vir <= 0) return -1;
+    if (!is_diag_tile && !d_w_ji) return -1;
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_adc2_y_slice_f32) return -5;
+
+    uint64_t d_d2 = 0;
+    if (g_drv.cuMemAlloc(&d_d2, sizeof(double)) != 0 || !d_d2) return -4;
+    if (g_drv.cuMemsetD8(d_d2, 0, sizeof(double)) != 0) {
+        g_drv.cuMemFree(d_d2);
+        return -5;
+    }
+    const size_t total = (size_t)len_i * (size_t)len_j * (size_t)n_vir * (size_t)n_vir;
+    unsigned int threads = 256;
+    unsigned int blocks = (unsigned int)((total + threads - 1) / threads);
+    if (blocks > 65535) blocks = 65535;
+    if (blocks == 0) blocks = 1;
+
+    uint64_t wji_arg = is_diag_tile ? d_w_ij : d_w_ji;
+    void* params[16] = {
+        &d_w_ij, &wji_arg, &d_eps_occ, &d_eps_vir,
+        &i0, &j0, &len_i, &len_j, &n_vir, &is_diag_tile,
+        &omega, &c_os, &c_ss, &os_sign,
+        &d_y_out, &d_d2
+    };
+    int rc = g_drv.cuLaunchKernel(g_drv.fn_adc2_y_slice_f32, blocks, 1, 1, threads, 1, 1, 0, nullptr, params, nullptr);
+    if (rc == 0) rc = g_drv.cuCtxSynchronize();
+    if (rc == 0) rc = g_drv.cuMemcpyDtoH(h_d2_out, d_d2, sizeof(double));
+    g_drv.cuMemFree(d_d2);
+    return (rc == 0) ? 0 : -5;
+}
+
+int calchem_cuda_mem_zero(uint64_t dev_ptr, size_t bytes) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (dev_ptr == 0 || bytes == 0) return 0;
+    if (!g_drv.bind_context()) return -3;
+    return g_drv.cuMemsetD8(dev_ptr, 0, bytes);
+}
+
+int calchem_cuda_adc2_y_slice(
+    uint64_t d_w_ij,
+    uint64_t d_w_ji,
+    uint64_t d_eps_occ,
+    uint64_t d_eps_vir,
+    int i0,
+    int j0,
+    int len_i,
+    int len_j,
+    int n_vir,
+    int is_diag_tile,
+    double omega,
+    double c_os,
+    double c_ss,
+    double os_sign,
+    uint64_t d_y_out,
+    double* h_d2_out
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!d_w_ij || !d_eps_occ || !d_eps_vir || !d_y_out || !h_d2_out) return -1;
+    if (len_i <= 0 || len_j <= 0 || n_vir <= 0) return -1;
+    if (!is_diag_tile && !d_w_ji) return -1;
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_adc2_y_slice) return -5;
+
+    uint64_t d_d2 = 0;
+    if (g_drv.cuMemAlloc(&d_d2, sizeof(double)) != 0 || !d_d2) return -4;
+    if (g_drv.cuMemsetD8(d_d2, 0, sizeof(double)) != 0) {
+        g_drv.cuMemFree(d_d2);
+        return -5;
+    }
+    const size_t total = (size_t)len_i * (size_t)len_j * (size_t)n_vir * (size_t)n_vir;
+    unsigned int threads = 256;
+    unsigned int blocks = (unsigned int)((total + threads - 1) / threads);
+    if (blocks > 65535) blocks = 65535;
+    if (blocks == 0) blocks = 1;
+
+    uint64_t wji_arg = is_diag_tile ? d_w_ij : d_w_ji;
+    void* params[16] = {
+        &d_w_ij, &wji_arg, &d_eps_occ, &d_eps_vir,
+        &i0, &j0, &len_i, &len_j, &n_vir, &is_diag_tile,
+        &omega, &c_os, &c_ss, &os_sign,
+        &d_y_out, &d_d2
+    };
+    int rc = g_drv.cuLaunchKernel(g_drv.fn_adc2_y_slice, blocks, 1, 1, threads, 1, 1, 0, nullptr, params, nullptr);
+    if (rc == 0) rc = g_drv.cuCtxSynchronize();
+    if (rc == 0) rc = g_drv.cuMemcpyDtoH(h_d2_out, d_d2, sizeof(double));
+    g_drv.cuMemFree(d_d2);
+    return (rc == 0) ? 0 : -5;
+}
+
+int calchem_cuda_giao_vxc_rks(
+    const AoShellGpu* h_shells,
+    int n_shells,
+    const AoPrimGpu* h_prims,
+    int n_prims,
+    const AoCompGpu* h_comps,
+    int n_comps,
+    const double* h_ao_centers,
+    const double* h_pt_coords,
+    const double* h_pt_weights,
+    int n_pts,
+    const double* h_p_tot,
+    int n_ao,
+    int func_id,
+    double* h_vxc_out,
+    size_t memory_limit_bytes
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!h_shells || !h_prims || !h_comps || !h_ao_centers || !h_pt_coords || !h_pt_weights || !h_p_tot || !h_vxc_out) return -1;
+    if (n_shells <= 0 || n_prims <= 0 || n_comps <= 0 || n_pts <= 0 || n_ao <= 0 || func_id < 0 || func_id > 8) return -1;
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_giao_vxc) return -5;
+
+    size_t sh_b = 0, pr_b = 0, cp_b = 0, ct_b = 0, pc_b = 0, pw_b = 0, nn = 0, p_b = 0, vo_b = 0;
+    auto mul_chk = [](size_t a, size_t b, size_t* out) -> bool {
+        if (a != 0 && b > SIZE_MAX / a) return false;
+        *out = a * b;
+        return true;
+    };
+    if (!mul_chk((size_t)n_shells, sizeof(AoShellGpu), &sh_b)
+        || !mul_chk((size_t)n_prims, sizeof(AoPrimGpu), &pr_b)
+        || !mul_chk((size_t)n_comps, sizeof(AoCompGpu), &cp_b)
+        || !mul_chk((size_t)n_ao * 3, sizeof(double), &ct_b)
+        || !mul_chk((size_t)n_pts * 3, sizeof(double), &pc_b)
+        || !mul_chk((size_t)n_pts, sizeof(double), &pw_b)
+        || !mul_chk((size_t)n_ao, (size_t)n_ao, &nn)
+        || !mul_chk(nn, sizeof(double), &p_b)
+        || !mul_chk(nn, 3 * sizeof(double), &vo_b)) {
+        return -2;
+    }
+    size_t tot = sh_b + pr_b + cp_b + ct_b + pc_b + pw_b + p_b + vo_b + sizeof(int);
+    int berr = 0;
+    if (!g_drv.check_budget_and_free(tot, memory_limit_bytes, &berr)) return berr;
+
+    struct GiaoVxcWs {
+        uint64_t d_sh = 0, d_pr = 0, d_cp = 0, d_ct = 0, d_pc = 0, d_pw = 0, d_p = 0, d_vo = 0, d_ovf = 0;
+        ~GiaoVxcWs() {
+            if (g_drv.cuMemFree) {
+                if (d_sh) g_drv.cuMemFree(d_sh);
+                if (d_pr) g_drv.cuMemFree(d_pr);
+                if (d_cp) g_drv.cuMemFree(d_cp);
+                if (d_ct) g_drv.cuMemFree(d_ct);
+                if (d_pc) g_drv.cuMemFree(d_pc);
+                if (d_pw) g_drv.cuMemFree(d_pw);
+                if (d_p) g_drv.cuMemFree(d_p);
+                if (d_vo) g_drv.cuMemFree(d_vo);
+                if (d_ovf) g_drv.cuMemFree(d_ovf);
+            }
+        }
+    } ws;
+
+    if (g_drv.cuMemAlloc(&ws.d_sh, sh_b) != 0
+        || g_drv.cuMemAlloc(&ws.d_pr, pr_b) != 0
+        || g_drv.cuMemAlloc(&ws.d_cp, cp_b) != 0
+        || g_drv.cuMemAlloc(&ws.d_ct, ct_b) != 0
+        || g_drv.cuMemAlloc(&ws.d_pc, pc_b) != 0
+        || g_drv.cuMemAlloc(&ws.d_pw, pw_b) != 0
+        || g_drv.cuMemAlloc(&ws.d_p, p_b) != 0
+        || g_drv.cuMemAlloc(&ws.d_vo, vo_b) != 0
+        || g_drv.cuMemAlloc(&ws.d_ovf, sizeof(int)) != 0) {
+        return -4;
+    }
+    if (g_drv.cuMemcpyHtoD(ws.d_sh, h_shells, sh_b) != 0
+        || g_drv.cuMemcpyHtoD(ws.d_pr, h_prims, pr_b) != 0
+        || g_drv.cuMemcpyHtoD(ws.d_cp, h_comps, cp_b) != 0
+        || g_drv.cuMemcpyHtoD(ws.d_ct, h_ao_centers, ct_b) != 0
+        || g_drv.cuMemcpyHtoD(ws.d_pc, h_pt_coords, pc_b) != 0
+        || g_drv.cuMemcpyHtoD(ws.d_pw, h_pt_weights, pw_b) != 0
+        || g_drv.cuMemcpyHtoD(ws.d_p, h_p_tot, p_b) != 0
+        || g_drv.cuMemsetD8(ws.d_vo, 0, vo_b) != 0
+        || g_drv.cuMemsetD8(ws.d_ovf, 0, sizeof(int)) != 0) {
+        return -5;
+    }
+
+    unsigned int blocks = (unsigned int)((n_pts < 2048) ? n_pts : 2048);
+    void* params[13] = {
+        &ws.d_sh, &ws.d_pr, &ws.d_cp, &ws.d_ct, &ws.d_pc, &ws.d_pw, &ws.d_p,
+        &n_shells, &n_ao, &n_pts, &func_id, &ws.d_vo, &ws.d_ovf
+    };
+    int rc = g_drv.cuLaunchKernel(g_drv.fn_giao_vxc, blocks, 1, 1, 128, 1, 1, 0, nullptr, params, nullptr);
+    if (rc == 0) rc = g_drv.cuCtxSynchronize();
+    if (rc != 0) return -5;
+    int ovf = 0;
+    if (g_drv.cuMemcpyDtoH(&ovf, ws.d_ovf, sizeof(int)) != 0 || ovf != 0) return -6;
+    if (g_drv.cuMemcpyDtoH(h_vxc_out, ws.d_vo, vo_b) != 0) return -5;
+    return 0;
+}
+
+
 
 static bool safe_mul_sz(size_t a, size_t b, size_t* out) {
     if (a != 0 && b > SIZE_MAX / a) return false;
@@ -17082,18 +17826,15 @@ int calchem_cuda_rij_contract_coulomb_tagged(
         return -1;
     }
     bool existing_f32 = false;
-#ifdef _WIN32
     if (tensor_id != 0) {
         auto it_chk = g_drv.rij_tensors.find(tensor_id);
         if (it_chk != g_drv.rij_tensors.end() && it_chk->second.is_f32) existing_f32 = true;
     }
-#endif
     if (!existing_f32) {
         int budget_rc = check_rij_budget(n_p, n_ao_sq, memory_limit_bytes);
         if (budget_rc != 0) return budget_rc;
     }
 
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels()) return -5;
     struct TransientRijGuard {
@@ -17140,9 +17881,6 @@ int calchem_cuda_rij_contract_coulomb_tagged(
         return -5;
     }
     return (g_drv.cuMemcpyDtoH(h_j, g_drv.scratch_ao_ptr, j_bytes) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_contract_v_tagged(
@@ -17159,18 +17897,15 @@ int calchem_cuda_rij_contract_v_tagged(
         return -1;
     }
     bool existing_f32 = false;
-#ifdef _WIN32
     if (tensor_id != 0) {
         auto it_chk = g_drv.rij_tensors.find(tensor_id);
         if (it_chk != g_drv.rij_tensors.end() && it_chk->second.is_f32) existing_f32 = true;
     }
-#endif
     if (!existing_f32) {
         int budget_rc = check_rij_budget(n_p, n_ao_sq, memory_limit_bytes);
         if (budget_rc != 0) return budget_rc;
     }
 
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels()) return -5;
     struct TransientRijGuard {
@@ -17217,9 +17952,6 @@ int calchem_cuda_rij_contract_v_tagged(
         return -5;
     }
     return (g_drv.cuMemcpyDtoH(h_v, g_drv.scratch_p_ptr, v_bytes) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_contract_coulomb(const double* b, const double* x, double* j,
@@ -17247,17 +17979,14 @@ int calchem_cuda_rij_contract_v_batch_tagged(
         return -1;
     }
     bool existing_f32 = false;
-#ifdef _WIN32
     if (tensor_id != 0) {
         auto it_chk = g_drv.rij_tensors.find(tensor_id);
         if (it_chk != g_drv.rij_tensors.end() && it_chk->second.is_f32) existing_f32 = true;
     }
-#endif
     if (!existing_f32) {
         int budget_rc = check_rij_budget(n_p, n_ao_sq, memory_limit_bytes);
         if (budget_rc != 0) return budget_rc;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_rij_v_batch) return -5;
     int prep = g_drv.ensure_b_and_scratch(h_b_block, n_p, n_ao_sq, memory_limit_bytes, tensor_id);
@@ -17295,9 +18024,6 @@ int calchem_cuda_rij_contract_v_batch_tagged(
     }
     if (g_drv.cuCtxSynchronize() != 0) return -5;
     return (g_drv.cuMemcpyDtoH(h_v_batch, bg.d_out, v_tot_b) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_contract_coulomb_batch_tagged(
@@ -17315,17 +18041,14 @@ int calchem_cuda_rij_contract_coulomb_batch_tagged(
         return -1;
     }
     bool existing_f32 = false;
-#ifdef _WIN32
     if (tensor_id != 0) {
         auto it_chk = g_drv.rij_tensors.find(tensor_id);
         if (it_chk != g_drv.rij_tensors.end() && it_chk->second.is_f32) existing_f32 = true;
     }
-#endif
     if (!existing_f32) {
         int budget_rc = check_rij_budget(n_p, n_ao_sq, memory_limit_bytes);
         if (budget_rc != 0) return budget_rc;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_rij_accum_batch) return -5;
     int prep = g_drv.ensure_b_and_scratch(h_b_block, n_p, n_ao_sq, memory_limit_bytes, tensor_id);
@@ -17365,9 +18088,6 @@ int calchem_cuda_rij_contract_coulomb_batch_tagged(
     }
     if (g_drv.cuCtxSynchronize() != 0) return -5;
     return (g_drv.cuMemcpyDtoH(h_j_batch, bg.d_out, j_tot_b) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 static int aux_n_funcs_host(int lp) {
@@ -17426,7 +18146,6 @@ int calchem_cuda_build_eri3c_packed(
         return -2;
     }
 
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_eri3c) return -5;
 
@@ -17539,14 +18258,10 @@ int calchem_cuda_build_eri3c_packed(
     entry.n_ao_sq = width;
     entry.is_f32 = use_f32;
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_release(uint64_t tensor_id) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     auto it = g_drv.rij_tensors.find(tensor_id);
     if (it != g_drv.rij_tensors.end()) {
         it->second.free_all(g_drv.cuMemFree);
@@ -17554,13 +18269,8 @@ int calchem_cuda_rij_release(uint64_t tensor_id) {
     }
     g_drv.release_rij_scratch_if_idle();
     return 0;
-#else
-    (void)tensor_id;
-    return 0;
-#endif
 }
 
-#ifdef _WIN32
 static bool validate_rij_stream_chunk_host(
     const RijStreamEntry& entry,
     int shell_start,
@@ -17586,7 +18296,6 @@ static bool validate_rij_stream_chunk_host(
     }
     return (max_end - (size_t)ao_start == (size_t)chunk_n_aux) && (sum_np == (size_t)chunk_n_aux);
 }
-#endif
 
 int calchem_cuda_rij_stream_upload(
     const AuxShellGpu* h_aux_shells,
@@ -17616,7 +18325,6 @@ int calchem_cuda_rij_stream_upload(
             return -1;
         }
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_eri3c || !g_drv.fn_zero_doubles) return -5;
     if (g_drv.rij_streams.find(stream_id) != g_drv.rij_streams.end()) {
@@ -17697,15 +18405,11 @@ int calchem_cuda_rij_stream_upload(
     entry.aux_shells.assign(h_aux_shells, h_aux_shells + n_aux_shells);
     g_drv.rij_streams.emplace(stream_id, std::move(entry));
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_stream_pass1_begin(uint64_t stream_id, const double* h_p_packed, int width) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_p_packed || stream_id == 0 || width <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.rij_streams.find(stream_id);
     if (it == g_drv.rij_streams.end() || it->second.width != width) return -2;
@@ -17725,9 +18429,6 @@ int calchem_cuda_rij_stream_pass1_begin(uint64_t stream_id, const double* h_p_pa
     }
     entry.p_uploaded = true;
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_stream_pass1_v(
@@ -17745,7 +18446,6 @@ int calchem_cuda_rij_stream_pass1_v(
         || ao_start < 0 || chunk_n_aux <= 0) {
         return -1;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.rij_streams.find(stream_id);
     if (it == g_drv.rij_streams.end() || it->second.width != width
@@ -17829,15 +18529,11 @@ int calchem_cuda_rij_stream_pass1_v(
         }
     }
     return (g_drv.cuMemcpyDtoH(h_v_out, entry.d_v, (size_t)chunk_n_aux * sizeof(double)) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_stream_pass2_begin(uint64_t stream_id, int width) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (stream_id == 0 || width <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.rij_streams.find(stream_id);
     if (it == g_drv.rij_streams.end() || it->second.width != width) return -2;
@@ -17848,9 +18544,6 @@ int calchem_cuda_rij_stream_pass2_begin(uint64_t stream_id, int width) {
     unsigned int grid = (unsigned int)((len + block - 1) / block);
     void* params[2] = { &entry.d_j, &len };
     return (g_drv.cuLaunchKernel(g_drv.fn_zero_doubles, grid, 1, 1, block, 1, 1, 0, nullptr, params, nullptr) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_stream_pass2_accum(
@@ -17865,7 +18558,6 @@ int calchem_cuda_rij_stream_pass2_accum(
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_x_chunk || stream_id == 0 || width <= 0 || shell_start < 0 || chunk_n_shells <= 0
         || ao_start < 0 || chunk_n_aux <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.rij_streams.find(stream_id);
     if (it == g_drv.rij_streams.end() || it->second.width != width
@@ -17922,28 +18614,20 @@ int calchem_cuda_rij_stream_pass2_accum(
         }
     }
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_stream_pass2_finish(uint64_t stream_id, double* h_j_packed, int width) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_j_packed || stream_id == 0 || width <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.rij_streams.find(stream_id);
     if (it == g_drv.rij_streams.end() || it->second.width != width) return -2;
     if (g_drv.cuCtxSynchronize() != 0) return -5;
     return (g_drv.cuMemcpyDtoH(h_j_packed, it->second.d_j, (size_t)width * sizeof(double)) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_stream_release(uint64_t stream_id) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     if (stream_id != 0) {
         auto it = g_drv.rij_streams.find(stream_id);
         if (it != g_drv.rij_streams.end()) {
@@ -17952,10 +18636,6 @@ int calchem_cuda_rij_stream_release(uint64_t stream_id) {
         }
     }
     return 0;
-#else
-    (void)stream_id;
-    return 0;
-#endif
 }
 
 int calchem_cuda_vxc_upload_grid(
@@ -17981,7 +18661,6 @@ int calchem_cuda_vxc_upload_grid(
         || n_cand_offsets <= 1 || n_cand_shells <= 0 || n_ao <= 0 || grid_id == 0) {
         return -1;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_vxc_rho || !g_drv.fn_vxc_accum || !g_drv.fn_zero_doubles) {
         return -5;
@@ -18108,13 +18787,9 @@ int calchem_cuda_vxc_upload_grid(
     entry.use_batch_accum = batch_ok;
     g_drv.vxc_grids.emplace(grid_id, std::move(entry));
     return 0;
-#else
-    return -5;
-#endif
 }
 
 static int ensure_vxc_tau_buffers(VxcGridEntry& entry) {
-#ifdef _WIN32
     if (entry.d_tau && entry.d_wv_tau) return 0;
     size_t one_b = 0, both_b = 0;
     if (!safe_mul_sz((size_t)entry.n_pts, sizeof(double), &one_b)
@@ -18133,10 +18808,6 @@ static int ensure_vxc_tau_buffers(VxcGridEntry& entry) {
     }
     entry.tau_bytes = both_b;
     return 0;
-#else
-    (void)entry;
-    return -5;
-#endif
 }
 
 static int vxc_eval_rho_impl(
@@ -18149,7 +18820,6 @@ static int vxc_eval_rho_impl(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_p_mat || !h_rho_grad_out || n_pts <= 0 || n_ao <= 0 || grid_id == 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.vxc_grids.find(grid_id);
     if (it == g_drv.vxc_grids.end() || it->second.n_pts != n_pts || it->second.n_ao != n_ao) return -2;
@@ -18370,10 +19040,6 @@ static int vxc_eval_rho_impl(
     if (g_drv.cuMemcpyDtoH(h_rho_grad_out, entry.d_rg, rg_b) != 0) return -5;
     if (want_tau && g_drv.cuMemcpyDtoH(h_tau_out, entry.d_tau, tau_b) != 0) return -5;
     return 0;
-#else
-    (void)h_tau_out;
-    return -5;
-#endif
 }
 
 int calchem_cuda_vxc_eval_rho(
@@ -18408,7 +19074,6 @@ static int vxc_accum_impl(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_wv_in || !h_vxc_out || n_pts <= 0 || n_ao <= 0 || grid_id == 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.vxc_grids.find(grid_id);
     if (it == g_drv.vxc_grids.end() || it->second.n_pts != n_pts || it->second.n_ao != n_ao) return -2;
@@ -18620,10 +19285,6 @@ static int vxc_accum_impl(
         if (g_drv.cuMemcpyDtoH(&ovf, entry.d_ovf, sizeof(int)) != 0 || ovf != 0) return -6;
     }
     return (g_drv.cuMemcpyDtoH(h_vxc_out, entry.d_v, mat_b) == 0) ? 0 : -5;
-#else
-    (void)h_wv_tau_in;
-    return -5;
-#endif
 }
 
 int calchem_cuda_vxc_accum(
@@ -18657,7 +19318,6 @@ static int vxc_upload_fxc_impl(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (grid_id == 0 || !h_fxc_singlet || !h_fxc_triplet || n_pts <= 0 || (stride != 7 && stride != 10)) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.vxc_grids.find(grid_id);
     if (it == g_drv.vxc_grids.end() || it->second.n_pts != n_pts) return -2;
@@ -18692,9 +19352,6 @@ static int vxc_upload_fxc_impl(
     }
     entry.fxc_bytes = tot_b;
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_vxc_upload_fxc(
@@ -18715,7 +19372,7 @@ int calchem_cuda_vxc_upload_fxc_mgga(
     return vxc_upload_fxc_impl(grid_id, h_fxc_singlet, h_fxc_triplet, n_pts, 10);
 }
 
-int calchem_cuda_fxc_contract_batch(
+static int calchem_cuda_fxc_contract_batch_impl(
     uint64_t grid_id,
     int n_vecs,
     const double* h_d_sym_packed,
@@ -18723,11 +19380,11 @@ int calchem_cuda_fxc_contract_batch(
     int is_gga,
     double* h_v_out_packed,
     int n_pts,
-    int n_ao
+    int n_ao,
+    int force_fp64
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (grid_id == 0 || n_vecs <= 0 || !h_d_sym_packed || !h_v_out_packed || n_pts <= 0 || n_ao <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.vxc_grids.find(grid_id);
     if (it == g_drv.vxc_grids.end() || it->second.n_pts != n_pts || it->second.n_ao != n_ao) return -2;
@@ -18740,7 +19397,7 @@ int calchem_cuda_fxc_contract_batch(
     }
 
     char fxc_fp64_buf[8] = {};
-    const bool use_fp64 = (GetEnvironmentVariableA("CALCHEM_FXC_FP64", fxc_fp64_buf, sizeof(fxc_fp64_buf)) > 0);
+    const bool use_fp64 = (force_fp64 != 0) || (calchem_env_flag_set("CALCHEM_FXC_FP64"));
     const size_t elem_sz = use_fp64 ? sizeof(double) : sizeof(float);
     if (use_fp64) {
         if (!g_drv.fn_vxc_eval_rho_batch
@@ -18782,7 +19439,7 @@ int calchem_cuda_fxc_contract_batch(
     size_t ws_cap = avail - (all_mat_b_in + all_mat_b_out);
     if (ws_cap > 384ULL * 1024ULL * 1024ULL) ws_cap = 384ULL * 1024ULL * 1024ULL;
     char cuda_prof_buf[8] = {};
-    const bool cuda_prof = (GetEnvironmentVariableA("CALCHEM_CUDA_PROFILE", cuda_prof_buf, sizeof(cuda_prof_buf)) > 0);
+    const bool cuda_prof = (calchem_env_flag_set("CALCHEM_CUDA_PROFILE"));
     auto t_fxc0 = std::chrono::steady_clock::now();
 
     int n_batches = (int)entry.batch_ao_counts.size();
@@ -18898,7 +19555,7 @@ int calchem_cuda_fxc_contract_batch(
     }
     if (!plan_ok) {
         char prof_buf[8] = {};
-        if (cuda_prof || GetEnvironmentVariableA("CALCHEM_PROFILE", prof_buf, sizeof(prof_buf)) > 0) {
+        if (cuda_prof || calchem_env_flag_set("CALCHEM_PROFILE")) {
             fprintf(stderr,
                 "[cuda_fxc_budget_err] err=%d cur=%.1fMB lim=%.1fMB free=%.1fMB in=%.1fMB out=%.1fMB last_pb=%.1fMB vecs=%d pts=%d\n",
                 budget_err,
@@ -19202,10 +19859,34 @@ int calchem_cuda_fxc_contract_batch(
             n_vecs, bv_cap, chunks.size(), n_pts, max_ta, max_tr, ms, ms_alloc, ms_eval, ms_crho, ms_bz, ms_acc);
     }
     return (g_drv.cuMemcpyDtoH(h_v_out_packed, ws.d_v_all, all_mat_b_out) == 0) ? 0 : -5;
-#else
-    (void)triplet; (void)is_gga;
-    return -5;
-#endif
+}
+
+int calchem_cuda_fxc_contract_batch(
+    uint64_t grid_id,
+    int n_vecs,
+    const double* h_d_sym_packed,
+    int triplet,
+    int is_gga,
+    double* h_v_out_packed,
+    int n_pts,
+    int n_ao
+) {
+    return calchem_cuda_fxc_contract_batch_impl(
+        grid_id, n_vecs, h_d_sym_packed, triplet, is_gga, h_v_out_packed, n_pts, n_ao, 0);
+}
+
+int calchem_cuda_fxc_contract_batch_fp64(
+    uint64_t grid_id,
+    int n_vecs,
+    const double* h_d_sym_packed,
+    int triplet,
+    int is_gga,
+    double* h_v_out_packed,
+    int n_pts,
+    int n_ao
+) {
+    return calchem_cuda_fxc_contract_batch_impl(
+        grid_id, n_vecs, h_d_sym_packed, triplet, is_gga, h_v_out_packed, n_pts, n_ao, 1);
 }
 
 int calchem_cuda_xc_hess_part_a_f32(
@@ -19242,7 +19923,6 @@ int calchem_cuda_xc_hess_part_a_f32(
         || (has_tau && !h_cw_tau) || n_cw_elems == 0 || !h_v_skel_out || coord_start < 0 || batch_dim <= 0 || n_ao <= 0) {
         return -1;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_xc_hess_part_a_f32 || !g_drv.fn_zero_floats) return -5;
 
@@ -19332,10 +20012,6 @@ int calchem_cuda_xc_hess_part_a_f32(
     }
     if (g_drv.cuCtxSynchronize() != 0) return -5;
     return (g_drv.cuMemcpyDtoH(h_v_skel_out, ws.d_out, out_b) == 0) ? 0 : -5;
-#else
-    (void)has_tau; (void)memory_limit_bytes;
-    return -5;
-#endif
 }
 
 int calchem_cuda_vxc_upload_weights(
@@ -19345,7 +20021,6 @@ int calchem_cuda_vxc_upload_weights(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (grid_id == 0 || !h_weights || n_pts <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.vxc_grids.find(grid_id);
     if (it == g_drv.vxc_grids.end() || it->second.n_pts != n_pts) return -2;
@@ -19375,9 +20050,6 @@ int calchem_cuda_vxc_upload_weights(
     }
     entry.weights_bytes = tot_b;
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_vxc_eval_rks(
@@ -19393,11 +20065,10 @@ int calchem_cuda_vxc_eval_rks(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (grid_id == 0 || !h_p_mat || !h_vxc_out || !h_exc_out || n_pts <= 0 || n_ao <= 0 || func_id < 0 || func_id > 12) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     const bool is_mgga = (func_id >= 9 && func_id <= 12);
     char vxc_fp64_buf[8] = {};
-    const bool env_fp64 = (GetEnvironmentVariableA("CALCHEM_VXC_FP64", vxc_fp64_buf, sizeof(vxc_fp64_buf)) > 0);
+    const bool env_fp64 = (calchem_env_flag_set("CALCHEM_VXC_FP64"));
     const bool use_fp64 = (use_fp64_req != 0) || env_fp64;
     const size_t elem_sz = use_fp64 ? sizeof(double) : sizeof(float);
     if (use_fp64) {
@@ -19689,15 +20360,10 @@ int calchem_cuda_vxc_eval_rks(
         return -5;
     }
     return 0;
-#else
-    (void)func_id; (void)is_gga; (void)use_fp64_req;
-    return -5;
-#endif
 }
 
 int calchem_cuda_vxc_release(uint64_t grid_id) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     if (grid_id != 0) {
         auto it = g_drv.vxc_grids.find(grid_id);
         if (it != g_drv.vxc_grids.end()) {
@@ -19706,10 +20372,6 @@ int calchem_cuda_vxc_release(uint64_t grid_id) {
         }
     }
     return 0;
-#else
-    (void)grid_id;
-    return 0;
-#endif
 }
 
 size_t calchem_cuda_direct_recommended_cache_bytes(
@@ -19717,7 +20379,6 @@ size_t calchem_cuda_direct_recommended_cache_bytes(
     size_t max_cache_cap
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     if (!g_drv.bind_context()) return 0;
     size_t free_mem = 0, total_mem = 0;
     if (g_drv.cuMemGetInfo(&free_mem, &total_mem) != 0) return 0;
@@ -19730,23 +20391,13 @@ size_t calchem_cuda_direct_recommended_cache_bytes(
     if (lim_avail < best) best = lim_avail;
     if (free_avail < best) best = free_avail;
     return best;
-#else
-    (void)memory_limit_bytes;
-    (void)max_cache_cap;
-    return 0;
-#endif
 }
 
 size_t calchem_cuda_direct_td_scratch_bytes(uint64_t direct_id) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     auto it = g_drv.direct_contexts.find(direct_id);
     if (it == g_drv.direct_contexts.end()) return 0;
     return it->second.td_scratch_bytes();
-#else
-    (void)direct_id;
-    return 0;
-#endif
 }
 
 int calchem_cuda_direct_upload(
@@ -19771,7 +20422,6 @@ int calchem_cuda_direct_upload(
         || n_ao <= 0 || direct_id == 0) {
         return -1;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_direct_filter || !g_drv.fn_direct_cached
         || !g_drv.fn_direct_ssss_64 || !g_drv.fn_direct_ssss_32
@@ -19893,9 +20543,6 @@ int calchem_cuda_direct_upload(
     ctx.wl_stride = wl_stride;
     g_drv.direct_contexts.emplace(direct_id, ctx);
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_direct_contract(
@@ -19920,7 +20567,6 @@ int calchem_cuda_direct_contract(
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (direct_id == 0 || !h_p_a || !h_ends || !h_out_a || active_pairs <= 0) return -1;
     if ((mode == 2 || mode == 3) && (!h_p_b || !h_out_b)) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.direct_contexts.find(direct_id);
     if (it == g_drv.direct_contexts.end() || active_pairs > it->second.n_pairs) return -2;
@@ -20133,9 +20779,6 @@ int calchem_cuda_direct_contract(
         out_stats->fp32_quartets = (uint64_t)raw_stats[5];
     }
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_direct_contract_tddft_batch(
@@ -20177,7 +20820,6 @@ int calchem_cuda_direct_contract_tddft_batch(
     if (eff_do_ks && (!h_dk_env || !h_out_ks_packed)) return -1;
     if (eff_do_ka && (!h_dk_env || !h_out_ka_packed)) return -1;
 
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.direct_contexts.find(direct_id);
     if (it == g_drv.direct_contexts.end() || active_pairs > it->second.n_pairs) return -2;
@@ -20467,14 +21109,10 @@ int calchem_cuda_direct_contract_tddft_batch(
         out_stats->fp32_quartets = (uint64_t)raw_stats[5];
     }
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_direct_release(uint64_t direct_id) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     if (direct_id != 0) {
         auto it = g_drv.direct_contexts.find(direct_id);
         if (it != g_drv.direct_contexts.end()) {
@@ -20488,10 +21126,6 @@ int calchem_cuda_direct_release(uint64_t direct_id) {
         }
     }
     return 0;
-#else
-    (void)direct_id;
-    return 0;
-#endif
 }
 
 static int vxc_grad_force_impl(
@@ -20512,7 +21146,6 @@ static int vxc_grad_force_impl(
         || n_pts <= 0 || n_ao <= 0 || n_atoms <= 0) {
         return -1;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     void* fn_force = is_mgga ? g_drv.fn_vxc_grad_force_mgga : g_drv.fn_vxc_grad_force;
     if (!g_drv.ensure_kernels() || !fn_force || !g_drv.fn_zero_doubles) return -5;
@@ -20582,10 +21215,6 @@ static int vxc_grad_force_impl(
         return -5;
     }
     return (g_drv.cuMemcpyDtoH(h_grad_out, g.d_grad, grad_b) == 0) ? 0 : -5;
-#else
-    (void)is_mgga;
-    return -5;
-#endif
 }
 
 int calchem_cuda_vxc_grad_force(
@@ -20645,7 +21274,6 @@ int calchem_cuda_rij_grad_v(
         || n_aux <= 0 || n_ao <= 0) {
         return -1;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_rij_grad_v || !g_drv.fn_zero_doubles) return -5;
 
@@ -20723,9 +21351,6 @@ int calchem_cuda_rij_grad_v(
         return -5;
     }
     return (g_drv.cuMemcpyDtoH(h_v_out, g.d_v, v_b) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_rij_grad_3c(
@@ -20751,7 +21376,6 @@ int calchem_cuda_rij_grad_3c(
         || n_aux <= 0 || n_ao <= 0 || n_atoms <= 0) {
         return -1;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_rij_grad_3c || !g_drv.fn_zero_doubles) return -5;
 
@@ -20835,9 +21459,6 @@ int calchem_cuda_rij_grad_3c(
         return -5;
     }
     return (g_drv.cuMemcpyDtoH(h_grad_out, g.d_grad, grad_b) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_grad4c_contract(
@@ -20873,7 +21494,6 @@ int calchem_cuda_grad4c_contract(
     for (int pi = 0; pi < n_pairs; ++pi) {
         if (h_ends[pi] < 0 || h_ends[pi] > n_pairs) return -1;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_grad4c_filter || !g_drv.fn_grad4c_ssss
         || !g_drv.fn_grad4c_sp || !g_drv.fn_grad4c_sp_f32
@@ -21073,7 +21693,8 @@ int calchem_cuda_grad4c_contract(
             }
 
             double grad_fp32_cut = (thresh > 0.0) ? fmin(thresh * 1e9, 2e-3) : 0.0;
-            if (const char* env_g32 = std::getenv("CALCHEM_GRAD4C_FP32_THRESH")) {
+            char env_g32[64];
+            if (calchem_env_get("CALCHEM_GRAD4C_FP32_THRESH", env_g32, sizeof(env_g32))) {
                 char* endp = nullptr;
                 double v = std::strtod(env_g32, &endp);
                 if (endp != env_g32 && std::isfinite(v) && v >= 0.0) {
@@ -21184,9 +21805,6 @@ int calchem_cuda_grad4c_contract(
     }
 
     return (g_drv.cuMemcpyDtoH(h_grad_out, g.d_grad, grad_b) == 0) ? 0 : -5;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_cosx_upload(
@@ -21219,7 +21837,6 @@ int calchem_cuda_cosx_upload(
         else if (bkt == 1) n_d++;
         else n_f++;
     }
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.ensure_kernels() || !g_drv.fn_cosx_contract_sp || !g_drv.fn_cosx_contract_d || !g_drv.fn_cosx_contract_f
         || !g_drv.fn_cosx_contract_sp_pair || !g_drv.fn_cosx_contract_d_pair || !g_drv.fn_zero_doubles) return -5;
@@ -21275,10 +21892,6 @@ int calchem_cuda_cosx_upload(
     free(h_hcoeff_f32);
     g_drv.cosx_contexts.emplace(cosx_id, entry);
     return 0;
-#else
-    (void)memory_limit_bytes;
-    return -5;
-#endif
 }
 
 int calchem_cuda_cosx_contract_rsh(
@@ -21298,7 +21911,6 @@ int calchem_cuda_cosx_contract_rsh(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_coords || !h_f_in || !h_ao_max || !h_g_out || n_pts <= 0 || n_ao <= 0 || (n_spin != 1 && n_spin != 2) || cosx_id == 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.fn_cosx_contract_sp || !g_drv.fn_cosx_contract_d || !g_drv.fn_cosx_contract_f
         || !g_drv.fn_cosx_contract_sp_pair || !g_drv.fn_cosx_contract_d_pair || !g_drv.fn_zero_doubles) return -5;
@@ -21414,10 +22026,6 @@ int calchem_cuda_cosx_contract_rsh(
         return -5;
     }
     return (g_drv.cuMemcpyDtoH(h_g_out, entry.d_g, fg_b) == 0) ? 0 : -5;
-#else
-    (void)omega; (void)has_omega; (void)thresh;
-    return -5;
-#endif
 }
 
 int calchem_cuda_cosx_contract(
@@ -21458,7 +22066,6 @@ static int cosx_contract_batch_impl(
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_coords || (!h_f_in_f64 && !h_f_in_f32) || !h_ao_max || (!h_g_out_f64 && !h_g_out_f32)
         || n_pts <= 0 || n_ao <= 0 || n_vecs <= 0 || cosx_id == 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.fn_cosx_contract_batch_sp || !g_drv.fn_cosx_contract_batch_d
         || !g_drv.fn_cosx_contract_f || !g_drv.fn_zero_doubles) return -5;
@@ -21713,11 +22320,6 @@ static int cosx_contract_batch_impl(
         for (size_t i = 0; i < fg_len; ++i) h_g_out_f32[i] = (float)tmp_out[i];
         return 0;
     }
-#else
-    (void)omega; (void)has_omega; (void)thresh;
-    (void)h_f_in_f64; (void)h_f_in_f32; (void)h_g_out_f64; (void)h_g_out_f32;
-    return -5;
-#endif
 }
 
 int calchem_cuda_cosx_contract_batch(
@@ -21767,7 +22369,6 @@ int calchem_cuda_cosx_upload_grid_x(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (cosx_id == 0 || !h_coords || !h_x_f32 || total_pts <= 0 || n_ao <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.cosx_contexts.find(cosx_id);
     if (it == g_drv.cosx_contexts.end() || it->second.n_ao != n_ao) return -2;
@@ -21848,9 +22449,6 @@ int calchem_cuda_cosx_upload_grid_x(
     entry.total_grid_pts = total_pts;
     entry.grid_bytes = total_b;
     return 0;
-#else
-    return -5;
-#endif
 }
 
 extern "C" int calchem_cuda_cosx_upload_grid_x_lo(
@@ -21861,7 +22459,6 @@ extern "C" int calchem_cuda_cosx_upload_grid_x_lo(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (cosx_id == 0 || !h_x_lo_f32 || total_pts <= 0 || n_ao <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_drv.cosx_contexts.find(cosx_id);
     if (it == g_drv.cosx_contexts.end() || it->second.n_ao != n_ao || it->second.total_grid_pts != total_pts) return -2;
@@ -21896,9 +22493,6 @@ extern "C" int calchem_cuda_cosx_upload_grid_x_lo(
     }
     entry.grid_bytes += x_b;
     return 0;
-#else
-    return -5;
-#endif
 }
 
 int calchem_cuda_cosx_build_k_batch_rsh(
@@ -21915,7 +22509,6 @@ int calchem_cuda_cosx_build_k_batch_rsh(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (cosx_id == 0 || !h_m_eff_packed || !h_khat_packed || n_ao <= 0 || n_vecs <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.fn_cosx_gemm_f_f32 || !g_drv.fn_cosx_ao_max || !g_drv.fn_cosx_gemm_khat_f32
         || !g_drv.fn_cosx_contract_sp || !g_drv.fn_cosx_contract_d || !g_drv.fn_cosx_contract_f
@@ -22014,7 +22607,7 @@ int calchem_cuda_cosx_build_k_batch_rsh(
         return -5;
     }
 
-    static int prof_cosx = (std::getenv("CALCHEM_PROFILE") != nullptr) ? 1 : 0;
+    static int prof_cosx = calchem_env_flag_set("CALCHEM_PROFILE") ? 1 : 0;
     double ms_f = 0.0, ms_sp = 0.0, ms_d = 0.0, ms_fp = 0.0, ms_k = 0.0;
     auto clk_now = []() { return std::chrono::steady_clock::now(); };
     auto clk_ms = [](std::chrono::steady_clock::time_point t0) {
@@ -22229,10 +22822,6 @@ int calchem_cuda_cosx_build_k_batch_rsh(
             total_pts, n_vecs, thresh, use_df ? 1 : 0, use_pure_f32 ? 1 : 0, ms_f, ms_sp, ms_d, ms_fp, ms_k, ms_f + ms_sp + ms_d + ms_fp + ms_k);
     }
     return (g_drv.cuMemcpyDtoH(h_khat_packed, ws.d_k, k_f64_b) == 0) ? 0 : -5;
-#else
-    (void)omega; (void)has_omega; (void)thresh;
-    return -5;
-#endif
 }
 
 int calchem_cuda_cosx_build_k_batch(
@@ -22253,7 +22842,6 @@ int calchem_cuda_cosx_build_k_batch(
 
 int calchem_cuda_cosx_release(uint64_t cosx_id) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     if (cosx_id != 0) {
         auto it = g_drv.cosx_contexts.find(cosx_id);
         if (it != g_drv.cosx_contexts.end()) {
@@ -22262,10 +22850,6 @@ int calchem_cuda_cosx_release(uint64_t cosx_id) {
         }
     }
     return 0;
-#else
-    (void)cosx_id;
-    return 0;
-#endif
 }
 
 }
@@ -22313,7 +22897,6 @@ extern "C" uint64_t calchem_cuda_cosx_grad_term_a_create(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_pairs || n_pairs <= 0 || !h_prims || n_prims <= 0 || !h_hcoeff || n_hcoeff == 0 || n_ao <= 0) return 0;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return 0;
     if (!g_drv.fn_cosx_grad_term_a || !g_drv.fn_zero_doubles) return 0;
     size_t pb = (size_t)n_pairs * sizeof(CosxGradPairGpu);
@@ -22354,14 +22937,10 @@ extern "C" uint64_t calchem_cuda_cosx_grad_term_a_create(
     uint64_t id = g_next_cosx_grad_id++;
     g_cosx_grad_entries.emplace(id, e);
     return id;
-#else
-    return 0;
-#endif
 }
 
 extern "C" void calchem_cuda_cosx_grad_term_a_free(uint64_t id) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     auto it = g_cosx_grad_entries.find(id);
     if (it != g_cosx_grad_entries.end()) {
         if (g_drv.bind_context()) {
@@ -22369,9 +22948,6 @@ extern "C" void calchem_cuda_cosx_grad_term_a_free(uint64_t id) {
         }
         g_cosx_grad_entries.erase(it);
     }
-#else
-    (void)id;
-#endif
 }
 
 extern "C" int calchem_cuda_cosx_grad_term_a_run(
@@ -22392,7 +22968,6 @@ extern "C" int calchem_cuda_cosx_grad_term_a_run(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (id == 0 || !h_coords || !h_host_atoms || !h_f_spins || !h_ao_max || !h_grad_out || n_pts <= 0 || n_atoms <= 0 || n_spins <= 0 || n_spins > 2) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_cosx_grad_entries.find(id);
     if (it == g_cosx_grad_entries.end()) return -2;
@@ -22445,39 +23020,11 @@ extern "C" int calchem_cuda_cosx_grad_term_a_run(
     if (g_drv.cuCtxSynchronize() != 0) return -5;
     if (g_drv.cuMemcpyDtoH(h_grad_out, ws.d_g, gb) != 0) return -5;
     return 0;
-#else
-    return -5;
-#endif
 }
 
-struct CosxHessPairGpu {
-    double pair_bound;
-    double p_center[3];
-    double p_radius;
-    double q_multipole[7];
-    int atom_a;
-    int atom_b;
-    int ao_off_a;
-    int ao_off_b;
-    int na;
-    int nb;
-    int l_sum;
-    int prim_start;
-    int n_prims;
-    int n_herm;
-    int n_herm_d1;
-    int n_herm_d2;
-};
 
-struct CosxHessPrimGpu {
-    double gamma;
-    double p[3];
-    double prefac;
-    uint64_t h_offset;
-    uint64_t da_offset;
-    uint64_t daa_offset;
-};
 
+#ifndef CALCHEM_HOST_ONLY
 __device__ __forceinline__ double cosx_hess_eff_bound_sphere(
     const CosxHessPairGpu& sp,
     float px,
@@ -23608,6 +24155,7 @@ extern "C" __global__ void cosx_hess_term_3c_f32ga_kernel(
         boys_table_f32, ga_out, ha2_out
     );
 }
+#endif // !CALCHEM_HOST_ONLY (device kernels block 2)
 
 struct CosxHessTerm3cEntry {
     int n_pairs = 0;
@@ -23683,7 +24231,6 @@ extern "C" uint64_t calchem_cuda_cosx_hess_term3c_create_mode(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (!h_pairs || n_pairs <= 0 || !h_prims || n_prims <= 0 || !h_hcoeff || n_hcoeff == 0 || n_ao <= 0) return 0;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return 0;
     if (!g_drv.ensure_kernels() || !g_drv.fn_cosx_hess_term_3c || !g_drv.fn_zero_doubles) return 0;
     size_t pb = (size_t)n_pairs * sizeof(CosxHessPairGpu);
@@ -23754,11 +24301,6 @@ extern "C" uint64_t calchem_cuda_cosx_hess_term3c_create_mode(
     uint64_t id = g_next_cosx_hess_id++;
     g_cosx_hess_entries.emplace(id, e);
     return id;
-#else
-    (void)memory_limit_bytes;
-    (void)upload_f64;
-    return 0;
-#endif
 }
 
 extern "C" uint64_t calchem_cuda_cosx_hess_term3c_create(
@@ -23784,7 +24326,6 @@ extern "C" uint64_t calchem_cuda_cosx_hess_term3c_create(
 
 extern "C" void calchem_cuda_cosx_hess_term3c_free(uint64_t id) {
     std::lock_guard<std::mutex> lock(rij_mutex);
-#ifdef _WIN32
     auto it = g_cosx_hess_entries.find(id);
     if (it != g_cosx_hess_entries.end()) {
         if (g_drv.bind_context()) {
@@ -23792,9 +24333,6 @@ extern "C" void calchem_cuda_cosx_hess_term3c_free(uint64_t id) {
         }
         g_cosx_hess_entries.erase(it);
     }
-#else
-    (void)id;
-#endif
 }
 
 extern "C" int calchem_cuda_cosx_hess_term3c_run(
@@ -23815,7 +24353,6 @@ extern "C" int calchem_cuda_cosx_hess_term3c_run(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (id == 0 || !h_coords || !h_host_atoms || !h_f0 || !h_f0_max || !h_ga_out || !h_ha2_out || n_pts <= 0 || n_atoms <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     auto it = g_cosx_hess_entries.find(id);
     if (it == g_cosx_hess_entries.end()) return -2;
@@ -23907,10 +24444,6 @@ extern "C" int calchem_cuda_cosx_hess_term3c_run(
     if (g_drv.cuMemcpyDtoH(h_ga_out, e.d_ws_ga, gab) != 0) return -5;
     if (g_drv.cuMemcpyDtoH(h_ha2_out, e.d_ws_ha2, ha2b) != 0) return -5;
     return 0;
-#else
-    (void)memory_limit_bytes;
-    return -5;
-#endif
 }
 
 extern "C" int calchem_cuda_cosx_hess_term3c_run_f32ga(
@@ -23931,7 +24464,6 @@ extern "C" int calchem_cuda_cosx_hess_term3c_run_f32ga(
 ) {
     std::lock_guard<std::mutex> lock(rij_mutex);
     if (id == 0 || !h_coords || !h_host_atoms || !h_f0 || !h_f0_max || !h_ga_out_f32 || !h_ha2_out || n_pts <= 0 || n_atoms <= 0) return -1;
-#ifdef _WIN32
     if (!g_drv.bind_context()) return -3;
     if (!g_drv.fn_cosx_hess_term_3c_f32ga || !g_drv.fn_zero_floats) return -5;
     auto it = g_cosx_hess_entries.find(id);
@@ -24032,7 +24564,7 @@ extern "C" int calchem_cuda_cosx_hess_term3c_run_f32ga(
     }
     auto t3c3 = std::chrono::steady_clock::now();
     char cuda_prof_buf[8] = {};
-    if (GetEnvironmentVariableA("CALCHEM_CUDA_PROFILE", cuda_prof_buf, sizeof(cuda_prof_buf)) > 0) {
+    if (calchem_env_flag_set("CALCHEM_CUDA_PROFILE")) {
         fprintf(stderr, "[cuda_3c] pts=%d htod=%.1fms kern=%.1fms dtoh=%.1fms\n",
             n_pts,
             std::chrono::duration<double, std::milli>(t3c1 - t3c0).count(),
@@ -24040,8 +24572,4 @@ extern "C" int calchem_cuda_cosx_hess_term3c_run_f32ga(
             std::chrono::duration<double, std::milli>(t3c3 - t3c2).count());
     }
     return 0;
-#else
-    (void)memory_limit_bytes;
-    return -5;
-#endif
 }

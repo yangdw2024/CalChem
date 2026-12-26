@@ -13,9 +13,11 @@ use std::sync::atomic::Ordering;
 
 use calchem_basis::BasisSet;
 use calchem_dft::{eval_xc_spin_mgga, GridLevel, MolecularGrid, XcFunctional};
+use calchem_cuda::{AoCompGpu, AoPrimGpu, AoShellGpu};
 use calchem_int::{
     compute_giao_2e_jk_ao, compute_giao_diamagnetic_ao, compute_giao_hcore_ao,
     compute_giao_overlap_ao, compute_giao_pso_ao, compute_giao_pso_phase_ao, compute_k_antisym_ao,
+    CosxEngine, DirectFockEngine,
 };
 use calchem_model::{CalcError, Molecule, ScfOptions, ScfSummary, ScfWavefunction};
 use calchem_prop::nmr::{build_atom_nmr_shielding, NmrResult};
@@ -294,19 +296,147 @@ fn compute_giao_vxc_ao(
     mats
 }
 
+/// GPU-accelerated wrapper around `compute_giao_vxc_ao` for LDA/GGA/Hybrid/RSH functionals.
+fn compute_giao_vxc_ao_with_gpu(
+    basis: &BasisSet,
+    p_tot: &Matrix2D,
+    func: XcFunctional,
+    grid: &MolecularGrid,
+    use_gpu: bool,
+) -> ([Matrix2D; 3], usize, usize) {
+    let func_id = func.gpu_func_id();
+    if use_gpu && (0..=8).contains(&func_id) && calchem_cuda::is_cuda_available() {
+        let n = basis.n_ao;
+        let nn = n * n;
+        let mut ao_centers = vec![0.0f64; n * 3];
+        let mut gpu_shells = Vec::with_capacity(basis.shells.len());
+        let mut gpu_prims = Vec::new();
+        let mut gpu_comps = Vec::new();
+        for sh in &basis.shells {
+            let comps = sh.components();
+            let prim_start = gpu_prims.len() as i32;
+            let comp_start = gpu_comps.len() as i32;
+            let mut min_exp = f64::INFINITY;
+            for prim in &sh.primitives {
+                min_exp = min_exp.min(prim.exponent);
+                gpu_prims.push(AoPrimGpu {
+                    exponent: prim.exponent,
+                    weighted_norm: prim.coeff * prim.norm,
+                });
+            }
+            let r2_cutoff = if min_exp.is_finite() && min_exp > 0.0 {
+                (52.0 / min_exp).max(1.0)
+            } else {
+                0.0
+            };
+            let lead_norm = sh.primitives.first().map(|p| p.norm).unwrap_or(1.0);
+            for (ia, &ca) in comps.iter().enumerate() {
+                let mu = sh.ao_offset + ia;
+                ao_centers[3 * mu] = sh.center[0];
+                ao_centers[3 * mu + 1] = sh.center[1];
+                ao_centers[3 * mu + 2] = sh.center[2];
+                let scale = if lead_norm == 0.0 {
+                    1.0
+                } else {
+                    sh.primitive_norm_for(0, ca) / lead_norm
+                };
+                gpu_comps.push(AoCompGpu {
+                    scale,
+                    lx: ca[0] as i32,
+                    ly: ca[1] as i32,
+                    lz: ca[2] as i32,
+                    _pad: 0,
+                });
+            }
+            gpu_shells.push(AoShellGpu {
+                center: sh.center,
+                r2_cutoff,
+                ao_offset: sh.ao_offset as i32,
+                n_funcs: comps.len() as i32,
+                prim_start,
+                n_prims: sh.primitives.len() as i32,
+                comp_start,
+                atom_index: sh.atom_index as i32,
+            });
+        }
+        let mut pt_coords = Vec::with_capacity(grid.points.len() * 3);
+        let mut pt_weights = Vec::with_capacity(grid.points.len());
+        for gp in &grid.points {
+            if gp.weight > 0.0 {
+                pt_coords.push(gp.coords[0]);
+                pt_coords.push(gp.coords[1]);
+                pt_coords.push(gp.coords[2]);
+                pt_weights.push(gp.weight);
+            }
+        }
+        let mut vxc_flat = vec![0.0f64; 3 * nn];
+        if calchem_cuda::compute_giao_vxc_rks_gpu(
+            &gpu_shells,
+            &gpu_prims,
+            &gpu_comps,
+            &ao_centers,
+            &pt_coords,
+            &pt_weights,
+            &p_tot.data,
+            n,
+            func_id,
+            &mut vxc_flat,
+        ) {
+            let mut mats = [
+                Matrix2D::zeros(n, n),
+                Matrix2D::zeros(n, n),
+                Matrix2D::zeros(n, n),
+            ];
+            for q in 0..3 {
+                mats[q].data.copy_from_slice(&vxc_flat[q * nn..(q + 1) * nn]);
+            }
+            return (mats, 1, 0);
+        }
+        return (compute_giao_vxc_ao(basis, p_tot, func, grid), 0, 1);
+    }
+    (compute_giao_vxc_ao(basis, p_tot, func, grid), 0, 0)
+}
+
 /// Evaluates the exact-exchange antisymmetric response operator
 /// $G^{\text{asym}}(P^{\text{asym}}) = -\frac{1}{2} [c_{\text{HF}} K^{\text{asym}}(P) + c_{\text{LR}} K^{\text{asym}}_\omega(P)]$.
-fn eval_g_asym(
+fn eval_g_asym_with_gpu(
     basis: &BasisSet,
     p_asym: &Matrix2D,
     c_hf: f64,
     lr_exx: Option<(f64, f64)>,
     screen_threshold: f64,
+    cosx_gpu: Option<&CosxEngine>,
+    direct_gpu: Option<&DirectFockEngine>,
 ) -> Matrix2D {
     let n = basis.n_ao;
     let mut out = Matrix2D::zeros(n, n);
     if c_hf != 0.0 {
-        let k = compute_k_antisym_ao(basis, p_asym, None, screen_threshold);
+        let k = if let Some(cx) = cosx_gpu {
+            let mut ka = cx.build_k_batch_general(
+                &[p_asym.data.as_slice()],
+                &[true],
+                None,
+                screen_threshold.max(1e-10),
+            );
+            Matrix2D {
+                rows: n,
+                cols: n,
+                data: ka.pop().unwrap_or_else(|| vec![0.0f64; n * n]),
+            }
+        } else if let Some(df) = direct_gpu {
+            let (_, _, mut ka) = df.build_tddft_response_batch(
+                basis,
+                &[],
+                std::slice::from_ref(p_asym),
+                false,
+                true,
+                None,
+                screen_threshold,
+            );
+            ka.pop().unwrap_or_else(|| Matrix2D::zeros(n, n))
+        } else {
+            compute_k_antisym_ao(basis, p_asym, None, screen_threshold)
+        };
         let scale = -0.5 * c_hf;
         for i in 0..out.data.len() {
             out.data[i] += scale * k.data[i];
@@ -314,7 +444,32 @@ fn eval_g_asym(
     }
     if let Some((c_lr, omega)) = lr_exx {
         if c_lr != 0.0 {
-            let k_lr = compute_k_antisym_ao(basis, p_asym, Some(omega), screen_threshold);
+            let k_lr = if let Some(cx) = cosx_gpu {
+                let mut ka = cx.build_k_batch_general(
+                    &[p_asym.data.as_slice()],
+                    &[true],
+                    Some(omega),
+                    screen_threshold.max(1e-10),
+                );
+                Matrix2D {
+                    rows: n,
+                    cols: n,
+                    data: ka.pop().unwrap_or_else(|| vec![0.0f64; n * n]),
+                }
+            } else if let Some(df) = direct_gpu {
+                let (_, _, mut ka) = df.build_tddft_response_batch(
+                    basis,
+                    &[],
+                    std::slice::from_ref(p_asym),
+                    false,
+                    true,
+                    Some(omega),
+                    screen_threshold,
+                );
+                ka.pop().unwrap_or_else(|| Matrix2D::zeros(n, n))
+            } else {
+                compute_k_antisym_ao(basis, p_asym, Some(omega), screen_threshold)
+            };
             let scale = -0.5 * c_lr;
             for i in 0..out.data.len() {
                 out.data[i] += scale * k_lr.data[i];
@@ -322,6 +477,19 @@ fn eval_g_asym(
         }
     }
     out
+}
+
+/// Evaluates the exact-exchange antisymmetric response operator
+/// $G^{\text{asym}}(P^{\text{asym}}) = -\frac{1}{2} [c_{\text{HF}} K^{\text{asym}}(P) + c_{\text{LR}} K^{\text{asym}}_\omega(P)]$.
+#[allow(dead_code)]
+fn eval_g_asym(
+    basis: &BasisSet,
+    p_asym: &Matrix2D,
+    c_hf: f64,
+    lr_exx: Option<(f64, f64)>,
+    screen_threshold: f64,
+) -> Matrix2D {
+    eval_g_asym_with_gpu(basis, p_asym, c_hf, lr_exx, screen_threshold, None, None)
 }
 
 /// Solves a small real linear system using Gaussian elimination with partial pivoting (for DIIS).
@@ -391,10 +559,10 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
     mol: &Molecule,
     basis: &BasisSet,
     wf: &ScfWavefunction,
-    _scf_opts: &ScfOptions,
+    scf_opts: &ScfOptions,
     method: VibMethod,
     grid: Option<&MolecularGrid>,
-    _engines: &ScfReusableEngines,
+    engines: &ScfReusableEngines,
     tol: f64,
     max_iter: usize,
     seed_u: Option<&[Vec<f64>]>,
@@ -455,24 +623,63 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
     };
 
     let screen_tol = 1e-12_f64;
+    let use_gpu = scf_opts.use_gpu;
+    let mut op_gpu_k = 0usize;
+    let mut op_gpu_fb = 0usize;
 
+    let t_nmr_p0 = std::time::Instant::now();
     // 1) One-electron GIAO overlap & core Hamiltonian derivatives
     let s_b = compute_giao_overlap_ao(basis);
     let h_b = compute_giao_hcore_ao(basis, mol);
+    let t_nmr_1e = t_nmr_p0.elapsed().as_secs_f64();
 
     // 2) Two-electron GIAO skeleton Coulomb + exact exchange derivatives
-    let (j_b, k_b_full) = compute_giao_2e_jk_ao(basis, &p_tot, None, screen_tol);
-    let k_b_lr = lr_exx.map(|(_, omega)| compute_giao_2e_jk_ao(basis, &p_tot, Some(omega), screen_tol).1);
+    //    Use GPU RIJCOSX when engines.cosx + engines.rij + GPU are active; else exact 4c.
+    let cosx_gpu = if use_gpu { engines.cosx.as_deref() } else { None };
+    let (j_b, k_b_full) = if let Some(cx) = cosx_gpu {
+        if let Some(res) = cx.build_giao_2e_jk_rijcosx(
+            basis,
+            &p_tot,
+            engines.rij.as_deref(),
+            None,
+            screen_tol.max(1e-10),
+        ) {
+            res
+        } else {
+            compute_giao_2e_jk_ao(basis, &p_tot, None, screen_tol)
+        }
+    } else {
+        compute_giao_2e_jk_ao(basis, &p_tot, None, screen_tol)
+    };
+    let k_b_lr = lr_exx.map(|(_, omega)| {
+        if let Some(cx) = cosx_gpu {
+            if let Some((_, klr)) = cx.build_giao_2e_jk_rijcosx(
+                basis,
+                &p_tot,
+                engines.rij.as_deref(),
+                Some(omega),
+                screen_tol.max(1e-10),
+            ) {
+                return klr;
+            }
+        }
+        compute_giao_2e_jk_ao(basis, &p_tot, Some(omega), screen_tol).1
+    });
+    let t_nmr_2e = t_nmr_p0.elapsed().as_secs_f64();
 
-    // 3) DFT XC GIAO phase derivative
+    // 3) DFT XC GIAO phase derivative (GPU-accelerated for LDA/GGA/Hybrid/RSH)
     let vxc_b = if let Some(func) = xc {
         let g = grid.ok_or_else(|| {
             CalcError::InvalidMolecule("DFT GIAO NMR requires a molecular integration grid".into())
         })?;
-        Some(compute_giao_vxc_ao(basis, &p_tot, func, g))
+        let (mats, vk, vfb) = compute_giao_vxc_ao_with_gpu(basis, &p_tot, func, g, use_gpu);
+        op_gpu_k += vk;
+        op_gpu_fb += vfb;
+        Some(mats)
     } else {
         None
     };
+    let t_nmr_vxc = t_nmr_p0.elapsed().as_secs_f64();
 
     // Assemble skeleton Fock derivative F^[B_q] (imaginary coefficient)
     let mut f_skel = [
@@ -506,6 +713,11 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
     ];
 
     let has_exx = c_hf != 0.0 || lr_exx.map_or(false, |(c_lr, _)| c_lr != 0.0);
+    let direct_gpu = if has_exx && use_gpu && cosx_gpu.is_none() {
+        Some(DirectFockEngine::new_with_gpu(basis, screen_tol, true))
+    } else {
+        None
+    };
 
     for q in 0..3 {
         let s_oo = project_mo(n_ao, n_occ, n_occ, &c_occ_t, &s_b[q].data, &c_occ);
@@ -523,7 +735,7 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
             let mut f_vo = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &f_skel[q].data, &c_occ);
             let s_vo = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &s_b[q].data, &c_occ);
             if has_exx {
-                let g_oo = eval_g_asym(basis, &p_oo[q], c_hf, lr_exx, screen_tol);
+                let g_oo = eval_g_asym_with_gpu(basis, &p_oo[q], c_hf, lr_exx, screen_tol, cosx_gpu, direct_gpu.as_ref());
                 let g_oo_vo = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &g_oo.data, &c_occ);
                 for idx in 0..n_vo {
                     f_vo[idx] += g_oo_vo[idx];
@@ -577,24 +789,64 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
         let diis_max = 8usize;
         let mut converged = [false; 3];
 
+        let eff_tol = if cosx_gpu.is_some() { tol.max(1e-6) } else { tol };
         for it in 1..=max_iter {
             iterations = it;
             max_res_inf = 0.0;
 
-            for q in 0..3 {
-                if converged[q] {
-                    continue;
-                }
-                // Build P_vo(U) = 2 * (C_v * U * C_o^T - C_o * U^T * C_v^T)
-                let cv_u = gemm_nn(n_ao, n_occ, n_virt, &c_virt, &u_vo[q]);
-                let half = gemm_nn(n_ao, n_ao, n_occ, &cv_u, &c_occ_t);
-                let mut p_vo = Matrix2D::zeros(n_ao, n_ao);
-                for r in 0..n_ao {
-                    for c in 0..n_ao {
-                        p_vo.data[r * n_ao + c] = 2.0 * (half[r * n_ao + c] - half[c * n_ao + r]);
+            // Build P_vo(U) for all unconverged axes and batch-evaluate K_asym in ONE GPU call!
+            let active_qs: Vec<usize> = (0..3).filter(|&q| !converged[q]).collect();
+            let p_vos: Vec<Matrix2D> = active_qs
+                .iter()
+                .map(|&q| {
+                    let cv_u = gemm_nn(n_ao, n_occ, n_virt, &c_virt, &u_vo[q]);
+                    let half = gemm_nn(n_ao, n_ao, n_occ, &cv_u, &c_occ_t);
+                    let mut p_vo = Matrix2D::zeros(n_ao, n_ao);
+                    for r in 0..n_ao {
+                        for c in 0..n_ao {
+                            p_vo.data[r * n_ao + c] = 2.0 * (half[r * n_ao + c] - half[c * n_ao + r]);
+                        }
+                    }
+                    p_vo
+                })
+                .collect();
+            let g_vos: Vec<Matrix2D> = if let Some(cx) = cosx_gpu {
+                let p_refs: Vec<&[f64]> = p_vos.iter().map(|p| p.data.as_slice()).collect();
+                let anti_flags = vec![true; active_qs.len()];
+                let mut g_acc: Vec<Matrix2D> = (0..active_qs.len())
+                    .map(|_| Matrix2D::zeros(n_ao, n_ao))
+                    .collect();
+                if c_hf != 0.0 {
+                    let ks = cx.build_k_batch_general(&p_refs, &anti_flags, None, screen_tol.max(1e-10));
+                    let scale = -0.5 * c_hf;
+                    for (g, k) in g_acc.iter_mut().zip(ks.iter()) {
+                        for (dst, &kv) in g.data.iter_mut().zip(k.iter()) {
+                            *dst += scale * kv;
+                        }
                     }
                 }
-                let g_vo = eval_g_asym(basis, &p_vo, c_hf, lr_exx, screen_tol);
+                if let Some((c_lr, omega)) = lr_exx {
+                    if c_lr != 0.0 {
+                        let ks = cx.build_k_batch_general(&p_refs, &anti_flags, Some(omega), screen_tol.max(1e-10));
+                        let scale = -0.5 * c_lr;
+                        for (g, k) in g_acc.iter_mut().zip(ks.iter()) {
+                            for (dst, &kv) in g.data.iter_mut().zip(k.iter()) {
+                                *dst += scale * kv;
+                            }
+                        }
+                    }
+                }
+                g_acc
+            } else {
+                p_vos
+                    .iter()
+                    .map(|p_vo| {
+                        eval_g_asym_with_gpu(basis, p_vo, c_hf, lr_exx, screen_tol, None, direct_gpu.as_ref())
+                    })
+                    .collect()
+            };
+
+            for (&q, g_vo) in active_qs.iter().zip(g_vos.iter()) {
                 let g_vo_mo = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &g_vo.data, &c_occ);
 
                 let mut res = vec![0.0f64; n_vo];
@@ -605,7 +857,7 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
                     r_inf = r_inf.max(rv.abs());
                 }
                 max_res_inf = max_res_inf.max(r_inf);
-                if r_inf < tol {
+                if r_inf < eff_tol {
                     converged[q] = true;
                     continue;
                 }
@@ -686,44 +938,57 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
         }
     }
 
-    // Assemble per-atom shielding tensors in ppm
-    let mut atoms_out = Vec::with_capacity(mol.atoms.len());
-    for (atom_idx, atom) in mol.atoms.iter().enumerate() {
-        let h_dia = compute_giao_diamagnetic_ao(basis, atom.position_bohr);
-        let h_pso = compute_giao_pso_ao(basis, atom.position_bohr);
-        let h_pso_phase = compute_giao_pso_phase_ao(basis, atom.position_bohr);
+    let t_nmr_cpks = t_nmr_p0.elapsed().as_secs_f64();
+    // Assemble per-atom shielding tensors in ppm (parallel across atoms!)
+    let atoms_out: Vec<_> = mol
+        .atoms
+        .par_iter()
+        .enumerate()
+        .map(|(atom_idx, atom)| {
+            let h_dia = compute_giao_diamagnetic_ao(basis, atom.position_bohr);
+            let h_pso = compute_giao_pso_ao(basis, atom.position_bohr);
+            let h_pso_phase = compute_giao_pso_phase_ao(basis, atom.position_bohr);
 
-        let mut dia_ppm = [[0.0f64; 3]; 3];
-        let mut para_ppm = [[0.0f64; 3]; 3];
-        for alpha in 0..3 {
-            for beta in 0..3 {
-                let d_mat = &h_dia[alpha * 3 + beta];
-                let pp_mat = &h_pso_phase[alpha * 3 + beta];
-                let mut s_d = 0.0f64;
-                let mut s_pp = 0.0f64;
-                for i in 0..p_tot.data.len() {
-                    s_d += p_tot.data[i] * d_mat.data[i];
-                    s_pp += p_tot.data[i] * pp_mat.data[i];
-                }
-                dia_ppm[alpha][beta] = 0.5 * ALPHA_FS_SQ_PPM * s_d;
+            let mut dia_ppm = [[0.0f64; 3]; 3];
+            let mut para_ppm = [[0.0f64; 3]; 3];
+            for alpha in 0..3 {
+                for beta in 0..3 {
+                    let d_mat = &h_dia[alpha * 3 + beta];
+                    let pp_mat = &h_pso_phase[alpha * 3 + beta];
+                    let mut s_d = 0.0f64;
+                    let mut s_pp = 0.0f64;
+                    for i in 0..p_tot.data.len() {
+                        s_d += p_tot.data[i] * d_mat.data[i];
+                        s_pp += p_tot.data[i] * pp_mat.data[i];
+                    }
+                    dia_ppm[alpha][beta] = 0.5 * ALPHA_FS_SQ_PPM * s_d;
 
-                let mut s_p = 0.0f64;
-                for i in 0..p_b[beta].data.len() {
-                    s_p += p_b[beta].data[i] * h_pso[alpha].data[i];
+                    let mut s_p = 0.0f64;
+                    for i in 0..p_b[beta].data.len() {
+                        s_p += p_b[beta].data[i] * h_pso[alpha].data[i];
+                    }
+                    para_ppm[alpha][beta] = -ALPHA_FS_SQ_PPM * (s_p - s_pp);
                 }
-                para_ppm[alpha][beta] = -ALPHA_FS_SQ_PPM * (s_p - s_pp);
             }
-        }
 
-        atoms_out.push(build_atom_nmr_shielding(
-            atom_idx,
-            &atom.symbol,
-            dia_ppm,
-            para_ppm,
-            None,
-        ));
+            build_atom_nmr_shielding(atom_idx, &atom.symbol, dia_ppm, para_ppm, None)
+        })
+        .collect();
+    if std::env::var_os("CALCHEM_PROFILE").is_some() {
+        eprintln!(
+            "[nmr_prof] 1e={t_nmr_1e:.2}s 2e={:.2}s vxc={:.2}s cpks={:.2}s shield={:.2}s",
+            t_nmr_2e - t_nmr_1e,
+            t_nmr_vxc - t_nmr_2e,
+            t_nmr_cpks - t_nmr_vxc,
+            t_nmr_p0.elapsed().as_secs_f64() - t_nmr_cpks,
+        );
     }
 
+    if let Some(ref df) = direct_gpu {
+        let (dk, dfb) = df.gpu_telemetry();
+        op_gpu_k += dk;
+        op_gpu_fb += dfb;
+    }
     let method_name = match xc {
         None => "RHF".to_string(),
         Some(f) => format!("{f:?}").to_uppercase(),
@@ -733,11 +998,11 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
         basis: basis.name.clone(),
         gauge_origin: "GIAO".to_string(),
         atoms: atoms_out,
-        gpu_kernel_invocations: 0,
-        gpu_fallback_invocations: 0,
+        gpu_kernel_invocations: op_gpu_k,
+        gpu_fallback_invocations: op_gpu_fb,
     };
 
-    Ok((nmr, iterations, max_res_inf, 0, 0))
+    Ok((nmr, iterations, max_res_inf, op_gpu_k, op_gpu_fb))
 }
 
 /// Runs tight SCF (gas phase or PCM/SMD) followed by closed-shell GIAO NMR shielding analysis.
@@ -766,8 +1031,13 @@ pub fn compute_giao_nmr(
     let grid_opt = xc_opt.map(|_| MolecularGrid::build_for_basis(mol, &basis, grid_level));
 
     let mut tight_scf = scf_opts.clone();
-    tight_scf.conv_energy = tight_scf.conv_energy.min(1e-11);
-    tight_scf.conv_density = tight_scf.conv_density.min(1e-10);
+    if tight_scf.use_cosx {
+        tight_scf.conv_energy = tight_scf.conv_energy.min(1e-9);
+        tight_scf.conv_density = tight_scf.conv_density.min(1e-8);
+    } else {
+        tight_scf.conv_energy = tight_scf.conv_energy.min(1e-11);
+        tight_scf.conv_density = tight_scf.conv_density.min(1e-10);
+    }
     if tight_scf.max_iter >= 10 && tight_scf.max_iter <= 100 {
         tight_scf.max_iter = 150;
     }
@@ -802,6 +1072,17 @@ pub fn compute_giao_nmr(
         summary.total_energy_hartree = se;
     }
 
+    let (mut nmr, iters, max_r, op_k, op_fb) = compute_giao_nmr_from_wfn(
+        mol,
+        &basis,
+        &wf,
+        &tight_scf,
+        method,
+        grid_opt.as_ref(),
+        &engines,
+        1e-9,
+        100,
+    )?;
     let eng_k = engines
         .rij
         .as_ref()
@@ -818,18 +1099,6 @@ pub fn compute_giao_nmr(
             .cosx
             .as_ref()
             .map_or(0, |c| c.gpu_fallback_invocations());
-
-    let (mut nmr, iters, max_r, op_k, op_fb) = compute_giao_nmr_from_wfn(
-        mol,
-        &basis,
-        &wf,
-        &tight_scf,
-        method,
-        grid_opt.as_ref(),
-        &engines,
-        1e-9,
-        100,
-    )?;
     let gpu_k = op_k + eng_k;
     let gpu_fb = op_fb + eng_fb;
     nmr.gpu_kernel_invocations = gpu_k;
