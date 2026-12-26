@@ -16,6 +16,7 @@ calchem-int = { path = "../calchem-int", version = "0.8.0" }
 calchem-dft = { path = "../calchem-dft", version = "0.8.0" }
 calchem-cuda = { path = "../calchem-cuda", version = "0.8.0" }
 rayon = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 calchem-grad = { path = "../calchem-grad" }

@@ -76,7 +76,7 @@ pub fn shell_nuclear_block_with_charges(
     let mut block = Matrix2D::zeros(na, nb);
 
     for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
-        let mut wa = [0.0f64; 10];
+        let mut wa = [0.0f64; 15];
         for (ia, &ca) in comps_a.iter().enumerate() {
             wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
         }
@@ -85,7 +85,7 @@ pub fn shell_nuclear_block_with_charges(
             if pair.kab < 1e-18 {
                 continue;
             }
-            let mut wb = [0.0f64; 10];
+            let mut wb = [0.0f64; 15];
             for (ib, &cb) in comps_b.iter().enumerate() {
                 wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
             }
@@ -229,7 +229,7 @@ pub fn shell_point_charge_block(
     }
 
     for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
-        let mut wa = [0.0f64; 10];
+        let mut wa = [0.0f64; 15];
         for (ia, &ca) in comps_a.iter().enumerate() {
             wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
         }
@@ -238,7 +238,7 @@ pub fn shell_point_charge_block(
             if pair.kab < 1e-18 {
                 continue;
             }
-            let mut wb = [0.0f64; 10];
+            let mut wb = [0.0f64; 15];
             for (ib, &cb) in comps_b.iter().enumerate() {
                 wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
             }

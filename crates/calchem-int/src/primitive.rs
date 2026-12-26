@@ -105,6 +105,9 @@ pub fn kinetic_primitive(a: [i32; 3], b: [i32; 3], beta: f64, pair: &GaussianPai
 
 /// Obara-Saika Vertical Recurrence Relation (VRR) for the auxiliary nuclear attraction integral
 /// `<a | 1 / |r - C| | b>^{(m)}` (positive integral before multiplying by `-Z_C`).
+///
+/// Uses an exact flat memoization table for `sum(a) + sum(b) >= 4` so high angular momenta
+/// (`F`, `G`, and gradient `G+1`) run in microseconds instead of exponential recursion.
 pub fn nuclear_vrr(
     a: [u8; 3],
     b: [u8; 3],
@@ -119,6 +122,20 @@ pub fn nuclear_vrr(
 
     let pc = [pair.p[0] - c[0], pair.p[1] - c[1], pair.p[2] - c[2]];
     let inv_2g = 0.5 / pair.gamma;
+    let total_l = (a[0] + a[1] + a[2] + b[0] + b[1] + b[2]) as usize;
+
+    if total_l >= 4 {
+        let da = (a[0].max(a[1]).max(a[2]) as usize) + 1;
+        let db = (b[0].max(b[1]).max(b[2]) as usize) + 1;
+        let dm = m + total_l + 1;
+        let da3 = da * da * da;
+        let db3 = db * db * db;
+        let mut cache = vec![f64::NAN; da3 * db3 * dm];
+        let pre = (2.0 * PI / pair.gamma) * pair.kab;
+        return nuclear_vrr_memo(
+            a, b, m, da, db, db3, dm, pre, &pair.pa, &pair.pb, &pc, inv_2g, boys_vals, &mut cache,
+        );
+    }
 
     for axis in 0..3 {
         if a[axis] > 0 {
@@ -171,4 +188,80 @@ pub fn nuclear_vrr(
     }
 
     unreachable!()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nuclear_vrr_memo(
+    a: [u8; 3],
+    b: [u8; 3],
+    m: usize,
+    da: usize,
+    db: usize,
+    db3: usize,
+    dm: usize,
+    pre: f64,
+    pa: &[f64; 3],
+    pb: &[f64; 3],
+    pc: &[f64; 3],
+    inv_2g: f64,
+    boys_vals: &[f64],
+    cache: &mut [f64],
+) -> f64 {
+    if a == [0, 0, 0] && b == [0, 0, 0] {
+        return pre * boys_vals[m];
+    }
+    let ia = ((a[0] as usize) * da + (a[1] as usize)) * da + (a[2] as usize);
+    let ib = ((b[0] as usize) * db + (b[1] as usize)) * db + (b[2] as usize);
+    let idx = (ia * db3 + ib) * dm + m;
+    let cached = cache[idx];
+    if !cached.is_nan() {
+        return cached;
+    }
+
+    let val = 'compute: {
+        for axis in 0..3 {
+            if a[axis] > 0 {
+                let mut a1 = a;
+                a1[axis] -= 1;
+                let v_m = nuclear_vrr_memo(a1, b, m, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                let v_m1 = nuclear_vrr_memo(a1, b, m + 1, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                let mut v = pa[axis] * v_m - pc[axis] * v_m1;
+                if a1[axis] > 0 {
+                    let mut a2 = a1;
+                    a2[axis] -= 1;
+                    let v2_m = nuclear_vrr_memo(a2, b, m, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                    let v2_m1 = nuclear_vrr_memo(a2, b, m + 1, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                    v += (a1[axis] as f64) * inv_2g * (v2_m - v2_m1);
+                }
+                if b[axis] > 0 {
+                    let mut b1 = b;
+                    b1[axis] -= 1;
+                    let vb_m = nuclear_vrr_memo(a1, b1, m, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                    let vb_m1 = nuclear_vrr_memo(a1, b1, m + 1, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                    v += (b[axis] as f64) * inv_2g * (vb_m - vb_m1);
+                }
+                break 'compute v;
+            }
+        }
+        for axis in 0..3 {
+            if b[axis] > 0 {
+                let mut b1 = b;
+                b1[axis] -= 1;
+                let v_m = nuclear_vrr_memo(a, b1, m, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                let v_m1 = nuclear_vrr_memo(a, b1, m + 1, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                let mut v = pb[axis] * v_m - pc[axis] * v_m1;
+                if b1[axis] > 0 {
+                    let mut b2 = b1;
+                    b2[axis] -= 1;
+                    let v2_m = nuclear_vrr_memo(a, b2, m, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                    let v2_m1 = nuclear_vrr_memo(a, b2, m + 1, da, db, db3, dm, pre, pa, pb, pc, inv_2g, boys_vals, cache);
+                    v += (b1[axis] as f64) * inv_2g * (v2_m - v2_m1);
+                }
+                break 'compute v;
+            }
+        }
+        unreachable!()
+    };
+    cache[idx] = val;
+    val
 }

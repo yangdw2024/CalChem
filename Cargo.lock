@@ -184,6 +184,7 @@ dependencies = [
  "calchem-model",
  "calchem-tensor",
  "rayon",
+ "serde",
 ]
 
 [[package]]

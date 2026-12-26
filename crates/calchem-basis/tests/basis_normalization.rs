@@ -56,8 +56,9 @@ fn test_primitive_normalization_s_p_d() {
 #[test]
 fn test_unknown_shell_type_rejected() {
     assert_eq!(ShellType::from_str("f").unwrap(), ShellType::F);
+    assert_eq!(ShellType::from_str("g").unwrap(), ShellType::G);
     assert!(matches!(
-        ShellType::from_str("g"),
+        ShellType::from_str("h"),
         Err(CalcError::UnsupportedBasis(_))
     ));
     assert!(matches!(
@@ -165,10 +166,11 @@ fn test_basis_aliases_unknown_missing_element_and_cartesian_6d_10f_counts() {
     assert_eq!(BasisSet::canonical_name(" 6-31G* "), Some("6-31g(d)"));
     assert_eq!(BasisSet::canonical_name("6-31g**"), Some("6-31g(d,p)"));
     assert_eq!(BasisSet::canonical_name("lanl2dz*"), Some("lanl2dzdp"));
-    assert_eq!(BasisSet::canonical_name("cc-pvtz"), None);
+    assert_eq!(BasisSet::canonical_name("cc-pvtz"), Some("cc-pvtz"));
+    assert_eq!(BasisSet::canonical_name("cc-pv5z"), None);
 
     assert!(matches!(
-        BasisSet::from_name("cc-pvtz", &h2o),
+        BasisSet::from_name("cc-pv5z", &h2o),
         Err(CalcError::UnsupportedBasis(_))
     ));
     let bs_gdp = BasisSet::from_name("6-31g**", &h2o).unwrap();
@@ -201,9 +203,10 @@ fn test_load_def2_jfit_elements_and_out_of_range() {
             st.angular_momentum() <= 3 && !exps.is_empty() && exps.len() == coeffs.len()
         }));
     }
-    for z in [0u8, 2, 26, 255] {
+    for z in [0u8, 2, 255] {
         assert!(load_def2_jfit_for_element(z).is_none(), "Z={z} should be None");
     }
+    assert!(load_def2_jfit_for_element(26).is_some(), "Fe (Z=26) must exist in def2-universal-jfit");
 }
 
 #[test]

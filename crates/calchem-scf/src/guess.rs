@@ -47,6 +47,7 @@ fn shell_type_id(st: ShellType) -> u8 {
         ShellType::P => 1,
         ShellType::D => 2,
         ShellType::F => 3,
+        ShellType::G => 4,
     }
 }
 
@@ -642,6 +643,7 @@ fn fill_diagonal_sad_fallback(
             ShellType::P => p_shells.push(shell),
             ShellType::D => d_shells.push(shell),
             ShellType::F => f_shells.push(shell),
+            ShellType::G => {}
         }
     }
 

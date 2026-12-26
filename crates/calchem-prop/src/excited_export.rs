@@ -447,7 +447,7 @@ fn count_basis_functions_for_g16(basis: &BasisSet, spherical: bool) -> (usize, u
     for sh in &basis.shells {
         n_sph += match sh.shell_type {
             ShellType::S | ShellType::P => sh.n_functions(),
-            ShellType::D | ShellType::F => shell_cart_to_sph(sh.shell_type).1,
+            ShellType::D | ShellType::F | ShellType::G => shell_cart_to_sph(sh.shell_type).1,
         };
     }
     (n_sph, n_prim, n_cart)

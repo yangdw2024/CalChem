@@ -78,6 +78,7 @@ fn build_spherical_metric_inv_sqrt(
 
     let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
     let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+    let (_, _, g_blk) = shell_cart_to_sph(ShellType::G);
     let mut sph_offsets = Vec::with_capacity(aux.shells.len());
     let mut off = 0usize;
     for sh in &aux.shells {
@@ -87,6 +88,7 @@ fn build_spherical_metric_inv_sqrt(
             ShellType::P => 3,
             ShellType::D => 5,
             ShellType::F => 7,
+            ShellType::G => 9,
         };
     }
 
@@ -124,6 +126,17 @@ fn build_spherical_metric_inv_sqrt(
                         let mut sum = 0.0;
                         for sf in 0..7 {
                             sum += v_inv_sqrt[r * n_sph + s_off + sf] * f_blk[cf * 7 + sf];
+                        }
+                        m_mat[r * n_cart + c_off + cf] = sum;
+                    }
+                }
+            }
+            ShellType::G => {
+                for r in 0..n_eff {
+                    for cf in 0..15 {
+                        let mut sum = 0.0;
+                        for sf in 0..9 {
+                            sum += v_inv_sqrt[r * n_sph + s_off + sf] * g_blk[cf * 9 + sf];
                         }
                         m_mat[r * n_cart + c_off + cf] = sum;
                     }

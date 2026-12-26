@@ -562,8 +562,8 @@ pub(crate) fn collect_egp_pairs(sh_a: &Shell, sh_b: &Shell) -> Vec<EgpPair> {
 }
 
 #[inline]
-fn shell_comp_scales(sh: &Shell) -> [f64; 10] {
-    let mut scales = [1.0f64; 10];
+fn shell_comp_scales(sh: &Shell) -> [f64; 15] {
+    let mut scales = [1.0f64; 15];
     if let Some(p0) = sh.primitives.first() {
         if p0.norm > 0.0 {
             for (i, &c) in sh.components().iter().enumerate() {
@@ -753,8 +753,8 @@ pub fn eri_shell_quartet_with_omega_into(
 
 fn angular_tuples(l: u8, max_l: usize) -> &'static [([u8;3], usize)] {
     type Tuples = Vec<([u8;3],usize)>;
-    // Current orbital shells are S through F, hence a combined maximum of 6.
-    static TABLE: std::sync::OnceLock<[[Tuples;7];4]> = std::sync::OnceLock::new();
+    // Orbital shells are S through G (L=0..=4), hence a combined maximum of 8.
+    static TABLE: std::sync::OnceLock<[[Tuples; 9]; 5]> = std::sync::OnceLock::new();
     &TABLE.get_or_init(|| std::array::from_fn(|min| std::array::from_fn(|max| {
         let mut tuples = Vec::new();
         for x in 0..=max { for y in 0..=max-x { for z in 0..=max-x-y {

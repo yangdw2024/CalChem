@@ -38,6 +38,10 @@ enum Method {
     Uhf,
     Rmp2,
     Ump2,
+    Rccsd,
+    RccsdT,
+    Uccsd,
+    UccsdT,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +51,8 @@ struct CliArgs {
     method: Method,
     xc: String,
     basis: String,
+    basis_file: Option<String>,
+    aux_basis_file: Option<String>,
     grid: String,
     rij: bool,
     cosx: bool,
@@ -127,11 +133,14 @@ fn print_usage() {
          Task Selection:\n\
          \t--task <energy|grad|opt|ts|freq|tddft|coupling|polar|vibronic|nmr> (default: energy)\n\n\
          Electronic Structure Options:\n\
-         \t--method <rks|uks|rhf|uhf|rmp2|ump2> (default: rks)\n\
+         \t--method <rks|uks|rhf|uhf|rmp2|ump2|ccsd|ccsd(t)|uccsd|uccsd(t)> (default: rks)\n\
          \t--scs-mp2                            Use Grimme SCS-MP2 scaling (c_OS=6/5, c_SS=1/3)\n\
-         \t--full-core                          Correlate all core orbitals in RI-MP2/double-hybrids\n\
+         \t--frozen-core                        Freeze core orbitals in RI-MP2/RI-CCSD (default)\n\
+         \t--full-core                          Correlate all core orbitals in RI-MP2/RI-CCSD/double-hybrids\n\
          \t--xc <functional>                    (default: b3lyp; supports r2scan, m06-2x, tpss, tpssh, r2scan-3c)\n\
-         \t--basis <basis>                      (default: sto-3g; supports 6-31G(d,p), 6-31+G(d,p), 6-311G(d,p), 6-311+G(d,p), def2-SVP, def2-SVPD, def2-TZVP, def2-mTZVPP, LANL2DZ)\n\
+         \t--basis <basis>                      (default: sto-3g; supports 6-31G(d,p), 6-31+G(d,p), 6-311G(d,p), 6-311+G(d,p), def2-SVP, def2-SVPD, def2-TZVP, def2-mTZVPP, cc-pVDZ, cc-pVTZ, aug-cc-pVDZ, LANL2DZ)\n\
+         \t--basis-file <path>                  Load orbital basis (and optional ECP) from Gaussian .gbs or MolSSI BSE .json\n\
+         \t--aux-basis-file <path>              Load auxiliary basis from Gaussian .gbs or MolSSI BSE .json\n\\
          \t--spherical                          Use pure spherical harmonic 5D/7F AO basis\n\
          \t--cartesian                          Use Cartesian 6D/10F AO basis (default)\n\
          \t--lindep <float>                     Canonical orthogonalization overlap cutoff (default: 1e-6)\n\
@@ -208,6 +217,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut method = Method::Rks;
     let mut xc = "b3lyp".to_string();
     let mut basis = "sto-3g".to_string();
+    let mut basis_file: Option<String> = None;
+    let mut aux_basis_file: Option<String> = None;
     let mut grid = "fine".to_string();
     let mut jfit_basis = calchem_model::JFitBasis::Auto;
     let mut basis_set = false;
@@ -343,6 +354,10 @@ fn parse_args() -> Result<CliArgs, String> {
                     "uhf" => Method::Uhf,
                     "rmp2" | "mp2" => Method::Rmp2,
                     "ump2" => Method::Ump2,
+                    "ccsd" | "rccsd" | "ri-ccsd" | "ri-rccsd" => Method::Rccsd,
+                    "ccsd(t)" | "rccsd(t)" | "ri-ccsd(t)" | "ri-rccsd(t)" => Method::RccsdT,
+                    "uccsd" | "ri-uccsd" => Method::Uccsd,
+                    "uccsd(t)" | "ri-uccsd(t)" => Method::UccsdT,
                     _ => return Err(format!("Unsupported method '{v}'")),
                 };
             }
@@ -402,6 +417,12 @@ fn parse_args() -> Result<CliArgs, String> {
             "--basis" => {
                 basis = next_val(&mut i, "--basis")?;
                 basis_set = true;
+            }
+            "--basis-file" => {
+                basis_file = Some(next_val(&mut i, "--basis-file")?);
+            }
+            "--aux-basis-file" => {
+                aux_basis_file = Some(next_val(&mut i, "--aux-basis-file")?);
             }
             "--grid" => {
                 grid = next_val(&mut i, "--grid")?;
@@ -876,6 +897,8 @@ fn parse_args() -> Result<CliArgs, String> {
         method,
         xc,
         basis,
+        basis_file,
+        aux_basis_file,
         grid,
         rij, cosx, cosx_grid, jfit_basis, spherical, is_r2scan3c, lindep_thresh,
         direct,
@@ -1548,7 +1571,21 @@ fn run() -> Result<(), String> {
     };
 
     let t1 = Instant::now();
-    let basis = BasisSet::from_name(&cli.basis, &mol).map_err(|e| e.to_string())?;
+    let basis = if let Some(ref bf) = cli.basis_file {
+        let (bs, _prefers_sph) = BasisSet::from_external_file(Path::new(bf), &mol)
+            .map_err(|e| e.to_string())?;
+        bs
+    } else {
+        BasisSet::from_name(&cli.basis, &mol).map_err(|e| e.to_string())?
+    };
+    let custom_aux = if let Some(ref af) = cli.aux_basis_file {
+        Some(
+            calchem_int::density_fitting::AuxiliaryBasisSet::from_external_file(Path::new(af), &mol)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let t_basis = t1.elapsed();
 
     let opts = ScfOptions {
@@ -1605,14 +1642,28 @@ fn run() -> Result<(), String> {
     }
 
     let reference = match cli.method {
-        Method::Rhf | Method::Rmp2 => Reference::Rhf,
-        Method::Uhf | Method::Ump2 => Reference::Uhf,
+        Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => Reference::Rhf,
+        Method::Uhf | Method::Ump2 | Method::Uccsd | Method::UccsdT => Reference::Uhf,
         Method::Rks => Reference::Rks(xc),
         Method::Uks => Reference::Uks(xc),
     };
     let is_dft = matches!(cli.method, Method::Rks | Method::Uks);
     let is_mp2 = matches!(cli.method, Method::Rmp2 | Method::Ump2);
+    let is_ccsd = matches!(
+        cli.method,
+        Method::Rccsd | Method::RccsdT | Method::Uccsd | Method::UccsdT
+    );
+    let is_ccsd_triples = matches!(cli.method, Method::RccsdT | Method::UccsdT);
     let is_dh = is_dft && xc.is_double_hybrid();
+    if is_ccsd && cli.task != Task::Energy {
+        return Err(format!(
+            "Method '{:?}' currently supports single-point energy (--task energy) only; analytic CCSD/CCSD(T) gradients, optimization, frequencies, and TD-DFT are not yet implemented",
+            cli.method
+        ));
+    }
+    if is_ccsd && cli.solv_model.is_some() {
+        return Err("RI-CCSD / RI-CCSD(T) does not currently support implicit solvation (--solv)".into());
+    }
     if is_mp2 && cli.method == Method::Ump2 && cli.task != Task::Energy { return Err("Method 'ump2' currently supports single-point energy (--task energy) only; analytic UMP2 gradients, optimization, and frequencies are not yet implemented".into()); } if is_dh && cli.method == Method::Uks && cli.task != Task::Energy { return Err(format!("Open-shell double-hybrid '{}' currently supports single-point energy (--task energy) only", xc.canonical_name())); } if (is_mp2 || is_dh) && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt) {
         return Err(format!(
             "Method '{}' / XC '{}' currently supports single-point energy (--task energy) only; gradients, optimization, frequencies, TD-DFT, and coupling are not yet implemented",
@@ -2167,8 +2218,8 @@ fn run() -> Result<(), String> {
                 unreachable!("solv.is_some() guarantees resolved_solvent");
             };
             let method_str = match cli.method {
-                Method::Rhf | Method::Rmp2 => "rhf",
-                Method::Uhf | Method::Ump2 => "uhf",
+                Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => "rhf",
+                Method::Uhf | Method::Ump2 | Method::Uccsd | Method::UccsdT => "uhf",
                 Method::Rks => "rks",
                 Method::Uks => "uks",
             };
@@ -2487,14 +2538,20 @@ fn run() -> Result<(), String> {
             } else {
                 None
             };
-            let scf_ckpt_save = cli
-                .checkpoint
-                .as_deref()
-                .map(|b| checkpoint::resolve_ckpt_path(b, "scf.checkpoint.json"));
-            let scf_ckpt_load = cli
-                .resume
-                .as_deref()
-                .map(|b| checkpoint::resolve_ckpt_path(b, "scf.checkpoint.json"));
+            let scf_ckpt_save = if is_ccsd {
+                None
+            } else {
+                cli.checkpoint
+                    .as_deref()
+                    .map(|b| checkpoint::resolve_ckpt_path(b, "scf.checkpoint.json"))
+            };
+            let scf_ckpt_load = if is_ccsd {
+                None
+            } else {
+                cli.resume
+                    .as_deref()
+                    .map(|b| checkpoint::resolve_ckpt_path(b, "scf.checkpoint.json"))
+            };
             let point = if let (Some(ref lp), Some(ref fp)) = (&scf_ckpt_load, &model_fp) {
                 let ckpt = checkpoint::load_scf_checkpoint(lp, fp, &initial_geom_hash)?;
                 let xc_grid = if matches!(reference, Reference::Rks(_) | Reference::Uks(_)) {
@@ -2595,6 +2652,116 @@ fn run() -> Result<(), String> {
             e_disp = d_val;
             e_gcp = g_val;
             final_energy = point.energy() + corr_tot;
+            if is_ccsd && cli.task == Task::Energy {
+                let resume_amps = if let Some(ref rpath) = cli.resume {
+                    let txt = std::fs::read_to_string(rpath).map_err(|e| {
+                        format!("Failed to read CCSD resume checkpoint '{rpath}': {e}")
+                    })?;
+                    let data: calchem_scf::CcsdCheckpointData = serde_json::from_str(&txt)
+                        .map_err(|e| format!("Invalid CCSD resume checkpoint '{rpath}': {e}"))?;
+                    Some(data)
+                } else {
+                    None
+                };
+                let ccsd_opts = calchem_scf::RiCcsdOptions {
+                    frozen_core: !cli.full_core,
+                    use_gpu: opts.use_gpu,
+                    compute_triples: is_ccsd_triples,
+                    max_iter: cli.max_iter.min(200),
+                    conv_energy: if cli.conv_energy_set { cli.conv_energy } else { 1e-8 },
+                    conv_amp: 1e-6,
+                    diis_max_vecs: cli.diis_max_vecs,
+                    heartbeat: true,
+                    resume_amps,
+                };
+                let ccsd_res = match &point {
+                    GasPoint::Restricted(wfn, _, _) => {
+                        let stride = wfn.mo_row_stride().unwrap_or(wfn.n_ao);
+                        let mut c_mat = calchem_tensor::Matrix2D::zeros(wfn.n_ao, wfn.n_mo);
+                        for mu in 0..wfn.n_ao {
+                            for i in 0..wfn.n_mo {
+                                c_mat.set(mu, i, wfn.mo_coefficients[mu * stride + i]);
+                            }
+                        }
+                        calchem_scf::ri_rccsd_t(
+                            &mol,
+                            &basis,
+                            &c_mat,
+                            &wfn.mo_energies,
+                            wfn.mo_occupations.iter().filter(|&&occ| occ > 0.5).count(),
+                            custom_aux.as_ref(),
+                            &ccsd_opts,
+                        )
+                    }
+                    GasPoint::Unrestricted(wfn, _, _) => {
+                        let n_mo = wfn.n_mo();
+                        let stride = wfn.mo_coefficients_alpha.len() / wfn.n_ao.max(1);
+                        let mut ca = calchem_tensor::Matrix2D::zeros(wfn.n_ao, n_mo);
+                        let mut cb = calchem_tensor::Matrix2D::zeros(wfn.n_ao, n_mo);
+                        for mu in 0..wfn.n_ao {
+                            for i in 0..n_mo {
+                                ca.set(mu, i, wfn.mo_coefficients_alpha[mu * stride + i]);
+                                cb.set(mu, i, wfn.mo_coefficients_beta[mu * stride + i]);
+                            }
+                        }
+                        calchem_scf::ri_uccsd_t(
+                            &mol,
+                            &basis,
+                            &ca,
+                            &wfn.mo_energies_alpha,
+                            wfn.n_alpha,
+                            &cb,
+                            &wfn.mo_energies_beta,
+                            wfn.n_beta,
+                            custom_aux.as_ref(),
+                            &ccsd_opts,
+                        )
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+                if let Some(ref cpath) = cli.checkpoint {
+                    let payload = serde_json::to_string(&ccsd_res.checkpoint)
+                        .map_err(|e| format!("Failed to serialize CCSD checkpoint: {e}"))?;
+                    std::fs::write(cpath, payload).map_err(|e| {
+                        format!("Failed to write CCSD checkpoint '{cpath}': {e}")
+                    })?;
+                }
+                let e_scf_only = point.energy();
+                let e_corr = ccsd_res.e_ccsd_t.unwrap_or(ccsd_res.e_ccsd);
+                final_energy = e_scf_only + e_corr + corr_tot;
+                task_converged = scf.converged && ccsd_res.converged;
+                extra_gpu_kernels += ccsd_res.gpu_kernel_invocations;
+                extra_gpu_fallbacks += ccsd_res.gpu_fallback_invocations;
+                settings = serde_json::json!({
+                    "correlation": match cli.method {
+                        Method::Rccsd => "ri_rccsd",
+                        Method::RccsdT => "ri_rccsd_t",
+                        Method::Uccsd => "ri_uccsd",
+                        Method::UccsdT => "ri_uccsd_t",
+                        _ => "ri_ccsd",
+                    },
+                    "ccsd_converged": ccsd_res.converged,
+                    "ccsd_iterations": ccsd_res.iterations,
+                    "e_scf_hartree": e_scf_only,
+                    "e_mp2_hartree": ccsd_res.e_mp2,
+                    "e_ccsd_hartree": ccsd_res.e_ccsd,
+                    "e_triples_hartree": ccsd_res.e_triples,
+                    "e_ccsd_t_hartree": ccsd_res.e_ccsd_t,
+                    "t1_diagnostic": ccsd_res.t1_diag,
+                    "d1_diagnostic": ccsd_res.d1_diag,
+                    "max_t1": ccsd_res.max_t1,
+                    "max_t2": ccsd_res.max_t2,
+                    "dominant_t1": ccsd_res.dominant_t1,
+                    "dominant_t2": ccsd_res.dominant_t2,
+                    "frozen_core": !cli.full_core,
+                    "n_core": ccsd_res.n_core,
+                    "aux_basis": ccsd_res.aux_basis_name,
+                    "n_aux_cart": ccsd_res.n_aux_cart,
+                    "n_aux_eff": ccsd_res.n_aux_eff,
+                    "ccsd_gpu_kernel_invocations": ccsd_res.gpu_kernel_invocations,
+                    "ccsd_gpu_fallback_invocations": ccsd_res.gpu_fallback_invocations
+                });
+            }
             if (is_mp2 || is_dh) && matches!(cli.task, Task::Energy | Task::Gradient) {
                 let mp2_res = match &point {
                     GasPoint::Restricted(wfn, _, _) => {
@@ -3501,9 +3668,9 @@ fn run() -> Result<(), String> {
             };
             let vib_method = match cli.method {
                 Method::Rks => calchem_vib::VibMethod::Rks(xc),
-                Method::Rhf | Method::Rmp2 => calchem_vib::VibMethod::Rhf,
+                Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => calchem_vib::VibMethod::Rhf,
                 Method::Uks => calchem_vib::VibMethod::Uks(xc),
-                Method::Uhf | Method::Ump2 => calchem_vib::VibMethod::Uhf,
+                Method::Uhf | Method::Ump2 | Method::Uccsd | Method::UccsdT => calchem_vib::VibMethod::Uhf,
             };
             let _planned_mode = calchem_vib::resolve_hessian_mode(&mol, vib_method, &freq_opts)
                 .map_err(|e| e.to_string())?;
@@ -3894,8 +4061,8 @@ fn run() -> Result<(), String> {
             Task::Nmr => "NMR",
         };
         let spin_prefix = match cli.method {
-            Method::Rhf | Method::Rks | Method::Rmp2 => "R",
-            Method::Uhf | Method::Uks | Method::Ump2 => "U",
+            Method::Rhf | Method::Rks | Method::Rmp2 | Method::Rccsd | Method::RccsdT => "R",
+            Method::Uhf | Method::Uks | Method::Ump2 | Method::Uccsd | Method::UccsdT => "U",
         };
         let method_label = format!("{spin_prefix}{}", functional.to_ascii_uppercase());
         let meta = calchem_prop::FchkMetadata {

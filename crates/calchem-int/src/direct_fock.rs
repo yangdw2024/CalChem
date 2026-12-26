@@ -1157,7 +1157,14 @@ impl DirectFockEngine {
     }
 
     fn ensure_gpu_engine(&self, basis: &BasisSet) -> Option<&calchem_cuda::GpuDirectEngine> {
-        if !self.use_gpu || self.sig_pairs.is_empty() || !calchem_cuda::is_cuda_available() {
+        if !self.use_gpu
+            || self.sig_pairs.is_empty()
+            || !calchem_cuda::is_cuda_available()
+            || basis
+                .shells
+                .iter()
+                .any(|s| s.shell_type.angular_momentum() > 3)
+        {
             return None;
         }
         self.gpu_engine

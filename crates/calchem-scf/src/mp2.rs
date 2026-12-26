@@ -114,6 +114,7 @@ pub fn build_spherical_metric_inv_sqrt(
     // Now apply T_aux^T on the right: M[r, cart] = sum_s V_inv_sqrt[r, s] * T_aux[cart, s]
     let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
     let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+    let (_, _, g_blk) = shell_cart_to_sph(ShellType::G);
     let mut sph_offsets = Vec::with_capacity(aux.shells.len());
     let mut off = 0usize;
     for sh in &aux.shells {
@@ -148,6 +149,15 @@ pub fn build_spherical_metric_inv_sqrt(
                             let mut acc = 0.0;
                             for s in 0..7 {
                                 acc += v_row[s_off + s] * f_blk[c * 7 + s];
+                            }
+                            m_row[c_off + c] = acc;
+                        }
+                    }
+                    ShellType::G => {
+                        for c in 0..15 {
+                            let mut acc = 0.0;
+                            for s in 0..9 {
+                                acc += v_row[s_off + s] * g_blk[c * 9 + s];
                             }
                             m_row[c_off + c] = acc;
                         }

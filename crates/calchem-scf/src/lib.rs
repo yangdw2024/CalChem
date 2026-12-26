@@ -1,3 +1,5 @@
+pub mod ccsd;
+pub mod ccsd_t;
 pub mod diis;
 pub mod fock_builder;
 pub mod guess;
@@ -8,6 +10,9 @@ pub mod stability;
 pub mod uhf;
 pub mod uks;
 
+pub use ccsd::{
+    ri_rccsd_t, ri_uccsd_t, CcsdCheckpointData, DominantT1, DominantT2, RiCcsdOptions, RiCcsdResult,
+};
 pub use diis::DiisState;
 pub use fock_builder::{
     CosxStageEngines, RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder,

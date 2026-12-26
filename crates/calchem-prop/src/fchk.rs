@@ -78,6 +78,8 @@ fn gaussian_cartesian_perm(st: ShellType) -> &'static [usize] {
         ShellType::P => &[0, 1, 2],
         ShellType::D => &[0, 3, 5, 1, 2, 4],
         ShellType::F => &[0, 6, 9, 3, 1, 2, 5, 8, 7, 4],
+        // Gaussian G (15G): [zzzz, yzzz, yyzz, yyyz, yyyy, xzzz, xyzz, xyyz, xyyy, xxzz, xxyz, xxyy, xxxz, xxxy, xxxx]
+        ShellType::G => &[14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
     }
 }
 
@@ -530,6 +532,13 @@ pub fn format_fchk(
                     -3
                 } else {
                     3
+                }
+            }
+            ShellType::G => {
+                if meta.spherical {
+                    -4
+                } else {
+                    4
                 }
             }
         })

@@ -16,9 +16,10 @@ use crate::primitive::GaussianPair;
 use crate::screening::shell_pair_bounds;
 use calchem_basis::spherical::shell_cart_to_sph;
 use calchem_basis::{
-    load_def2_jfit_for_element, load_def2_mtzvpp_jfit_for_element,
+    load_aug_cc_pvdz_rifit_for_element, load_cc_pvdz_rifit_for_element,
+    load_cc_pvtz_rifit_for_element, load_def2_jfit_for_element, load_def2_mtzvpp_jfit_for_element,
     load_def2_svp_rifit_for_element, load_def2_tzvp_rifit_for_element, primitive_norm, BasisSet,
-    Shell, ShellType,
+    ExternalBasisData, Shell, ShellType,
 };
 use calchem_model::{CalcError, Molecule};
 use calchem_tensor::{gemm_nn_into, gemm_nt_into, Matrix2D, SpdFactor};
@@ -364,14 +365,69 @@ impl AuxiliaryBasisSet {
         Self::build_from_loader(mol, primary, "def2-tzvp-rifit", load_def2_tzvp_rifit_for_element)
     }
 
-    /// Auto-selects the RI-MP2 correlation fitting auxiliary basis matching `primary.name`.
+    /// Auto-selects the RI-MP2 / RI-CCSD correlation fitting auxiliary basis matching `primary.name`.
     pub fn build_def2_rifit_for_primary(mol: &Molecule, primary: &BasisSet) -> Self {
         let nm = primary.name.to_ascii_lowercase();
-        if nm.contains("tz") || nm.contains("mtzvpp") {
+        if nm.contains("aug-cc-pvdz") || nm.contains("augccpvdz") {
+            Self::build_from_loader(
+                mol,
+                primary,
+                "aug-cc-pvdz-rifit",
+                load_aug_cc_pvdz_rifit_for_element,
+            )
+        } else if nm.contains("cc-pvtz") || nm.contains("ccpvtz") {
+            Self::build_from_loader(
+                mol,
+                primary,
+                "cc-pvtz-rifit",
+                load_cc_pvtz_rifit_for_element,
+            )
+        } else if nm.contains("cc-pvdz") || nm.contains("ccpvdz") {
+            Self::build_from_loader(
+                mol,
+                primary,
+                "cc-pvdz-rifit",
+                load_cc_pvdz_rifit_for_element,
+            )
+        } else if nm.contains("tz") || nm.contains("mtzvpp") {
             Self::build_def2_tzvp_rifit(mol, primary)
         } else {
             Self::build_def2_svp_rifit(mol, primary)
         }
+    }
+
+    /// Constructs an auxiliary basis set from an external `.gbs` or MolSSI BSE `.json` file.
+    /// Fails cleanly before SCF if any molecule element is missing from the file.
+    pub fn from_external_file(path: &std::path::Path, mol: &Molecule) -> Result<Self, CalcError> {
+        let data = ExternalBasisData::from_file(path)?;
+        let mut shells = Vec::new();
+        let mut ao_offset = 0usize;
+        for (atom_idx, atom) in mol.atoms.iter().enumerate() {
+            let elem_shells = data
+                .aux_shells_for_element(atom.z)?
+                .ok_or_else(|| {
+                    CalcError::UnsupportedBasis(format!(
+                        "Element '{}' not found in external auxiliary basis '{}'",
+                        atom.symbol, data.name
+                    ))
+                })?;
+            for (st, exps, coeffs) in elem_shells {
+                shells.push(AuxiliaryShell {
+                    atom_index: atom_idx,
+                    center: atom.position_bohr,
+                    shell_type: st,
+                    exponents: exps,
+                    coeffs,
+                    ao_offset,
+                });
+                ao_offset += st.n_ao();
+            }
+        }
+        Ok(Self {
+            name: data.name,
+            shells,
+            n_aux: ao_offset,
+        })
     }
 }
 
@@ -642,8 +698,8 @@ struct PrecomputedPrimPair3C {
     qd: [f64; 3],
     cd: [f64; 3],
     two_pi25_kab_over_q: f64,
-    ci_norm: [f64; 10],
-    cj_norm: [f64; 10],
+    ci_norm: [f64; 15],
+    cj_norm: [f64; 15],
 }
 
 fn precompute_prim_pairs_3c(i_shell: &Shell, j_shell: &Shell) -> Vec<PrecomputedPrimPair3C> {
@@ -655,7 +711,7 @@ fn precompute_prim_pairs_3c(i_shell: &Shell, j_shell: &Shell) -> Vec<Precomputed
     let two_pi25 = 2.0 * PI.powf(2.5);
 
     for (i_prim, prim_i) in i_shell.primitives.iter().enumerate() {
-        let mut ci_norm = [0.0f64; 10];
+        let mut ci_norm = [0.0f64; 15];
         for (ii, &i_lmn) in i_comps.iter().enumerate() {
             ci_norm[ii] = prim_i.coeff * i_shell.primitive_norm_for(i_prim, i_lmn);
         }
@@ -669,7 +725,7 @@ fn precompute_prim_pairs_3c(i_shell: &Shell, j_shell: &Shell) -> Vec<Precomputed
             if pair_cd.kab < 1e-18 {
                 continue;
             }
-            let mut cj_norm = [0.0f64; 10];
+            let mut cj_norm = [0.0f64; 15];
             for (jj, &j_lmn) in j_comps.iter().enumerate() {
                 cj_norm[jj] = prim_j.coeff * j_shell.primitive_norm_for(j_prim, j_lmn);
             }
@@ -890,8 +946,8 @@ pub fn eri_3center_primitive(
         qd,
         cd: pair_cd.ab,
         two_pi25_kab_over_q: 2.0 * PI.powf(2.5) * pair_cd.kab / pair_cd.gamma,
-        ci_norm: [1.0; 10],
-        cj_norm: [1.0; 10],
+        ci_norm: [1.0; 15],
+        cj_norm: [1.0; 15],
     };
     let mut vrr_cache = Vec::new();
     let mut data = Eri3CenterData::init_from_pair(gamma_p, r_p, &pp, max_p, max_ab, &mut vrr_cache);
@@ -1179,6 +1235,7 @@ pub fn project_aux_metric_to_spherical(aux: &AuxiliaryBasisSet, v_cart: &Matrix2
     }
     let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
     let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+    let (_, _, g_blk) = shell_cart_to_sph(ShellType::G);
 
     // Step 1: tmp (n_cart x n_sph) = V_cart * T_aux (block-diagonal right multiplication)
     let mut tmp = vec![0.0f64; n_cart * n_sph];
@@ -1208,6 +1265,15 @@ pub fn project_aux_metric_to_spherical(aux: &AuxiliaryBasisSet, v_cart: &Matrix2
                             let mut acc = 0.0;
                             for c in 0..10 {
                                 acc += v_row[c_off + c] * f_blk[c * 7 + s];
+                            }
+                            tmp_row[s_off + s] = acc;
+                        }
+                    }
+                    ShellType::G => {
+                        for s in 0..9 {
+                            let mut acc = 0.0;
+                            for c in 0..15 {
+                                acc += v_row[c_off + c] * g_blk[c * 9 + s];
                             }
                             tmp_row[s_off + s] = acc;
                         }
@@ -1258,6 +1324,20 @@ pub fn project_aux_metric_to_spherical(aux: &AuxiliaryBasisSet, v_cart: &Matrix2
                     }
                 }
             }
+            ShellType::G => {
+                for s in 0..9 {
+                    let dst = &mut v_sph.data[(s_off + s) * n_sph..(s_off + s + 1) * n_sph];
+                    for c in 0..15 {
+                        let w = g_blk[c * 9 + s];
+                        if w != 0.0 {
+                            let src = &tmp[(c_off + c) * n_sph..(c_off + c + 1) * n_sph];
+                            for col in 0..n_sph {
+                                dst[col] += w * src[col];
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     // Enforce exact symmetry against floating-point rounding
@@ -1275,6 +1355,7 @@ pub fn project_aux_metric_to_spherical(aux: &AuxiliaryBasisSet, v_cart: &Matrix2
 fn project_cart_to_sph_vec(aux: &AuxiliaryBasisSet, v_cart: &[f64]) -> Vec<f64> {
     let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
     let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+    let (_, _, g_blk) = shell_cart_to_sph(ShellType::G);
     let n_sph: usize = aux.shells.iter().map(|s| s.shell_type.n_ao_spherical()).sum();
     let mut v_sph = vec![0.0f64; n_sph];
     let mut s_off = 0usize;
@@ -1309,6 +1390,16 @@ fn project_cart_to_sph_vec(aux: &AuxiliaryBasisSet, v_cart: &[f64]) -> Vec<f64> 
                 }
                 s_off += 7;
             }
+            ShellType::G => {
+                for s in 0..9 {
+                    let mut acc = 0.0;
+                    for c in 0..15 {
+                        acc += g_blk[c * 9 + s] * v_cart[c_off + c];
+                    }
+                    v_sph[s_off + s] = acc;
+                }
+                s_off += 9;
+            }
         }
     }
     v_sph
@@ -1318,6 +1409,7 @@ fn project_cart_to_sph_vec(aux: &AuxiliaryBasisSet, v_cart: &[f64]) -> Vec<f64> 
 fn lift_sph_to_cart_vec(aux: &AuxiliaryBasisSet, x_sph: &[f64]) -> Vec<f64> {
     let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
     let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+    let (_, _, g_blk) = shell_cart_to_sph(ShellType::G);
     let mut x_cart = vec![0.0f64; aux.n_aux];
     let mut s_off = 0usize;
     for sh in &aux.shells {
@@ -1350,6 +1442,16 @@ fn lift_sph_to_cart_vec(aux: &AuxiliaryBasisSet, x_sph: &[f64]) -> Vec<f64> {
                     x_cart[c_off + c] = acc;
                 }
                 s_off += 7;
+            }
+            ShellType::G => {
+                for c in 0..15 {
+                    let mut acc = 0.0;
+                    for s in 0..9 {
+                        acc += g_blk[c * 9 + s] * x_sph[s_off + s];
+                    }
+                    x_cart[c_off + c] = acc;
+                }
+                s_off += 9;
             }
         }
     }
@@ -1453,7 +1555,7 @@ fn precompute_primary_pair_metas_3c(
             };
 
             for (i_prim, prim_i) in i_shell.primitives.iter().enumerate() {
-                let mut ci_norm = [0.0f64; 10];
+                let mut ci_norm = [0.0f64; 15];
                 for (ii, &i_lmn) in i_comps.iter().enumerate() {
                     ci_norm[ii] = prim_i.coeff * i_shell.primitive_norm_for(i_prim, i_lmn);
                 }
@@ -1467,7 +1569,7 @@ fn precompute_primary_pair_metas_3c(
                     if pair_cd.kab < 1e-18 {
                         continue;
                     }
-                    let mut cj_norm = [0.0f64; 10];
+                    let mut cj_norm = [0.0f64; 15];
                     for (jj, &j_lmn) in j_comps.iter().enumerate() {
                         cj_norm[jj] = prim_j.coeff * j_shell.primitive_norm_for(j_prim, j_lmn);
                     }
@@ -5130,8 +5232,8 @@ pub fn contract_3c_gradient_dense(
                             qd,
                             cd: pair_cd.ab,
                             two_pi25_kab_over_q: two_pi25 * pair_cd.kab / pair_cd.gamma,
-                            ci_norm: [1.0; 10],
-                            cj_norm: [1.0; 10],
+                            ci_norm: [1.0; 15],
+                            cj_norm: [1.0; 15],
                         };
                         for &(p_idx, _) in &active_p {
                             let p_sh = &aux.shells[p_idx];

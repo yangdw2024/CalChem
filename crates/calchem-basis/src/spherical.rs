@@ -1,4 +1,4 @@
-//! Exact Schlegel-Frisch (1995) Cartesian-to-real-solid-harmonic (`6D -> 5D`, `10F -> 7F`)
+//! Exact Schlegel-Frisch (1995) Cartesian-to-real-solid-harmonic (`6D -> 5D`, `10F -> 7F`, `15G -> 9G`)
 //! AO basis transformation matrices.
 //!
 //! Each column of the transformation matrix `C` (`n_cart x n_sph`) gives a normalized real
@@ -6,6 +6,8 @@
 //! defined by `ShellType::components()`:
 //! - `D`: `[xx, xy, xz, yy, yz, zz]` -> `[d0, d+1, d-1, d+2, d-2]`
 //! - `F`: `[xxx, xxy, xxz, xyy, xyz, xzz, yyy, yyz, yzz, zzz]` -> `[f0, f+1, f-1, f+2, f-2, f+3, f-3]`
+//! - `G`: `[xxxx, xxxy, xxxz, xxyy, xxyz, xxzz, xyyy, xyyz, xyzz, xzzz, yyyy, yyyz, yyzz, yzzz, zzzz]`
+//!        -> `[g0, g+1, g-1, g+2, g-2, g+3, g-3, g+4, g-4]`
 //!
 //! Orthonormality `C^T S_cart C = I_sph` holds identically to machine precision (`< 1e-14`)
 //! for any Gaussian exponent or contraction.
@@ -85,6 +87,97 @@ pub fn shell_cart_to_sph(st: ShellType) -> (usize, usize, Vec<f64>) {
 
             (10, 7, m)
         }
+        ShellType::G => {
+            // Rows: [xxxx(0), xxxy(1), xxxz(2), xxyy(3), xxyz(4), xxzz(5),
+            //        xyyy(6), xyyz(7), xyzz(8), xzzz(9), yyyy(10), yyyz(11),
+            //        yyzz(12), yzzz(13), zzzz(14)]
+            // Cols: [g0, g+1, g-1, g+2, g-2, g+3, g-3, g+4, g-4]
+            // Exact Schlegel-Frisch (1995) transformation derived from real solid harmonics
+            // S_{4,m} in the normalized Cartesian Gaussian basis:
+            //   c_{lmn} = raw_coeff * sqrt((2l-1)!! (2m-1)!! (2n-1)!!) / norm_m
+            let comps = ShellType::G.components();
+            let mut m = vec![0.0_f64; 15 * 9];
+            let raw: [(usize, &[(usize, f64)]); 9] = [
+                // g0: 35 z^4 - 30 x^2 z^2 - 30 y^2 z^2 + 3 x^4 + 6 x^2 y^2 + 3 y^4
+                (0, &[(14, 35.0), (5, -30.0), (12, -30.0), (0, 3.0), (3, 6.0), (10, 3.0)]),
+                // g+1: 7 x z^3 - 3 x^3 z - 3 x y^2 z
+                (1, &[(9, 7.0), (2, -3.0), (7, -3.0)]),
+                // g-1: 7 y z^3 - 3 x^2 y z - 3 y^3 z
+                (2, &[(13, 7.0), (4, -3.0), (11, -3.0)]),
+                // g+2: 7 x^2 z^2 - 7 y^2 z^2 - x^4 + y^4
+                (3, &[(5, 7.0), (12, -7.0), (0, -1.0), (10, 1.0)]),
+                // g-2: 7 x y z^2 - x^3 y - x y^3
+                (4, &[(8, 7.0), (1, -1.0), (6, -1.0)]),
+                // g+3: x^3 z - 3 x y^2 z
+                (5, &[(2, 1.0), (7, -3.0)]),
+                // g-3: 3 x^2 y z - y^3 z
+                (6, &[(4, 3.0), (11, -1.0)]),
+                // g+4: x^4 - 6 x^2 y^2 + y^4
+                (7, &[(0, 1.0), (3, -6.0), (10, 1.0)]),
+                // g-4: x^3 y - x y^3
+                (8, &[(1, 1.0), (6, -1.0)]),
+            ];
+
+            // Precompute exact same-center overlap factors for Cartesian g functions
+            // S(a,b) = prod_q [ if (a_q+b_q) even { (a_q+b_q-1)!! } else { 0 } ] / sqrt(prod_q (2a_q-1)!!(2b_q-1)!!)
+            let df_odd = |k: i32| -> f64 {
+                if k <= 0 {
+                    1.0
+                } else {
+                    let mut p = 1.0;
+                    let mut j = k;
+                    while j > 0 {
+                        p *= j as f64;
+                        j -= 2;
+                    }
+                    p
+                }
+            };
+            let w_cart: [f64; 15] = std::array::from_fn(|i| {
+                let c = comps[i];
+                (df_odd(2 * c[0] as i32 - 1)
+                    * df_odd(2 * c[1] as i32 - 1)
+                    * df_odd(2 * c[2] as i32 - 1))
+                .sqrt()
+            });
+            let s_cart = |i: usize, j: usize| -> f64 {
+                let a = comps[i];
+                let b = comps[j];
+                let mut num = 1.0;
+                for q in 0..3 {
+                    let s = a[q] + b[q];
+                    if s % 2 != 0 {
+                        return 0.0;
+                    }
+                    num *= df_odd(s as i32 - 1);
+                }
+                num / (w_cart[i] * w_cart[j])
+            };
+
+            for (col, entries) in raw {
+                let mut col_vec = [0.0_f64; 15];
+                for &(row, coeff) in entries {
+                    col_vec[row] = coeff * w_cart[row];
+                }
+                let mut norm_sq = 0.0;
+                for i in 0..15 {
+                    if col_vec[i] == 0.0 {
+                        continue;
+                    }
+                    for j in 0..15 {
+                        if col_vec[j] != 0.0 {
+                            norm_sq += col_vec[i] * col_vec[j] * s_cart(i, j);
+                        }
+                    }
+                }
+                let inv_norm = 1.0 / norm_sq.sqrt();
+                for i in 0..15 {
+                    m[i * 9 + col] = col_vec[i] * inv_norm;
+                }
+            }
+
+            (15, 9, m)
+        }
     }
 }
 
@@ -139,8 +232,14 @@ mod tests {
     }
 
     #[test]
-    fn test_spherical_transform_is_exact_orthonormal_for_d_and_f() {
-        for st in [ShellType::S, ShellType::P, ShellType::D, ShellType::F] {
+    fn test_spherical_transform_is_exact_orthonormal_for_d_f_and_g() {
+        for st in [
+            ShellType::S,
+            ShellType::P,
+            ShellType::D,
+            ShellType::F,
+            ShellType::G,
+        ] {
             let comps = st.components();
             let (nc, ns, c_mat) = shell_cart_to_sph(st);
             assert_eq!(nc, comps.len());

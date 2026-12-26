@@ -1,7 +1,9 @@
+pub mod external;
 pub mod normalization;
 pub mod spherical;
 
 use calchem_model::{atomic_number_from_symbol, CalcError, Molecule};
+pub use external::ExternalBasisData;
 pub use normalization::{
     double_factorial_odd, normalized_contraction, normalized_primitive_self_overlap, primitive_norm,
 };
@@ -25,6 +27,12 @@ const DEF2_UNIVERSAL_JFIT_JSON: &str = include_str!("../data/def2-universal-jfit
 const DEF2_MTZVPP_J_JSON: &str = include_str!("../data/def2-mtzvpp-j.json");
 const DEF2_SVP_RIFIT_JSON: &str = include_str!("../data/def2-svp-rifit.json");
 const DEF2_TZVP_RIFIT_JSON: &str = include_str!("../data/def2-tzvp-rifit.json");
+const CC_PVDZ_JSON: &str = include_str!("../data/cc-pvdz.json");
+const CC_PVTZ_JSON: &str = include_str!("../data/cc-pvtz.json");
+const AUG_CC_PVDZ_JSON: &str = include_str!("../data/aug-cc-pvdz.json");
+const CC_PVDZ_RIFIT_JSON: &str = include_str!("../data/cc-pvdz-rifit.json");
+const CC_PVTZ_RIFIT_JSON: &str = include_str!("../data/cc-pvtz-rifit.json");
+const AUG_CC_PVDZ_RIFIT_JSON: &str = include_str!("../data/aug-cc-pvdz-rifit.json");
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawAuxShellData {
@@ -64,6 +72,7 @@ pub fn load_def2_jfit_for_element(atomic_number: u8) -> Option<Vec<(ShellType, V
         parsed.elements
     });
     lookup_aux_shells(map, atomic_number)
+        .map(|shells| shells.into_iter().filter(|(st, _, _)| st.angular_momentum() <= 3).collect())
 }
 
 /// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
@@ -98,7 +107,7 @@ pub fn load_def2_svp_rifit_for_element(
 }
 
 /// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
-/// MolSSI BSE `def2-TZVP-RIFIT` (`def2-TZVP/C`, Weigend et al. 1998/2005) up to F-shells (`l <= 3`).
+/// MolSSI BSE `def2-TZVP-RIFIT` (`def2-TZVP/C`, Weigend et al. 1998/2005) up to G-shells (`l <= 4`).
 pub fn load_def2_tzvp_rifit_for_element(
     atomic_number: u8,
 ) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
@@ -112,44 +121,89 @@ pub fn load_def2_tzvp_rifit_for_element(
     lookup_aux_shells(map, atomic_number).or_else(|| load_def2_svp_rifit_for_element(atomic_number))
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RawShellData {
-    shell_type: String,
-    exponents: Vec<f64>,
-    coefficients: Vec<f64>,
+/// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
+/// MolSSI BSE `cc-pVDZ-RIFIT` up to G-shells (`l <= 4`).
+pub fn load_cc_pvdz_rifit_for_element(
+    atomic_number: u8,
+) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<String, Vec<RawAuxShellData>>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let parsed: RawAuxBasisFile =
+            serde_json::from_str(CC_PVDZ_RIFIT_JSON).expect("valid cc-pvdz-rifit.json");
+        parsed.elements
+    });
+    lookup_aux_shells(map, atomic_number)
+}
+
+/// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
+/// MolSSI BSE `cc-pVTZ-RIFIT` up to G-shells (`l <= 4`).
+pub fn load_cc_pvtz_rifit_for_element(
+    atomic_number: u8,
+) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<String, Vec<RawAuxShellData>>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let parsed: RawAuxBasisFile =
+            serde_json::from_str(CC_PVTZ_RIFIT_JSON).expect("valid cc-pvtz-rifit.json");
+        parsed.elements
+    });
+    lookup_aux_shells(map, atomic_number).or_else(|| load_cc_pvdz_rifit_for_element(atomic_number))
+}
+
+/// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
+/// MolSSI BSE `aug-cc-pVDZ-RIFIT` up to G-shells (`l <= 4`).
+pub fn load_aug_cc_pvdz_rifit_for_element(
+    atomic_number: u8,
+) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<String, Vec<RawAuxShellData>>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let parsed: RawAuxBasisFile =
+            serde_json::from_str(AUG_CC_PVDZ_RIFIT_JSON).expect("valid aug-cc-pvdz-rifit.json");
+        parsed.elements
+    });
+    lookup_aux_shells(map, atomic_number).or_else(|| load_cc_pvdz_rifit_for_element(atomic_number))
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RawEcpTerm {
-    r_power: u8,
-    exponent: f64,
-    coeff: f64,
+pub(crate) struct RawShellData {
+    pub(crate) shell_type: String,
+    pub(crate) exponents: Vec<f64>,
+    pub(crate) coefficients: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RawEcpChannel {
-    angular_momentum: u8,
-    terms: Vec<RawEcpTerm>,
+pub(crate) struct RawEcpTerm {
+    pub(crate) r_power: u8,
+    pub(crate) exponent: f64,
+    pub(crate) coeff: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RawElementEcp {
-    core_electrons: u8,
-    l_max: u8,
-    local: Vec<RawEcpTerm>,
+pub(crate) struct RawEcpChannel {
+    pub(crate) angular_momentum: u8,
+    pub(crate) terms: Vec<RawEcpTerm>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawElementEcp {
+    pub(crate) core_electrons: u8,
+    pub(crate) l_max: u8,
+    pub(crate) local: Vec<RawEcpTerm>,
     #[serde(default)]
-    semilocal: Vec<RawEcpChannel>,
+    pub(crate) semilocal: Vec<RawEcpChannel>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RawBasisFile {
+pub(crate) struct RawBasisFile {
     #[serde(default)]
-    name: String,
+    pub(crate) name: String,
     #[allow(dead_code)]
-    source: Option<String>,
-    elements: HashMap<String, Vec<RawShellData>>,
+    pub(crate) source: Option<String>,
+    pub(crate) elements: HashMap<String, Vec<RawShellData>>,
     #[serde(default)]
-    ecp: HashMap<String, RawElementEcp>,
+    pub(crate) ecp: HashMap<String, RawElementEcp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +212,7 @@ pub enum ShellType {
     P,
     D,
     F,
+    G,
 }
 
 impl ShellType {
@@ -167,6 +222,7 @@ impl ShellType {
             ShellType::P => 1,
             ShellType::D => 2,
             ShellType::F => 3,
+            ShellType::G => 4,
         }
     }
 
@@ -176,16 +232,18 @@ impl ShellType {
             ShellType::P => 3,
             ShellType::D => 6,
             ShellType::F => 10,
+            ShellType::G => 15,
         }
     }
 
-    /// Number of pure spherical harmonic (5D / 7F) AO components in this shell.
+    /// Number of pure spherical harmonic (5D / 7F / 9G) AO components in this shell.
     pub fn n_ao_spherical(&self) -> usize {
         match self {
             ShellType::S => 1,
             ShellType::P => 3,
             ShellType::D => 5,
             ShellType::F => 7,
+            ShellType::G => 9,
         }
     }
 
@@ -200,6 +258,7 @@ impl ShellType {
             "p" => Ok(ShellType::P),
             "d" => Ok(ShellType::D),
             "f" => Ok(ShellType::F),
+            "g" => Ok(ShellType::G),
             other => Err(CalcError::UnsupportedBasis(format!(
                 "Unsupported shell type: '{other}'"
             ))),
@@ -229,6 +288,23 @@ impl ShellType {
                 [0, 2, 1],
                 [0, 1, 2],
                 [0, 0, 3],
+            ],
+            ShellType::G => &[
+                [4, 0, 0],
+                [3, 1, 0],
+                [3, 0, 1],
+                [2, 2, 0],
+                [2, 1, 1],
+                [2, 0, 2],
+                [1, 3, 0],
+                [1, 2, 1],
+                [1, 1, 2],
+                [1, 0, 3],
+                [0, 4, 0],
+                [0, 3, 1],
+                [0, 2, 2],
+                [0, 1, 3],
+                [0, 0, 4],
             ],
         }
     }
@@ -342,6 +418,9 @@ impl BasisSet {
         "def2-svpd",
         "def2-tzvp",
         "def2-mtzvpp",
+        "cc-pvdz",
+        "cc-pvtz",
+        "aug-cc-pvdz",
         "lanl2dz",
         "lanl2dzdp",
     ];
@@ -365,6 +444,9 @@ impl BasisSet {
             "def2-svpd" | "def2svpd" => Some("def2-svpd"),
             "def2-tzvp" | "def2tzvp" => Some("def2-tzvp"),
             "def2-mtzvpp" | "def2mtzvpp" => Some("def2-mtzvpp"),
+            "cc-pvdz" | "ccpvdz" => Some("cc-pvdz"),
+            "cc-pvtz" | "ccpvtz" => Some("cc-pvtz"),
+            "aug-cc-pvdz" | "augccpvdz" => Some("aug-cc-pvdz"),
             "lanl2dz" | "lanl-2dz" => Some("lanl2dz"),
             "lanl2dzdp" | "lanl2dz(d,p)" | "lanl2dz*" => Some("lanl2dzdp"),
             _ => None,
@@ -384,6 +466,9 @@ impl BasisSet {
             Some("def2-svpd") => Self::def2_svpd(mol),
             Some("def2-tzvp") => Self::def2_tzvp(mol),
             Some("def2-mtzvpp") => Self::def2_mtzvpp(mol),
+            Some("cc-pvdz") => Self::cc_pvdz(mol),
+            Some("cc-pvtz") => Self::cc_pvtz(mol),
+            Some("aug-cc-pvdz") => Self::aug_cc_pvdz(mol),
             Some("lanl2dz") => Self::lanl2dz(mol),
             Some("lanl2dzdp") => Self::lanl2dzdp(mol),
             _ => Err(CalcError::UnsupportedBasis(format!(
@@ -444,6 +529,18 @@ impl BasisSet {
 
     pub fn def2_mtzvpp(mol: &Molecule) -> Result<Self, CalcError> {
         Self::from_json_str(DEF2_MTZVPP_JSON, mol)
+    }
+
+    pub fn cc_pvdz(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(CC_PVDZ_JSON, mol)
+    }
+
+    pub fn cc_pvtz(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(CC_PVTZ_JSON, mol)
+    }
+
+    pub fn aug_cc_pvdz(mol: &Molecule) -> Result<Self, CalcError> {
+        Self::from_json_str(AUG_CC_PVDZ_JSON, mol)
     }
 
     pub fn lanl2dz(mol: &Molecule) -> Result<Self, CalcError> {
@@ -593,7 +690,7 @@ impl BasisSet {
         Ok((n_alpha, n_beta))
     }
 
-    fn build(raw: RawBasisFile, mol: &Molecule) -> Result<Self, CalcError> {
+    pub(crate) fn build(raw: RawBasisFile, mol: &Molecule) -> Result<Self, CalcError> {
         if mol.atoms.is_empty() {
             return Err(CalcError::InvalidMolecule(
                 "Cannot build basis set for empty molecule".into(),
