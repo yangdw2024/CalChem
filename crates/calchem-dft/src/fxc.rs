@@ -969,8 +969,8 @@ impl FxcKernel {
 
         // Fast GPU initialization path: upload Morton-sorted grid ONCE, compute ground-state rho/grad on GPU,
         // compute local f_xc invariants in parallel on CPU, and upload [n_pts * 7] singlet/triplet invariants.
-        if use_gpu && !batch_meta.is_empty() && calchem_cuda::is_cuda_available() {
-            if !batch_meta.is_empty() {
+        if use_gpu && !batch_meta.is_empty() && calchem_cuda::is_cuda_available()
+            && !batch_meta.is_empty() {
                 let mut gpu_shells = Vec::with_capacity(shells.len());
                 let mut gpu_prims = Vec::new();
                 let mut gpu_comps = Vec::new();
@@ -1167,7 +1167,6 @@ impl FxcKernel {
                     }
                 }
             }
-        }
 
         let eval_chunk = |chunk: &[GridPoint],
                           active: &mut Vec<AoGradVal>,

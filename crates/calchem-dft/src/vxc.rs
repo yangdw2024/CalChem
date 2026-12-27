@@ -1168,8 +1168,8 @@ impl RksVxcEngine {
 
         // Try GPU on-the-fly FP64 Vxc path first when GPU is enabled (< 25 MB VRAM, zero 2 GB RAM cache!)
         let init_gpu_fallback = 0usize;
-        if use_gpu {
-            if calchem_cuda::is_cuda_available() {
+        if use_gpu
+            && calchem_cuda::is_cuda_available() {
                 let mut gpu_shells = Vec::with_capacity(shells.len());
                 let mut gpu_prims = Vec::new();
                 let mut gpu_comps = Vec::new();
@@ -1271,7 +1271,6 @@ impl RksVxcEngine {
                     }
                 }
             }
-        }
 
         let max_mem = std::env::var("CALCHEM_MAX_MEMORY_BYTES")
             .ok()

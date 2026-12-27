@@ -712,7 +712,7 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
         vec![0.0f64; n_vo],
     ];
 
-    let has_exx = c_hf != 0.0 || lr_exx.map_or(false, |(c_lr, _)| c_lr != 0.0);
+    let has_exx = c_hf != 0.0 || lr_exx.is_some_and(|(c_lr, _)| c_lr != 0.0);
     let direct_gpu = if has_exx && use_gpu && cosx_gpu.is_none() {
         Some(DirectFockEngine::new_with_gpu(basis, screen_tol, true))
     } else {
@@ -724,9 +724,7 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
         // p_oo = -2.0 * C_o * S_oo * C_o^T
         let tmp = gemm_nn(n_ao, n_occ, n_occ, &c_occ, &s_oo);
         let p_oo_data = gemm_nn(n_ao, n_ao, n_occ, &tmp, &c_occ_t);
-        for v in &mut p_oo[q].data {
-            *v = 0.0;
-        }
+        p_oo[q].data.fill(0.0);
         for i in 0..p_oo_data.len() {
             p_oo[q].data[i] = -2.0 * p_oo_data[i];
         }

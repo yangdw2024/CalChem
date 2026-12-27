@@ -20,3 +20,6 @@ serde = { workspace = true }
 
 [dev-dependencies]
 calchem-grad = { path = "../calchem-grad" }
+
+[lints]
+workspace = true

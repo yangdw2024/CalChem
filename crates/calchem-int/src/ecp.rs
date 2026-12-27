@@ -44,7 +44,7 @@ static ECP_GRIDS: OnceLock<EcpGrids> = OnceLock::new();
 fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut nodes = vec![0.0; n];
     let mut weights = vec![0.0; n];
-    let m = (n + 1) / 2;
+    let m = n.div_ceil(2);
     let nf = n as f64;
 
     for i in 0..m {
@@ -121,7 +121,7 @@ fn grids() -> &'static EcpGrids {
         let mut ylm_table = vec![0.0; n_ang * NUM_YLM];
 
         let mut idx = 0;
-        for (cos_t, wt) in theta_nodes.into_iter().zip(theta_weights.into_iter()) {
+        for (cos_t, wt) in theta_nodes.into_iter().zip(theta_weights) {
             let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
             for j in 0..N_ANG_PHI {
                 let phi = (j as f64) * dphi;
@@ -582,10 +582,10 @@ pub fn ecp_semilocal_primitive(
     // One-center angular selection rule shortcut: if A == C and l > |a|, A_{lm}(r) == 0!
     let la_tot = (a[0] + a[1] + a[2]) as usize;
     let lb_tot = (b[0] + b[1] + b[2]) as usize;
-    if ra_dist < 1e-15 && (l_usize > la_tot || (la_tot - l_usize) % 2 != 0) {
+    if ra_dist < 1e-15 && (l_usize > la_tot || !(la_tot - l_usize).is_multiple_of(2)) {
         return 0.0;
     }
-    if rb_dist < 1e-15 && (l_usize > lb_tot || (lb_tot - l_usize) % 2 != 0) {
+    if rb_dist < 1e-15 && (l_usize > lb_tot || !(lb_tot - l_usize).is_multiple_of(2)) {
         return 0.0;
     }
 

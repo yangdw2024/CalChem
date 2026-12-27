@@ -118,6 +118,7 @@ impl<const N: usize> Mul for Jet1<N> {
     }
 }
 
+#[allow(clippy::suspicious_arithmetic_impl)]
 impl<const N: usize> Div for Jet1<N> {
     type Output = Self;
     #[inline(always)]
@@ -366,6 +367,7 @@ impl Mul for Jet3D3 {
     }
 }
 
+#[allow(clippy::suspicious_arithmetic_impl)]
 impl Div for Jet3D3 {
     type Output = Self;
     #[inline(always)]
@@ -572,6 +574,7 @@ impl Mul for Jet3D2 {
     }
 }
 
+#[allow(clippy::suspicious_arithmetic_impl)]
 impl Div for Jet3D2 {
     type Output = Self;
     #[inline(always)]
@@ -822,6 +825,7 @@ impl Mul for Jet7D2 {
     }
 }
 
+#[allow(clippy::suspicious_arithmetic_impl)]
 impl Div for Jet7D2 {
     type Output = Self;
     #[inline(always)]
@@ -1816,7 +1820,7 @@ fn m06_series_w<T: AdScalar>(a: &[f64; 12], tau_ueg: T, tau_s: T) -> T {
             let mut c_ik = 1.0f64; // C(k, k)
             let mut i = k;
             while i < 12 {
-                let sign = if (i - k) % 2 == 0 { 1.0 } else { -1.0 };
+                let sign = if (i - k).is_multiple_of(2) { 1.0 } else { -1.0 };
                 bk += a[i] * c_ik * sign;
                 i += 1;
                 c_ik *= (i as f64) / ((i - k) as f64);

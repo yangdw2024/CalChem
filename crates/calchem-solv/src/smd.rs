@@ -190,13 +190,13 @@ pub fn compute_smd_cds_energy_and_gradient(
     let mut cot = vec![0.0f64; nat * nat];
     let mut dcot = vec![0.0f64; nat * nat];
     for i in 0..nat {
-        let zi = mol.atoms[i].z as u8;
+        let zi = mol.atoms[i].z;
         let ti = mnsol_type(zi);
         for j in 0..nat {
             if i == j {
                 continue;
             }
-            let zj = mol.atoms[j].z as u8;
+            let zj = mol.atoms[j].z;
             let tj = mnsol_type(zj);
             if ti == 0 || tj == 0 {
                 continue;
@@ -308,7 +308,7 @@ pub fn compute_smd_cds_energy_and_gradient(
                     if k == i || k == j {
                         continue;
                     }
-                    let zk = mol.atoms[k].z as u8;
+                    let zk = mol.atoms[k].z;
                     let tk = mnsol_type(zk);
                     if tk == 0 {
                         continue;
@@ -345,7 +345,7 @@ pub fn compute_smd_cds_energy_and_gradient(
                     if k == i || k == j {
                         continue;
                     }
-                    let zk = mol.atoms[k].z as u8;
+                    let zk = mol.atoms[k].z;
                     let tk = mnsol_type(zk);
                     if tk == 0 {
                         continue;

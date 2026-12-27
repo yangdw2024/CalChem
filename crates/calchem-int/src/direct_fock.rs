@@ -1631,7 +1631,7 @@ impl DirectFockEngine {
         let mut final_g = worker_buffers.remove(0);
         let mut final_stats = worker_stats.remove(0);
 
-        for (other_buf, other_stat) in worker_buffers.into_iter().zip(worker_stats.into_iter()) {
+        for (other_buf, other_stat) in worker_buffers.into_iter().zip(worker_stats) {
             for idx in 0..final_g.len() {
                 final_g[idx] += other_buf[idx];
             }
@@ -2457,8 +2457,8 @@ impl DirectFockEngine {
 
         for ((b_a, b_b), other_stat) in worker_buffers_a
             .into_iter()
-            .zip(worker_buffers_b.into_iter())
-            .zip(worker_stats.into_iter())
+            .zip(worker_buffers_b)
+            .zip(worker_stats)
         {
             for idx in 0..final_ga.len() {
                 final_ga[idx] += b_a[idx];

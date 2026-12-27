@@ -7,7 +7,7 @@
 //! - `D`: `[xx, xy, xz, yy, yz, zz]` -> `[d0, d+1, d-1, d+2, d-2]`
 //! - `F`: `[xxx, xxy, xxz, xyy, xyz, xzz, yyy, yyz, yzz, zzz]` -> `[f0, f+1, f-1, f+2, f-2, f+3, f-3]`
 //! - `G`: `[xxxx, xxxy, xxxz, xxyy, xxyz, xxzz, xyyy, xyyz, xyzz, xzzz, yyyy, yyyz, yyzz, yzzz, zzzz]`
-//!        -> `[g0, g+1, g-1, g+2, g-2, g+3, g-3, g+4, g-4]`
+//!   -> `[g0, g+1, g-1, g+2, g-2, g+3, g-3, g+4, g-4]`
 //!
 //! Orthonormality `C^T S_cart C = I_sph` holds identically to machine precision (`< 1e-14`)
 //! for any Gaussian exponent or contraction.
@@ -146,7 +146,7 @@ pub fn shell_cart_to_sph(st: ShellType) -> (usize, usize, Vec<f64>) {
                 let mut num = 1.0;
                 for q in 0..3 {
                     let s = a[q] + b[q];
-                    if s % 2 != 0 {
+                    if !s.is_multiple_of(2) {
                         return 0.0;
                     }
                     num *= df_odd(s as i32 - 1);
@@ -214,14 +214,14 @@ mod tests {
         let mut prod = 1.0;
         for q in 0..3 {
             let s = a[q] + b[q];
-            if s % 2 != 0 {
+            if !s.is_multiple_of(2) {
                 return 0.0;
             }
             let k = (s / 2) as usize;
             let df = if s == 0 {
                 1.0
             } else {
-                double_factorial_odd((s - 1) as i32) as f64
+                double_factorial_odd((s - 1) as i32)
             };
             let int1d = (std::f64::consts::PI / (2.0 * alpha)).sqrt()
                 * df

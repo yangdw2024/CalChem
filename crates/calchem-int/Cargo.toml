@@ -14,3 +14,6 @@ calchem-basis = { path = "../calchem-basis", version = "0.9.0" }
 calchem-tensor = { path = "../calchem-tensor", version = "0.9.0" }
 calchem-cuda = { path = "../calchem-cuda", version = "0.9.0" }
 rayon = { workspace = true }
+
+[lints]
+workspace = true

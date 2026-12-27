@@ -1282,7 +1282,7 @@ impl RksFockAccumulator {
             let inc_thresh = if self.pass == 1 {
                 (base_thresh * dp_max.min(1.0)).max(if n >= 256 { 5e-12 } else { 1e-15 })
             } else {
-                (base_thresh * dp_max.min(1.0).max(1e-2)).max(1e-12)
+                (base_thresh * dp_max.clamp(1e-2, 1.0)).max(1e-12)
             };
             match builder {
                 RksFockBuilder::DensityFitting(rij, _, cosx_opt) => {
@@ -1305,7 +1305,7 @@ impl RksFockAccumulator {
                                 (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(5e-13)
                             }
                         } else {
-                            (base_thresh * dp_max.sqrt().min(1.0).max(1e-1)).max(1e-10)
+                            (base_thresh * dp_max.sqrt().clamp(1e-1, 1.0)).max(1e-10)
                         }
                     } else {
                         inc_thresh
@@ -1519,7 +1519,7 @@ impl UksFockAccumulator {
             let inc_thresh = if self.pass == 1 {
                 (base_thresh * dp_max.min(1.0)).max(1e-15)
             } else {
-                (base_thresh * dp_max.min(1.0).max(1e-2)).max(1e-12)
+                (base_thresh * dp_max.clamp(1e-2, 1.0)).max(1e-12)
             };
             match builder {
                 UksFockBuilder::DensityFitting(rij, _, cosx_opt) => {
@@ -1544,7 +1544,7 @@ impl UksFockAccumulator {
                         if self.pass == 1 {
                             (base_thresh * (dp_max.sqrt() * 3.0).min(1.0)).max(2e-14)
                         } else {
-                            (base_thresh * dp_max.sqrt().min(1.0).max(1e-2)).max(1e-12)
+                            (base_thresh * dp_max.sqrt().clamp(1e-2, 1.0)).max(1e-12)
                         }
                     } else {
                         inc_thresh

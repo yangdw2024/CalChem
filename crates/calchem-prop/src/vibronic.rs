@@ -19,7 +19,7 @@ const AMU_TO_KG: f64 = 1.660_539_066_60e-27;
 const ANG_TO_M: f64 = 1.0e-10;
 const CM1_TO_EV: f64 = 1.0 / EV_TO_CM1;
 const CM1_TO_RAD_S: f64 = 2.0 * PI * C_CM_S;
-const EPS0: f64 = 8.854_187_8128e-12;
+const EPS0: f64 = 8.854_187_812_8e-12;
 const E_CHARGE: f64 = 1.602_176_634e-19;
 const BOHR_M: f64 = 5.291_772_109_03e-11;
 
@@ -451,7 +451,7 @@ pub fn compute_vibronic_spectrum(
         ((final_state.energy_hartree - initial.energy_hartree) * HARTREE_TO_EV + (zpe_f_ev - zpe_i_ev)).abs()
     };
     let e00_cm1 = e00_ev * EV_TO_CM1;
-    let e00_nm = if e00_ev > 1e-9 { 1239.841_984 / e00_ev } else { 0.0 };
+    let e00_nm = if e00_ev > 1e-9 { 1_239.841_984 / e00_ev } else { 0.0 };
 
     // Time-domain quadrature on [-T, +T] using Hermitian symmetry G(-t) = G*(t).
     let n_t = opts.n_time_steps.max(256);
@@ -548,7 +548,7 @@ pub fn compute_vibronic_spectrum(
         (None, None)
     };
 
-    let peak_nm = if peak_ev > 1e-9 { 1239.841_984 / peak_ev } else { 0.0 };
+    let peak_nm = if peak_ev > 1e-9 { 1_239.841_984 / peak_ev } else { 0.0 };
 
     VibronicResult {
         kind: opts.kind,

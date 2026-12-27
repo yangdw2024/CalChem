@@ -27,7 +27,7 @@ jobs:
       - name: Run Cargo Tests
         run: cargo test --workspace --release --no-fail-fast --jobs 4
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --jobs 4
+        run: cargo clippy --workspace --all-targets --jobs 4 -- -D warnings
       - name: Build Native Release CLI
         run: cargo build --release -p calchem-cli --jobs 4
 

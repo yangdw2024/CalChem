@@ -443,7 +443,7 @@ pub fn compute_esp_surface(
     )?;
     let pts: Vec<[f64; 3]> = mesh
         .vertices
-        .chunks_exact(3)
+        .as_chunks::<3>().0.iter()
         .map(|v| [v[0] as f64, v[1] as f64, v[2] as f64])
         .collect();
     let esp64 = compute_esp_at_points(mol, basis, density_total, &pts)?;

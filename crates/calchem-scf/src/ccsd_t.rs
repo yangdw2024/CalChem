@@ -617,7 +617,7 @@ pub fn ri_rccsd_triples(
                         }
                         total_e += deg_fac * e_sum;
                         let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                        if heartbeat && (done == n_triples || done % ((n_triples / 5).max(1)) == 0) {
+                        if heartbeat && (done == n_triples || done.is_multiple_of((n_triples / 5).max(1))) {
                             eprintln!("  RI-CCSD(T) triples: {done}/{n_triples} (GPU)");
                         }
                     }
@@ -652,7 +652,7 @@ pub fn ri_rccsd_triples(
                         let vk = &vvov_all[k * vvv..(k + 1) * vvv];
                         let e = run_single_triple(i, j, k, vi, vj, vk, w, tmp, ooov_mc);
                         let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                        if heartbeat && (done == n_triples || done % ((n_triples / 5).max(1)) == 0) {
+                        if heartbeat && (done == n_triples || done.is_multiple_of((n_triples / 5).max(1))) {
                             eprintln!("  RI-CCSD(T) triples: {done}/{n_triples}");
                         }
                         e

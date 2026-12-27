@@ -2102,7 +2102,7 @@ impl CosxEngine {
                         n_pts_f,
                         batch_slice,
                         &batch_pt_offsets,
-                        &batch_x_f32_3b,
+                        batch_x_f32_3b,
                         ga_f32_all,
                         0,
                         dim,
@@ -2335,7 +2335,7 @@ impl CosxEngine {
                     .par_chunks_exact_mut(n * n)
                     .zip(kh_list.into_par_iter())
                     .for_each(|(dst, kh_x)| {
-                        for (d, s) in dst.iter_mut().zip(kh_x.into_iter()) {
+                        for (d, s) in dst.iter_mut().zip(kh_x) {
                             *d += s;
                         }
                     });
@@ -2385,7 +2385,7 @@ impl CosxEngine {
             if k_bar_accum.is_empty() {
                 k_bar_accum = k_hat_pass;
             } else {
-                for (d, s) in k_bar_accum.iter_mut().zip(k_hat_pass.into_iter()) {
+                for (d, s) in k_bar_accum.iter_mut().zip(k_hat_pass) {
                     *d += s;
                 }
             }
@@ -3710,7 +3710,7 @@ unsafe fn eval_3c_chunk_16_avx2(
         hc0_nz, sp, prim_slice, da_daa_opt, off_a, off_b, na, nb, nab, off_diag, mult_ab, same_ab,
         l_d2, n_herm_0, n_herm_d1, n_herm_d2, pass_omega, thresh, eta, dim, batch, f0_b,
         fpt_a, fpt_b, r_buf_16, blk_d1_16, blk_d2_16, local_ha2, surv_g, ga_scatter,
-        |m, ts, out| crate::boys::boys_batch_16(m, ts, out),
+        crate::boys::boys_batch_16,
         |pc2, inv| {
             for c in 0..16 {
                 inv[c] = 1.0 / pc2[c].sqrt();
@@ -3784,7 +3784,7 @@ fn eval_3c_chunk_16(
         hc0_nz, sp, prim_slice, da_daa_opt, off_a, off_b, na, nb, nab, off_diag, mult_ab, same_ab,
         l_d2, n_herm_0, n_herm_d1, n_herm_d2, pass_omega, thresh, eta, dim, batch, f0_b,
         fpt_a, fpt_b, r_buf_16, blk_d1_16, blk_d2_16, local_ha2, surv_g, ga_scatter,
-        |m, ts, out| crate::boys::boys_batch_16(m, ts, out),
+        crate::boys::boys_batch_16,
         |pc2, inv| {
             for c in 0..16 {
                 inv[c] = 1.0 / pc2[c].sqrt();

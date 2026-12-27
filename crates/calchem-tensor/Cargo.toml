@@ -12,3 +12,6 @@ description = "Dense/RI tensor utilities and linear algebra abstractions for Cal
 calchem-model = { path = "../calchem-model", version = "0.9.0" }
 faer = { workspace = true }
 rayon = { workspace = true }
+
+[lints]
+workspace = true

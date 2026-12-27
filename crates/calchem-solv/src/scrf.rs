@@ -1351,7 +1351,7 @@ pub(crate) fn run_scrf_unrestricted_inner_with_engines(
     let s = compute_overlap(basis);
     let h_core = calchem_scf::build_hcore(mol, basis, scf_opts, &[])?;
 
-    let need_exx_u = xc.map_or(true, |f| {
+    let need_exx_u = xc.is_none_or(|f| {
         f.exact_exchange_fraction().abs() >= 1e-15 || f.range_separated_params().is_some()
     });
     let cosx_stages = calchem_scf::build_cosx_stages_if_needed(mol, basis, scf_opts, need_exx_u)?;

@@ -252,6 +252,7 @@ impl ShellType {
         self.n_ao()
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Result<Self, CalcError> {
         match s.trim().to_ascii_lowercase().as_str() {
             "s" => Ok(ShellType::S),
@@ -651,7 +652,7 @@ impl BasisSet {
         }
         let ne_usize = ne as usize;
         let unpaired = mol.multiplicity - 1;
-        if unpaired > ne_usize || (ne_usize - unpaired) % 2 != 0 {
+        if unpaired > ne_usize || !(ne_usize - unpaired).is_multiple_of(2) {
             return Err(CalcError::InvalidMolecule(format!(
                 "Incompatible valence electron count ({ne_usize}) and multiplicity ({})",
                 mol.multiplicity

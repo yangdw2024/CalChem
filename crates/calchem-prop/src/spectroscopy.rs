@@ -132,7 +132,7 @@ pub fn build_ecd_spectrum(
     let step = (max_nm - min_nm) / ((n - 1) as f64);
     for i in 0..n {
         let wl = min_nm + (i as f64) * step;
-        let e = 1239.841_984 / wl.max(1.0);
+        let e = 1_239.841_984 / wl.max(1.0);
         let mut de_len = 0.0f64;
         let mut de_vel = 0.0f64;
         for st in &tddft.states {

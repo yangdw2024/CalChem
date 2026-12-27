@@ -11,3 +11,6 @@ description = "Core molecular geometry, atomic coordinates, basis/symmetry data 
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

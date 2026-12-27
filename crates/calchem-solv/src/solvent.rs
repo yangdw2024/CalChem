@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 
 /// Supported continuum solvation formalisms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum SolventModel {
     /// Conductor-like Polarizable Continuum Model (C-PCM): `f(eps) = (eps - 1) / eps`.
+    #[default]
     Cpcm,
     /// Conductor-like Screening Model (COSMO): `f(eps) = (eps - 1) / (eps + 0.5)`.
     Cosmo,
@@ -18,11 +20,6 @@ pub enum SolventModel {
     Smd,
 }
 
-impl Default for SolventModel {
-    fn default() -> Self {
-        Self::Cpcm
-    }
-}
 
 impl SolventModel {
     pub fn validate_native(self) -> Result<(), calchem_model::CalcError> {

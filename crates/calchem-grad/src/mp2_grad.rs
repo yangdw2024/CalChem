@@ -598,7 +598,7 @@ pub fn ri_mp2_gradient_closed_shell(
             }
         }
     };
-    let tight_thresh = (scf_opts.conv_density.max(1e-12)).min(1e-10);
+    let tight_thresh = scf_opts.conv_density.clamp(1e-12, 1e-10);
     let df_engine = DirectFockEngine::new_with_gpu(basis, tight_thresh, params.use_gpu);
     let rij_opt = if scf_opts.density_fitting {
         Some(RiJEngine::with_basis(mol, basis, params.use_gpu, scf_opts.jfit_basis)?)
@@ -786,7 +786,7 @@ pub fn ri_mp2_gradient_closed_shell(
         data: p_rel_ao.clone(),
     };
 
-    let h_prel = apply_h(&[p_rel_mat.clone()])[0].data.clone();
+    let h_prel = apply_h(std::slice::from_ref(&p_rel_mat))[0].data.clone();
     let mut hp_co = vec![0.0f64; n_ao * n_occ];
     let mut hp_oo = vec![0.0f64; n_occ * n_occ];
     let mut hp_ov = vec![0.0f64; n_occ * n_virt];

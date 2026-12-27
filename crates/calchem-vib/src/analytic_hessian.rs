@@ -87,10 +87,7 @@ pub(crate) fn compute_analytic_hessian_with_telemetry(
 
     let basis = BasisSet::from_name(basis_name, mol)?;
     let xc_opt = method.xc_functional();
-    let grid_opt = match xc_opt {
-        Some(_) => Some(MolecularGrid::build_for_basis(mol, &basis, opts.grid_level)),
-        None => None,
-    };
+    let grid_opt = xc_opt.map(|_| MolecularGrid::build_for_basis(mol, &basis, opts.grid_level));
 
     // Analytical second derivatives demand tight equilibrium wavefunction & gradient-free residual convergence.
     let mut tight_scf = opts.scf_options.clone();
@@ -315,7 +312,7 @@ pub(crate) fn compute_analytic_hessian_with_telemetry(
     // 3. DFT XC skeleton Fock & explicit 2nd derivatives (LDA / GGA / RSH / Meta-GGA + Becke weights).
     let mut xc_gpu_kernels = 0usize;
     let mut xc_gpu_fallbacks = 0usize;
-    if let (Some(func), Some(ref g)) = (xc_opt, grid_opt.as_ref()) {
+    if let (Some(func), Some(g)) = (xc_opt, grid_opt.as_ref()) {
         let (h_xc, xck, xcfb) = xc_skeleton_fock_and_hessian_accum_with_gpu(
             mol,
             &basis,
@@ -714,7 +711,7 @@ fn compute_unrestricted_analytic_hessian_with_telemetry(
     }
 
     // 3. Spin-polarized DFT XC skeleton Fock & explicit 2nd derivatives.
-    if let (Some(func), Some(ref g)) = (xc_opt, grid_opt.as_ref()) {
+    if let (Some(func), Some(g)) = (xc_opt, grid_opt.as_ref()) {
         let (va_xc, vb_xc, h_xc) =
             xc_skeleton_fock_and_hessian_uks(mol, &basis, g, func, &p_alpha, &p_beta);
         for x in 0..dim {

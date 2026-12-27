@@ -945,7 +945,7 @@ fn process_host_batch<'a>(
     cand_shells: &mut Vec<&'a PrecomputedAoShell>,
     local_v: &mut Vec<(usize, Vec<f64>)>,
     mut chunk_v: Option<&mut [f64]>,
-    mut gpu_part_a: Option<&mut XcHessGpuStaging>,
+    gpu_part_a: Option<&mut XcHessGpuStaging>,
     v_skel_locks: Option<&[Mutex<Matrix2D>]>,
     local_h: &mut [f64],
     timers: &XcHessTimers,
@@ -1417,7 +1417,7 @@ fn process_host_batch<'a>(
     let kp_act = ws.part_a_coords.len();
     let km = kp_act * m;
     if km > 0 {
-        if let Some(st) = gpu_part_a.as_deref_mut() {
+        if let Some(st) = gpu_part_a {
             let cb = st.metas.len() as i32;
             let ao_offset = st.ao_mu.len() as i32;
             let mat_offset = st.phi.len() as u64;

@@ -256,9 +256,7 @@ fn distribute_subshells(occupied: &[f64], n_shells: usize) -> Vec<f64> {
         // Split-valence or polarized basis (e.g. 6-31G, def2-SVP)
         // Core subshells (0..n_active - 1) get 1-to-1 assignment.
         // The valence subshell (last active) is split evenly across remaining valence shells.
-        for i in 0..(n_active - 1) {
-            out[i] = active[i];
-        }
+        out[..(n_active - 1)].copy_from_slice(&active[..(n_active - 1)]);
         let valence_electrons = active[n_active - 1];
         let n_valence_shells = n_shells - (n_active - 1);
         let per_shell = valence_electrons / (n_valence_shells as f64);
@@ -268,9 +266,7 @@ fn distribute_subshells(occupied: &[f64], n_shells: usize) -> Vec<f64> {
     } else {
         // ECP or truncated valence basis: assign to outermost available shells
         let skip = n_active - n_shells;
-        for i in 0..n_shells {
-            out[i] = active[skip + i];
-        }
+        out[..n_shells].copy_from_slice(&active[skip..(n_shells + skip)]);
     }
 
     out
@@ -362,7 +358,7 @@ fn atomic_valence_spin_counts(z: u8, n_core: u8) -> Option<(usize, usize)> {
         }
         rem -= take;
     }
-    if unpaired > z_eff || (z_eff - unpaired) % 2 != 0 {
+    if unpaired > z_eff || !(z_eff - unpaired).is_multiple_of(2) {
         unpaired = z_eff % 2;
     }
     let n_beta = (z_eff - unpaired) / 2;

@@ -39,3 +39,12 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
+
+[workspace.lints.clippy]
+# Numerical linear algebra, primitive integral recursion, literature quadrature tables,
+# and test option builders intentionally use explicit matrix indexing and register-scalar signatures.
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+excessive_precision = "allow"
+field_reassign_with_default = "allow"

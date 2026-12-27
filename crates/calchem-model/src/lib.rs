@@ -145,7 +145,7 @@ impl Molecule {
             ));
         }
         let unpaired = self.multiplicity - 1;
-        if unpaired > ne || (ne - unpaired) % 2 != 0 {
+        if unpaired > ne || !(ne - unpaired).is_multiple_of(2) {
             return Err(CalcError::InvalidMolecule(format!(
                 "Incompatible electron count ({}) and multiplicity ({})",
                 ne, self.multiplicity

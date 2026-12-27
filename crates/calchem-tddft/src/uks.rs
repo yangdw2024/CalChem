@@ -927,7 +927,7 @@ pub fn run_uks_tddft_from_scf_with_grid_and_engines(
                         if do_dir_j {
                             if n_ov_b > 0 {
                                 let jb = jc.split_off(chunk_len);
-                                for (mut ja, jbi) in jc.into_iter().zip(jb.into_iter()) {
+                                for (mut ja, jbi) in jc.into_iter().zip(jb) {
                                     for idx in 0..nn {
                                         ja.data[idx] += jbi.data[idx];
                                     }

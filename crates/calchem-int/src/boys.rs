@@ -152,7 +152,7 @@ pub fn boys_batch(max_n: usize, t: f64, out: &mut [f64]) {
         return;
     }
 
-    if max_n <= 16 && t >= 1e-14 && t <= 50.0 {
+    if max_n <= 16 && (1e-14..=50.0).contains(&t) {
         let table = boys_table_16_ref();
         let i = (16.0 * t).round() as usize;
         let h = i as f64 * 0.0625 - t;

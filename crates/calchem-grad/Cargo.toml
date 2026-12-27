@@ -19,3 +19,6 @@ calchem-dft = { path = "../calchem-dft", version = "0.9.0" }
 calchem-tddft = { path = "../calchem-tddft", version = "0.9.0" }
 calchem-solv = { path = "../calchem-solv", version = "0.9.0" }
 rayon = { workspace = true }
+
+[lints]
+workspace = true

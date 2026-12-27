@@ -22,7 +22,7 @@ use std::path::Path;
 use crate::{coords_from_mol, mol_with_coords, GasPoint, Reference};
 
 /// 1 atomic mass unit (amu) in electron masses (`m_e`).
-const AMU_TO_ME: f64 = 1822.888_486_209;
+const AMU_TO_ME: f64 = 1_822.888_486_209;
 /// 1 femtosecond in atomic units of time (`hbar / E_h`).
 const FS_TO_AU_TIME: f64 = 41.341_373_335_182_114;
 /// Boltzmann constant in atomic units (`E_h / K`).
@@ -149,7 +149,7 @@ impl Rng {
     fn next_uniform(&mut self) -> f64 {
         // Strictly in (0, 1)
         let u = (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
-        u.max(1e-15).min(1.0 - 1e-15)
+        u.clamp(1e-15, 1.0 - 1e-15)
     }
 
     fn next_normal(&mut self) -> f64 {

@@ -70,8 +70,8 @@ pub fn build_primitive_ics(mol: &Molecule) -> Vec<PrimitiveIc> {
         for j in (i + 1)..n {
             let r = norm3(sub3(mol.atoms[i].position_bohr, mol.atoms[j].position_bohr));
             let r_cov = 1.30 * (covalent_radius_bohr(mol.atoms[i].z) + covalent_radius_bohr(mol.atoms[j].z));
-            let is_hbond = ((mol.atoms[i].z == 1 && matches!(mol.atoms[j].z, 7 | 8 | 9))
-                || (mol.atoms[j].z == 1 && matches!(mol.atoms[i].z, 7 | 8 | 9)))
+            let is_hbond = ((mol.atoms[i].z == 1 && matches!(mol.atoms[j].z, 7..=9))
+                || (mol.atoms[j].z == 1 && matches!(mol.atoms[i].z, 7..=9)))
                 && r < 2.5 * ANGSTROM_TO_BOHR;
             if r <= r_cov || is_hbond {
                 adj[i].push(j);

@@ -335,6 +335,7 @@ fn slice_mo_cols(mo_coeffs: &Matrix2D, start_col: usize, cols: usize) -> Vec<f64
 /// For each `a` and block `b0..b1` of `b`:
 ///   1. `V[(b, d), c] = b_vvb[(b0..b1)*vb + d, Q] * b_vva[a*va + c, Q]^T`  (`b_len*vb × va`)
 ///   2. `R[j*oi + i, b] = tau_T[j*oi + i, d*va + c] * V[b, d*va + c]^T`   (`oi*oj × b_len`)
+///
 /// where for same-spin/closed-shell (`is_sym = true`) `tau_T[j,i,d,c] = tau[i,j,c,d]`.
 /// When `is_sym == false` (mixed-spin `ab`), caller passes `tau_T` explicitly as `tau[i,j,c,d]` transposed in `(c,d)`!
 ///

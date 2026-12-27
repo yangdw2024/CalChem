@@ -24,7 +24,7 @@ Pure Rust (+ optional single-binary dynamic CUDA `sm_80/86/89/90/120` + PTX fall
 ![CalChem Pure-Rust B3LYP/6-31G(d) H2O SCF Live Demo (78.5 ms)](docs/media/demo.gif)
 
 > **Current Release (`v0.9.0`)**: Single-binary dynamic CUDA (`DUMPBIN_BAD_IMPORTS = 0`, zero hard `libcudart`/`libcublas`/`libcusolver` deps) `calchem_cli` engine paired with `@yangdw2024/calchem@0.9.0` (`npm/`) and `calchem-qc==0.9.0` (`pypi/`).
-> - Frozen `v0.9.0` Windows Release binary (`target/release/calchem_cli.exe`, `33,624,064` bytes): SHA256 `145727702A4387C54B39BAB21203F582D2288A6434981873FA9DAEB2F3ABD7EC` (`DUMPBIN_BAD_IMPORTS = 0`, `NewerThanExeCount = 0`).
+> - Frozen `v0.9.0` Windows Release binary (`target/release/calchem_cli.exe`, `33,623,040` bytes): SHA256 `F17F6DE8A295B1683A1D4360A0E38ADE06529A76FDD24A83C07F1C6A87DF40B2` (`DUMPBIN_BAD_IMPORTS = 0`, `NewerThanExeCount = 0`).
 > - WSL2 Ubuntu Linux single-binary dynamic CUDA12 (`35 MB`, SHA256 `0e7b8297942ef664cfe65d4403181fdf06047c32a91c89c8c8c759a3dd4e2cc4`): zero hard CUDA `.so` deps (`ldd`), `CALCHEM_REQUIRE_CUDA=1` live RTX 5060 Ti PTX JIT `gk=20, fb=0`.
 > - All 14 `crates/*/Cargo.toml` manifests, root `Cargo.toml`, `Cargo.lock`, `npm/package.json`, `pypi/pyproject.toml`, `pypi/calchem_qc/__init__.py`, `CITATION.cff`, and `calchem_cli --version` are aligned at `0.9.0`.
 > - Benchmarked across **five engines** (`CalChem v0.9.0 CPU/GPU`, `PySCF 2.15.1`, `ORCA 6.1.1`, `Gaussian 16`, `REST 2026.1.1`) on `GMTKN55`, `S66/S22`, and `QUESTDB`: see [docs/INTERNATIONAL_BENCHMARKS_V090.md](docs/INTERNATIONAL_BENCHMARKS_V090.md).
@@ -66,7 +66,7 @@ $env:OMP_NUM_THREADS = "1"
 cargo test --release --workspace --no-fail-fast --jobs 2 -- --test-threads=1
 
 # Static lints across all workspace targets
-cargo clippy --workspace --all-targets --jobs 2
+cargo clippy --workspace --all-targets --jobs 2 -- -D warnings
 
 # Python contract verification tests
 python -m unittest discover -s scripts -p "test_*.py" -v

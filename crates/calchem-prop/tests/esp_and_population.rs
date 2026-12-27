@@ -44,7 +44,7 @@ fn reference_electronic_potential(bs: &BasisSet, p: &[f64], r: [f64; 3]) -> f64 
 
 fn euler_characteristic(mesh: &IsosurfaceMesh) -> isize {
     let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
-    for t in mesh.indices.chunks_exact(3) {
+    for t in mesh.indices.as_chunks::<3>().0 {
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
         }

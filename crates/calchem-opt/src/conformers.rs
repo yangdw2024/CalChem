@@ -641,7 +641,7 @@ pub fn run_conformer_search(
     let mut s_conf_kcal = 0.0f64;
     let mut w_sum = 0.0f64;
 
-    for (rank, (mut item, rw)) in unique.into_iter().zip(raw_w.into_iter()).enumerate() {
+    for (rank, (mut item, rw)) in unique.into_iter().zip(raw_w).enumerate() {
         let basis = BasisSet::from_name(basis_name, &item.1)?;
         let pt = GasPoint::solve(&item.1, &basis, opts.reference, opts.grid_level, &opts.scf_options)?;
         item.3 = dipole_debye_from_point(&item.1, &basis, &pt);

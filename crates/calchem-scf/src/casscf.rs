@@ -640,9 +640,7 @@ impl MoIntEngine {
                                             if val.abs() < 1e-15 {
                                                 continue;
                                             }
-                                            let pair_sym = if same_pair && lam == mu && sig == nu {
-                                                1.0
-                                            } else if mu == lam && nu == sig {
+                                            let pair_sym = if mu == lam && nu == sig {
                                                 1.0
                                             } else {
                                                 2.0
@@ -1901,7 +1899,7 @@ pub fn run_casscf_with_relativistic(
             "--sa-states must be >= 1".into(),
         ));
     }
-    if n_total_elec < opts.n_act_elec || (n_total_elec - opts.n_act_elec) % 2 != 0 {
+    if n_total_elec < opts.n_act_elec || !(n_total_elec - opts.n_act_elec).is_multiple_of(2) {
         return Err(CalcError::InvalidMolecule(format!(
             "Total electrons ({n_total_elec}) and active electrons ({}) must differ by an even non-negative integer",
             opts.n_act_elec

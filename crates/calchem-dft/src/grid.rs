@@ -1566,9 +1566,7 @@ impl MolecularGrid {
                         let ratio = r / r_bs.max(0.3);
                         let deg = match level {
                             CosxGridLevel::Coarse => {
-                                if atom.z <= 2 {
-                                    LebedevDegree::N26
-                                } else if ratio < 0.40 {
+                                if atom.z <= 2 || ratio < 0.40 {
                                     LebedevDegree::N26
                                 } else if ratio < 3.00 {
                                     LebedevDegree::N50

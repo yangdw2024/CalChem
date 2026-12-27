@@ -18,3 +18,6 @@ calchem-scf = { path = "../calchem-scf", version = "0.9.0" }
 calchem-tddft = { path = "../calchem-tddft", version = "0.9.0" }
 rayon = { workspace = true }
 serde = { workspace = true }
+
+[lints]
+workspace = true

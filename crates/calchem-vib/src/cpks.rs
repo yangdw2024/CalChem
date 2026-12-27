@@ -843,7 +843,7 @@ pub(crate) fn solve_closed_shell_cpks(input: CpksInput<'_>) -> Result<CpksResult
                 input.lr_kernel,
             )?;
             op_coarse.direct_k_thresh = (op_coarse.direct_k_thresh * 4.0).max(5e-9);
-            let pre_tol = (input.tol * 2.0).max(5e-6).min(1e-4);
+            let pre_tol = (input.tol * 2.0).clamp(5e-6, 1e-4);
             let (pre_iters, _) = run_pcg_phase(
                 &op_coarse,
                 &mut u_vecs,

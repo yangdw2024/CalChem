@@ -285,7 +285,7 @@ impl AuxiliaryBasisSet {
         let mut used_fallback = false;
 
         for (atom_idx, atom) in mol.atoms.iter().enumerate() {
-            if let Some(atom_jfit) = loader(atom.z as u8) {
+            if let Some(atom_jfit) = loader(atom.z) {
                 for (st, exps, coeffs) in atom_jfit {
                     shells.push(AuxiliaryShell {
                         atom_index: atom_idx,
@@ -3849,9 +3849,7 @@ impl RiJEngine {
                         + sh_j.shell_type.angular_momentum()
                         + 1) as usize;
                     let mut m_buf = vec![[0.0f64; 3]; ni * nj];
-                    for v in &mut m_buf {
-                        *v = [0.0; 3];
-                    }
+                    m_buf.fill([0.0; 3]);
 
                     for &(p_idx, xp_max) in &active_aux {
                         let p_sh = &aux.shells[p_idx];
@@ -5213,10 +5211,10 @@ pub fn contract_3c_gradient_dense(
                     return (local_grad, vrr_cache);
                 }
                 let two_pi25 = 2.0 * PI.powf(2.5);
-                for (_ip, pi) in i_sh.primitives.iter().enumerate() {
+                for pi in i_sh.primitives.iter() {
                     let alpha = pi.exponent;
                     let ci_raw = pi.coeff;
-                    for (_jp, pj) in j_sh.primitives.iter().enumerate() {
+                    for pj in j_sh.primitives.iter() {
                         let beta = pj.exponent;
                         let cj_raw = pj.coeff;
                         let pair_cd = GaussianPair::new(alpha, i_sh.center, beta, j_sh.center);

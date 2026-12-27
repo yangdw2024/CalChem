@@ -107,7 +107,7 @@ fn generate_strings(n_orb: usize, n_e: usize, table: &[usize]) -> Vec<u32> {
         let addr = string_address(x, n_e, table);
         out[addr] = x;
         // Gosper's hack for next bit combination with same popcount
-        let c = x & x.wrapping_neg();
+        let c = x.isolate_lowest_one();
         let r = x.wrapping_add(c);
         if r == 0 || (r as u64) >= limit {
             break;
@@ -227,7 +227,7 @@ pub fn validate_cas_spin(
         )));
     }
     let two_s = mult - 1;
-    if two_s > n_elec || (n_elec + two_s) % 2 != 0 {
+    if two_s > n_elec || !(n_elec + two_s).is_multiple_of(2) {
         return Err(CalcError::InvalidMolecule(format!(
             "CAS({n_elec},{n_orb}) is incompatible with spin multiplicity {mult} (2S={two_s})"
         )));
@@ -555,7 +555,7 @@ impl FciSolver {
             sigma.copy_from_slice(&partial);
         } else {
             let n_stripes = 64usize.min(n_sa).max(1);
-            let stripe_rows = (n_sa + n_stripes - 1) / n_stripes;
+            let stripe_rows = n_sa.div_ceil(n_stripes);
             let bands: Vec<Mutex<Vec<f64>>> = (0..n_stripes)
                 .map(|s| {
                     let start = s * stripe_rows;

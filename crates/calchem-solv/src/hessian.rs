@@ -809,7 +809,7 @@ pub fn compute_pcm_skeleton_and_hessian(
 
     let q_total_derivs: Vec<Vec<f64>> = q_bnd_derivs
         .into_iter()
-        .zip(q_pot_derivs.into_iter())
+        .zip(q_pot_derivs)
         .map(|(mut qb, qp)| {
             for (d, s) in qb.iter_mut().zip(qp.iter()) {
                 *d += s;
@@ -821,7 +821,7 @@ pub fn compute_pcm_skeleton_and_hessian(
     let vrf_charge_mats = potential_engine.build_reaction_field_batch(&q_total_derivs);
     let mut v_rf_skel: Vec<Matrix2D> = vrf_el_locks
         .into_iter()
-        .zip(vrf_charge_mats.into_iter())
+        .zip(vrf_charge_mats)
         .map(|(lk, vc)| {
             let mut m = lk.into_inner().expect("vrf inner");
             for (d, s) in m.data.iter_mut().zip(vc.data.iter()) {

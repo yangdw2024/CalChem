@@ -254,6 +254,7 @@ impl Mul for HyperDual3 {
     }
 }
 
+#[allow(clippy::suspicious_arithmetic_impl)]
 impl Div for HyperDual3 {
     type Output = Self;
     #[inline(always)]
@@ -464,6 +465,7 @@ impl Mul for Jet2D3 {
     }
 }
 
+#[allow(clippy::suspicious_arithmetic_impl)]
 impl Div for Jet2D3 {
     type Output = Self;
     #[inline(always)]
@@ -748,6 +750,7 @@ impl Mul for Jet5D2 {
     }
 }
 
+#[allow(clippy::suspicious_arithmetic_impl)]
 impl Div for Jet5D2 {
     type Output = Self;
     #[inline(always)]
@@ -3318,9 +3321,11 @@ pub fn eval_gxc_matrix_spin(
 }
 
 /// Evaluates the complete spin-polarized TD-DFT XC nuclear gradient:
+///
 /// $$\nabla_{\mathbf{R}} \left[ E_{\text{xc}}(P_0^\alpha, P_0^\beta)
-///   + \sum_\sigma \operatorname{Tr}(P_\Delta^\sigma V^{\text{xc}}_\sigma(P_0))
-///   + \frac{1}{2} \left.\frac{d^2}{d\lambda^2} E_{\text{xc}}(P_0^\alpha + \lambda \tilde{R}^\alpha,\; P_0^\beta + \lambda \tilde{R}^\beta)\right|_{\lambda=0} \right]$$
+/// + \sum_\sigma \operatorname{Tr}(P_\Delta^\sigma V^{\text{xc}}_\sigma(P_0))
+/// + \frac{1}{2} \left.\frac{d^2}{d\lambda^2} E_{\text{xc}}(P_0^\alpha + \lambda \tilde{R}^\alpha,\; P_0^\beta + \lambda \tilde{R}^\beta)\right|_{\lambda=0} \right]$$
+///
 /// including explicit AO derivative, host-atom grid translation, and Becke weight nuclear gradients.
 #[allow(clippy::too_many_arguments)]
 pub fn tddft_xc_nuclear_gradient_spin(

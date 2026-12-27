@@ -3,6 +3,7 @@
 //! Currently implements the `r2SCAN-3c` (`def2-mTZVPP`) parametrization following:
 //! - E. Grimme, S. Ehlert et al., *J. Chem. Phys.* **2021**, 154, 064103 (r2SCAN-3c)
 //! - H. Kruse, S. Grimme, *J. Chem. Phys.* **2012**, 136, 154101 (gCP)
+//!
 //! Data attribution and upstream table hashes: `crates/calchem-dft/data/d4/NOTICE.md`.
 
 use crate::d3::vdw_pair_bohr;

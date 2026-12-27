@@ -1971,9 +1971,7 @@ impl GpuVxcGrid {
         use_fp64: bool,
         vxc_out: &mut [f64],
     ) -> Option<f64> {
-        let Some(nn) = self.n_ao.checked_mul(self.n_ao) else {
-            return None;
-        };
+        let nn = self.n_ao.checked_mul(self.n_ao)?;
         if !is_cuda_available() || p_mat.len() != nn || vxc_out.len() != nn {
             return None;
         }

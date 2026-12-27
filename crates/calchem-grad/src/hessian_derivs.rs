@@ -1298,14 +1298,14 @@ fn accumulate_4c_pass_impl(
         },
     );
 
-    for (dst, lk) in g_skel.iter_mut().zip(g_locks.into_iter()) {
+    for (dst, lk) in g_skel.iter_mut().zip(g_locks) {
         let m = lk.into_inner().expect("g_skel inner");
         for (d, s) in dst.data.iter_mut().zip(m.data.iter()) {
             *d += *s;
         }
     }
     if let (Some(dst_b), Some(b_locks)) = (g_skel_b, g_b_locks) {
-        for (dst, lk) in dst_b.iter_mut().zip(b_locks.into_iter()) {
+        for (dst, lk) in dst_b.iter_mut().zip(b_locks) {
             let m = lk.into_inner().expect("g_skel_b inner");
             for (d, s) in dst.data.iter_mut().zip(m.data.iter()) {
                 *d += *s;

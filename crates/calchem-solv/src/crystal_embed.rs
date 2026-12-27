@@ -11,7 +11,7 @@
 //!   intact environment molecules inside `--crystal-radius`.
 //! - Self-consistent polarization loop extracting symmetrized, net-charge-conserved atomic
 //!   charges (`esp` via exact `EspEvaluator` CHELPG constrained fit, `cm5` via Hirshfeld-style
-//!   + Marenich–Cramer–Truhlar 2012 parameters, `mulliken`, or `lowdin`), mapping them onto
+//!   and Marenich–Cramer–Truhlar 2012 parameters, `mulliken`, or `lowdin`), mapping them onto
 //!   all symmetry-equivalent environment molecules with damped mixing until
 //!   $\max_A |\Delta q_A| < 10^{-4}\ e$ and $|\Delta E| < 10^{-7}\ E_\text{h}$.
 

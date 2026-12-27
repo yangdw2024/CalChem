@@ -770,6 +770,7 @@ pub fn compute_giao_diamagnetic_ao(basis: &BasisSet, nucleus_bohr: [f64; 3]) -> 
 /// $$h^{(B_q)}_{\mu\nu} = i\,\tilde{h}^{(q)}_{\mu\nu}, \quad
 /// \tilde{h}^{(q)}_{\mu\nu} = \frac{1}{2}\langle\mu|((\mathbf{R}_\mu-\mathbf{R}_\nu)\times\mathbf{r})_q(\hat{T}+\hat{V}_{\text{nuc}})|\nu\rangle
 /// - \frac{1}{2}\langle\mu|((\mathbf{r}-\mathbf{R}_\nu)\times\nabla)_q|\nu\rangle.$$
+///
 /// The returned matrices are exact real antisymmetric: $\tilde{h}^{(q)}_{\nu\mu} = -\tilde{h}^{(q)}_{\mu\nu}$.
 pub fn compute_giao_hcore_ao(basis: &BasisSet, mol: &Molecule) -> [Matrix2D; 3] {
     let n = basis.n_ao;

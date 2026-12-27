@@ -1034,7 +1034,7 @@ fn eval_md_and_accum_a_block16_core(
         omega,
         pt_cutoff_sq,
         a_soa,
-        |m, ts, out| boys_batch_16(m, ts, out),
+        boys_batch_16,
         |pc2, inv| {
             for c in 0..16 {
                 inv[c] = 1.0 / pc2[c].sqrt();
@@ -1113,7 +1113,7 @@ unsafe fn eval_md_and_accum_a_block16_avx2(
         omega,
         pt_cutoff_sq,
         a_soa,
-        |m, ts, out| boys_batch_16(m, ts, out),
+        boys_batch_16,
         |pc2, inv| {
             for c in 0..16 {
                 inv[c] = 1.0 / pc2[c].sqrt();
@@ -1600,7 +1600,7 @@ fn term_a_accum_m_block16_core(
         chunk,
         omega,
         m_mat,
-        |m, ts, out| boys_batch_16(m, ts, out),
+        boys_batch_16,
     );
 }
 
@@ -1657,7 +1657,7 @@ unsafe fn term_a_accum_m_block16_avx2(
         chunk,
         omega,
         m_mat,
-        |m, ts, out| boys_batch_16(m, ts, out),
+        boys_batch_16,
     );
 }
 
@@ -3991,7 +3991,7 @@ impl CosxEngine {
                 let batch_f_mats: Vec<(Vec<f64>, Option<Vec<f64>>)> = batch_slice
                     .par_iter()
                     .map_init(
-                        || Vec::<f64>::new(),
+                        Vec::<f64>::new,
                         |p_sub, batch| {
                             let m = batch.ao_indices.len();
                             let b_len = batch.coords.len();
@@ -4115,7 +4115,7 @@ impl CosxEngine {
                     .par_iter()
                     .zip(batch_pt_offsets.par_iter())
                     .map_init(
-                        || Vec::<f64>::new(),
+                        Vec::<f64>::new,
                         |g_b, (batch, &off)| {
                             let m = batch.ao_indices.len();
                             let b_len = batch.coords.len();
@@ -4323,7 +4323,7 @@ impl CosxEngine {
                 let batch_f_mats: Vec<(Vec<f64>, Option<Vec<f64>>)> = batch_slice
                     .par_iter()
                     .map_init(
-                        || Vec::<f64>::new(),
+                        Vec::<f64>::new,
                         |p_sub, batch| {
                             let m = batch.ao_indices.len();
                             let b_len = batch.coords.len();
@@ -4666,7 +4666,7 @@ impl CosxEngine {
                     let batch_f_mats: Vec<Vec<Vec<f64>>> = batch_slice
                         .par_iter()
                         .map_init(
-                            || Vec::<f64>::new(),
+                            Vec::<f64>::new,
                             |p_sub, batch| {
                                 let m = batch.ao_indices.len();
                                 let b_len = batch.coords.len();
@@ -6151,7 +6151,7 @@ impl CosxEngine {
                 })
                 .collect();
 
-            for (base, (local_g, local_f)) in batch_pt_base.iter().zip(snum_batch_res.into_iter()) {
+            for (base, (local_g, local_f)) in batch_pt_base.iter().zip(snum_batch_res) {
                 for a in 0..n_atoms {
                     for q in 0..3 {
                         grad_atoms[a][q] += local_g[a][q];

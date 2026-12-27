@@ -5,7 +5,7 @@ use calchem_solv::{
     run_scrf_tddft, BoundaryMatrix, CavityOptions, CavityPotentialEngine, LrPcmKernel,
     MolecularCavity, SolvationOptions, SolvationResponseMode, Solvent, SolventModel,
 };
-use calchem_tddft::{run_tddft, SingletResponseKernel, SpinManifold, TddftOptions};
+use calchem_tddft::{run_tddft, SpinManifold, TddftOptions};
 use calchem_tensor::Matrix2D;
 
 fn water_molecule() -> Molecule {

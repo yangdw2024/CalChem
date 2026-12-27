@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 
 /// Supported Lebedev angular grid orders for cavity boundary discretization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum CavityLebedevOrder {
     /// 26 points per atomic sphere.
     N26,
     /// 50 points per atomic sphere (standard default).
+    #[default]
     N50,
     /// 110 points per atomic sphere (high angular precision).
     N110,
@@ -20,11 +22,6 @@ pub enum CavityLebedevOrder {
     N302,
 }
 
-impl Default for CavityLebedevOrder {
-    fn default() -> Self {
-        Self::N50
-    }
-}
 
 impl From<CavityLebedevOrder> for LebedevDegree {
     fn from(order: CavityLebedevOrder) -> Self {
@@ -112,8 +109,10 @@ pub fn uff_vdw_radius(atomic_number: u8) -> f64 {
 
 /// Cavity atomic radii definition mode.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum CavityRadiiMode {
     /// Bondi vdW radii scaled by `scaling_factor` + `probe_radius_angstrom` (legacy COSMO / C-PCM).
+    #[default]
     BondiScaled,
     /// UFF atomic radii scaled by `scaling_factor` (default `1.10`) + `probe_radius_angstrom` (Gaussian 16 default IEF-PCM / C-PCM).
     UffScaled,
@@ -123,11 +122,6 @@ pub enum CavityRadiiMode {
     SmdSasa,
 }
 
-impl Default for CavityRadiiMode {
-    fn default() -> Self {
-        Self::BondiScaled
-    }
-}
 
 /// SMD (Marenich-Cramer-Truhlar 2009, Eq. 16) intrinsic Coulomb radii in Angstroms.
 pub fn smd_intrinsic_radius(atomic_number: u8, alpha: f64) -> f64 {

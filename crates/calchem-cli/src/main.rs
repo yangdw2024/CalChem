@@ -1646,7 +1646,7 @@ fn run_vibronic(cli: &CliArgs) -> Result<(), String> {
     if let Some(ref csv_path) = cli.spectrum_csv {
         let mut csv = String::from("energy_ev,wavelength_nm,intensity\n");
         for (&e_ev, &inten) in res.energies_ev.iter().zip(res.intensities.iter()) {
-            let wl = if e_ev > 1e-9 { 1239.841_984 / e_ev } else { 0.0 };
+            let wl = if e_ev > 1e-9 { 1_239.841_984 / e_ev } else { 0.0 };
             csv.push_str(&format!("{e_ev:.8},{wl:.4},{inten:.10e}\n"));
         }
         std::fs::write(csv_path, csv).map_err(|e| format!("Failed to write --spectrum-csv '{csv_path}': {e}"))?;
@@ -1851,7 +1851,16 @@ fn run() -> Result<(), String> {
     if is_ccsd && cli.solv_model.is_some() {
         return Err("RI-CCSD / RI-CCSD(T) does not currently support implicit solvation (--solv)".into());
     }
-    if is_mp2 && cli.method == Method::Ump2 && cli.task != Task::Energy { return Err("Method 'ump2' currently supports single-point energy (--task energy) only; analytic UMP2 gradients, optimization, and frequencies are not yet implemented".into()); } if is_dh && cli.method == Method::Uks && cli.task != Task::Energy { return Err(format!("Open-shell double-hybrid '{}' currently supports single-point energy (--task energy) only", xc.canonical_name())); } if (is_mp2 || is_dh) && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt) {
+    if is_mp2 && cli.method == Method::Ump2 && cli.task != Task::Energy {
+        return Err("Method 'ump2' currently supports single-point energy (--task energy) only; analytic UMP2 gradients, optimization, and frequencies are not yet implemented".into());
+    }
+    if is_dh && cli.method == Method::Uks && cli.task != Task::Energy {
+        return Err(format!(
+            "Open-shell double-hybrid '{}' currently supports single-point energy (--task energy) only",
+            xc.canonical_name()
+        ));
+    }
+    if (is_mp2 || is_dh) && !matches!(cli.task, Task::Energy | Task::Gradient | Task::Opt) {
         return Err(format!(
             "Method '{}' / XC '{}' currently supports single-point energy (--task energy) only; gradients, optimization, frequencies, TD-DFT, and coupling are not yet implemented",
             if is_mp2 { "ri-mp2" } else { xc.canonical_name() },
@@ -4520,7 +4529,6 @@ fn run() -> Result<(), String> {
             total_energy_hartree: Some(final_energy),
             ci_total_density_cart: fchk_ci_total_density.clone(),
             ci_spin_density_cart: fchk_ci_spin_density.clone(),
-            ..Default::default()
         };
         let wfn_ref = match owned_wfn {
             OwnedFchkWfn::Restricted(w) => calchem_prop::FchkWavefunction::Restricted(w),

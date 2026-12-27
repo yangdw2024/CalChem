@@ -254,6 +254,7 @@ pub fn validate_open_shell_stored_resources(
 ///   eigenvalues fall in `(1e-12, lindep_thresh)`.
 /// - Spherical (`spherical == true` with D/F shells): `X = T * X_sph` (`n_cart x n_mo`),
 ///   restricting all MOs and densities strictly to the pure `5D/7F` spherical harmonic subspace.
+///
 /// Minimum AO dimension at which SCF linear algebra (`S^{-1/2}`, `X^T F X`, eigensolve,
 /// `P = occ * C_occ C_occ^T`, and `FPS - SPF`) offloads to cuBLAS/cuSOLVER.
 pub const GPU_LINALG_MIN_AO: usize = 512;

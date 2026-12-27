@@ -6,7 +6,7 @@
 
 - **Host Hardware**: AMD Ryzen 7 9700X (8 active compute threads, 16 GB RAM) + NVIDIA GeForce RTX 5060 Ti 8 GiB (`sm_120`, Driver `591.86`).
 - **Engines Evaluated**:
-  1. **CalChem `v0.9.0` (CPU 8T & GPU 8T)** — benchmarks executed on `calchem_cli.exe` (`33,624,576` bytes, SHA256 `445FCFF7698E2BD863D00B35E9E4140E45DFB44FBFAE3703A5C710FA9B2D3A55`, `DUMPBIN_BAD_IMPORTS = 0`); final frozen release binary rebuilt solely after adding `#include <cstring>` for Linux GCC/CUDA 12.4 parity (`33,624,064` bytes, SHA256 `145727702A4387C54B39BAB21203F582D2288A6434981873FA9DAEB2F3ABD7EC`, `NewerThanExeCount = 0`, verified `2.0e-13 Eh` cross-OS parity against WSL2 Linux `0e7b8297...2cc4`).
+  1. **CalChem `v0.9.0` (CPU 8T & GPU 8T)** — benchmarks executed on `calchem_cli.exe` (`33,624,576` bytes, SHA256 `445FCFF7698E2BD863D00B35E9E4140E45DFB44FBFAE3703A5C710FA9B2D3A55`, `DUMPBIN_BAD_IMPORTS = 0`); final frozen release binary rebuilt after `#include <cstring>` Linux GCC/CUDA 12.4 parity and zero-warning `clippy -- -D warnings` cleanup (`33,623,040` bytes, SHA256 `F17F6DE8A295B1683A1D4360A0E38ADE06529A76FDD24A83C07F1C6A87DF40B2`, `NewerThanExeCount = 0`, verified `2.0e-13 Eh` cross-OS parity against WSL2 Linux `0e7b8297...2cc4`).
   2. **PySCF `2.15.1`** (`pyscf-dispersion 1.7.0`, `pyscf-properties 0.1.0`, `geometric 1.1.1`) — `xc='b3lypg'` matches Gaussian 16 / CalChem `b3lyp` (`VWN3/RPA`), `mol.cart=False` (`5D/7F/9G`).
   3. **ORCA `6.1.1`** (`NORI` for Exact-4c DFT comparisons, `RIJCOSX` for RIJCOSX comparisons, `def2/J`, `cc-pVTZ/C`). Note: ORCA `! B3LYP` uses `VWN5` (matches CalChem `--xc b3lyp5`), producing an expected absolute energy offset relative to `VWN3/RPA`.
   4. **Gaussian `16`** (`5D 7F Int(Grid=Fine) SCF(Tight,NoVarAcc)`).

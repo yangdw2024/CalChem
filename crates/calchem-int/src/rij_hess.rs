@@ -1389,7 +1389,7 @@ impl RiJEngine {
         let j_resp = self.build_coulomb_from_aux_batch(primary, &dx_vecs);
         for ((lk, jr), dst_mat) in j_deriv_locks
             .into_iter()
-            .zip(j_resp.into_iter())
+            .zip(j_resp)
             .zip(f_skel_out.iter_mut())
         {
             let mut m = lk.into_inner().expect("j_deriv inner");

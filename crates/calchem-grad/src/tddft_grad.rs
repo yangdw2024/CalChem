@@ -367,7 +367,7 @@ pub fn compute_clr_pcm_correction(
     let rel = tddft_relaxed_density(mol, basis, td_res, xc_and_grid, &z_opts, reused_engines)?;
     let (pcm_resp_kernel, response_epsilon) =
         build_lr_pcm_kernel(mol, basis, solv_opts, response_mode)?;
-    let v_rf = pcm_resp_kernel.contract_batch(&[rel.difference_density_total.clone()]);
+    let v_rf = pcm_resp_kernel.contract_batch(std::slice::from_ref(&rel.difference_density_total));
     let v_rf = &v_rf[0];
     let n2 = rel.difference_density_total.data.len();
     let mut tr = 0.0f64;
@@ -954,7 +954,7 @@ fn tddft_excited_core(
                 if has_c_hf {
                     let (_, _, kac) = direct.build_tddft_response_batch(
                         basis,
-                        &[zero_sym.clone()],
+                        std::slice::from_ref(&zero_sym),
                         std::slice::from_ref(m_anti),
                         false,
                         true,
