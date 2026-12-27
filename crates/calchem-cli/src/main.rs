@@ -27,6 +27,9 @@ enum Task {
     NebTs,
     Scan,
     Aimd,
+    Epr,
+    CrystalEmbed,
+    Conformers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +133,17 @@ struct CliArgs {
     md_tau_fs: f64,
     md_seed: u64,
     traj_out: Option<String>,
+    relativistic: calchem_model::RelativisticMode,
+    cif_path: Option<String>,
+    crystal_radius_ang: f64,
+    embed_charge: calchem_solv::crystal_embed::EmbedChargeModel,
+    embed_max_iter: usize,
+    embed_damping: f64,
+    write_pc_path: Option<String>,
+    max_conformers: usize,
+    ewin_kcal: f64,
+    rmsd_thresh_ang: f64,
+    conformers_xyz: Option<String>,
 }
 
 fn print_usage() {
@@ -137,7 +151,7 @@ fn print_usage() {
         "CalChem Native Quantum Chemistry Engine\n\
          Usage: calchem [options] <input.gjf|input.xyz>\n\n\
          Task Selection:\n\
-         \t--task <energy|grad|opt|ts|freq|tddft|coupling|polar|vibronic|nmr> (default: energy)\n\n\
+         \t--task <energy|grad|opt|ts|freq|tddft|coupling|polar|vibronic|nmr|epr|crystal-embed|conformers> (default: energy)\n\n\
          Electronic Structure Options:\n\
          \t--method <rks|uks|rhf|uhf|rmp2|ump2|ccsd|ccsd(t)|uccsd|uccsd(t)|casscf|nevpt2> (default: rks)\n\
          \t--cas-electrons <uint>               Number of active electrons for CASSCF/SC-NEVPT2\n\
@@ -161,6 +175,14 @@ fn print_usage() {
          \t--rijcosx                            Shorthand for --rij --cosx (RIJCOSX)\n\
          \t--cosx-grid <coarse|medium|tight>    COSX quadrature grid level (default: medium)\n\
          \t--gpu                                Enable native CUDA GPU acceleration\n\
+         \t--rel <none|x2c|sfx2c-1e>            All-electron scalar relativistic SFX2C-1e (default: none)\n\
+         \t--cif <file.cif>                     Crystal structure input for --task crystal-embed\n\
+         \t--crystal-radius <angstrom>          Embedding cluster radius in Angstrom (default: 20.0)\n\
+         \t--embed-charge <esp|cm5|mulliken|lowdin> Charge model for crystal embedding (default: esp)\n\
+         \t--max-conformers <uint>              Max conformer candidates (default: 24)\n\
+         \t--ewin <kcal>                        Conformer energy window in kcal/mol (default: 6.0)\n\
+         \t--rmsd-thresh <angstrom>             Heavy-atom Kabsch RMSD cutoff (default: 0.25)\n\
+         \t--conformers-xyz <path>              Export conformer ensemble multi-frame XYZ\n\
          \t--direct                             Enable Direct SCF (on-the-fly ERIs)\n\
          \t--stored                             Disable Direct SCF (use stored ERIs)\n\
          \t--charge <int>                       Override net molecular charge\n\
@@ -326,6 +348,17 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut md_tau_fs = 25.0_f64;
     let mut md_seed = 42u64;
     let mut traj_out: Option<String> = None;
+    let mut relativistic = calchem_model::RelativisticMode::None;
+    let mut cif_path: Option<String> = None;
+    let mut crystal_radius_ang = 20.0_f64;
+    let mut embed_charge = calchem_solv::crystal_embed::EmbedChargeModel::Esp;
+    let mut embed_max_iter = 25usize;
+    let mut embed_damping = 0.5_f64;
+    let mut write_pc_path: Option<String> = None;
+    let mut max_conformers = 24usize;
+    let mut ewin_kcal = 6.0_f64;
+    let mut rmsd_thresh_ang = 0.25_f64;
+    let mut conformers_xyz: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -357,6 +390,9 @@ fn parse_args() -> Result<CliArgs, String> {
                     "neb-ts" | "nebts" | "neb_ts" => Task::NebTs,
                     "scan" | "pes-scan" | "pes" => Task::Scan,
                     "aimd" | "md" => Task::Aimd,
+                    "epr" | "esr" => Task::Epr,
+                    "crystal-embed" | "crystal_embed" | "crystal" | "mol-crystal-qmmm" => Task::CrystalEmbed,
+                    "conformers" | "conformer" | "conf" => Task::Conformers,
                     _ => return Err(format!("Unsupported task '{v}'")),
                 };
             }
@@ -426,6 +462,43 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--traj-out" => {
                 traj_out = Some(next_val(&mut i, "--traj-out")?);
+            }
+            "--rel" | "--relativistic" => {
+                let v = next_val(&mut i, "--rel")?;
+                relativistic = calchem_model::RelativisticMode::from_name(&v).map_err(|e| e.to_string())?;
+            }
+            "--cif" => {
+                cif_path = Some(next_val(&mut i, "--cif")?);
+            }
+            "--crystal-radius" => {
+                crystal_radius_ang = positive_float(&next_val(&mut i, "--crystal-radius")?, "--crystal-radius")?;
+            }
+            "--embed-charge" => {
+                let v = next_val(&mut i, "--embed-charge")?;
+                embed_charge = calchem_solv::crystal_embed::EmbedChargeModel::from_name(&v).map_err(|e| e.to_string())?;
+            }
+            "--embed-max-iter" => {
+                embed_max_iter = positive_count(&next_val(&mut i, "--embed-max-iter")?, "--embed-max-iter")?;
+            }
+            "--embed-damping" => {
+                let d = positive_float(&next_val(&mut i, "--embed-damping")?, "--embed-damping")?;
+                if d > 1.0 { return Err("--embed-damping must lie in (0, 1]".into()); }
+                embed_damping = d;
+            }
+            "--write-pc" => {
+                write_pc_path = Some(next_val(&mut i, "--write-pc")?);
+            }
+            "--max-conformers" => {
+                max_conformers = positive_count(&next_val(&mut i, "--max-conformers")?, "--max-conformers")?;
+            }
+            "--ewin" => {
+                ewin_kcal = positive_float(&next_val(&mut i, "--ewin")?, "--ewin")?;
+            }
+            "--rmsd-thresh" => {
+                rmsd_thresh_ang = positive_float(&next_val(&mut i, "--rmsd-thresh")?, "--rmsd-thresh")?;
+            }
+            "--conformers-xyz" => {
+                conformers_xyz = Some(next_val(&mut i, "--conformers-xyz")?);
             }
             "--xc" => {
                 xc = next_val(&mut i, "--xc")?;
@@ -967,7 +1040,13 @@ fn parse_args() -> Result<CliArgs, String> {
             }
         }
     }
-    let input_path = if task == Task::Vibronic { input_path.unwrap_or_default() } else { input_path.ok_or_else(|| "Missing input .gjf/.xyz file path".to_string())? };
+    if task == Task::CrystalEmbed && cif_path.is_none() {
+        return Err("--task crystal-embed requires --cif <file.cif>".into());
+    }
+    if relativistic.is_x2c() && matches!(task, Task::Gradient | Task::Opt | Task::Ts | Task::Freq | Task::Neb | Task::NebTs | Task::Scan | Task::Aimd | Task::Conformers) {
+        return Err(format!("--rel x2c (SFX2C-1e) currently supports single-point and property tasks (energy, tddft, nmr, epr, polar, coupling, crystal-embed, mp2, ccsd(t), casscf, nevpt2); analytic nuclear gradients for SFX2C-1e are not yet implemented (got --task {:?})", task));
+    }
+    let input_path = if matches!(task, Task::Vibronic | Task::CrystalEmbed) { input_path.unwrap_or_else(|| cif_path.clone().unwrap_or_default()) } else { input_path.ok_or_else(|| "Missing input .gjf/.xyz file path".to_string())? };
     Ok(CliArgs {
         input_path,
         task,
@@ -1022,6 +1101,17 @@ fn parse_args() -> Result<CliArgs, String> {
         md_tau_fs,
         md_seed,
         traj_out,
+        relativistic,
+        cif_path,
+        crystal_radius_ang,
+        embed_charge,
+        embed_max_iter,
+        embed_damping,
+        write_pc_path,
+        max_conformers,
+        ewin_kcal,
+        rmsd_thresh_ang,
+        conformers_xyz,
     })
 }
 
@@ -1618,6 +1708,7 @@ fn run() -> Result<(), String> {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().map_err(|e| e.to_string())?;
     }
     if cli.task == Task::Vibronic { return run_vibronic(&cli); }
+    if cli.task == Task::CrystalEmbed { return run_crystal_embed_cli(&cli); }
     let t_total_start = Instant::now();
 
     let t0 = Instant::now();
@@ -1683,6 +1774,7 @@ fn run() -> Result<(), String> {
         use_cosx: cli.cosx,
         cosx_grid: cli.cosx_grid,
         lindep_thresh: cli.lindep_thresh,
+        relativistic: cli.relativistic,
     };
 
     let threads = rayon::current_num_threads();
@@ -2791,7 +2883,7 @@ fn run() -> Result<(), String> {
                     spin_penalty: 1.5,
                     heartbeat: true,
                 };
-                let cas_res = calchem_scf::run_casscf(&mol, &basis, &c_init, n_tot_e, &cas_opts)
+                let cas_res = calchem_scf::run_casscf_with_relativistic(&mol, &basis, &c_init, n_tot_e, &cas_opts, opts.relativistic)
                     .map_err(|e| e.to_string())?;
                 extra_gpu_kernels += cas_res.gpu_kernel_invocations;
                 extra_gpu_fallbacks += cas_res.gpu_fallback_invocations;
@@ -4299,6 +4391,90 @@ fn run() -> Result<(), String> {
             });
         }
         Task::Vibronic => unreachable!("Task::Vibronic handled before molecule load"),
+        Task::CrystalEmbed => unreachable!("Task::CrystalEmbed handled before molecule load"),
+        Task::Epr => {
+            if mol.multiplicity < 2 {
+                return Err(format!("--task epr requires an open-shell molecule (multiplicity >= 2); got multiplicity = {}", mol.multiplicity));
+            }
+            let vib_method = match cli.method {
+                Method::Uks | Method::Rks => calchem_vib::VibMethod::Uks(xc),
+                Method::Uhf | Method::Rhf => calchem_vib::VibMethod::Uhf,
+                _ => return Err("--task epr supports open-shell UHF/UKS only".into()),
+            };
+            eprintln!("[epr] starting EPR g-tensor & hyperfine A-tensor ({} atoms, mult={}, {} AO, gpu={})...", mol.atoms.len(), mol.multiplicity, basis.n_ao, opts.use_gpu);
+            let e_res = calchem_vib::compute_epr(&mol, &basis, vib_method, &opts, grid_level)
+                .map_err(|e| e.to_string())?;
+            final_energy = e_res.scf_summary.total_energy_hartree;
+            scf = e_res.scf_summary;
+            total_gpu_kernels_override = Some(e_res.gpu_kernel_invocations);
+            total_gpu_fallbacks_override = Some(e_res.gpu_fallback_invocations);
+            let (d_val, g_val, _) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            settings = serde_json::json!({
+                "method": e_res.epr.method,
+                "basis": e_res.epr.basis,
+                "relativistic": opts.relativistic.as_str(),
+                "multiplicity": e_res.epr.multiplicity,
+                "spin_s": e_res.epr.spin_s,
+                "s_squared": e_res.epr.s_squared,
+                "g_tensor": e_res.epr.g_tensor,
+                "hyperfine_couplings": e_res.epr.hyperfine_couplings,
+                "cpks_iterations": e_res.epr.cpks_iterations,
+                "cpks_max_residual_inf": e_res.epr.cpks_max_residual_inf,
+                "gpu_kernel_invocations": e_res.gpu_kernel_invocations,
+                "gpu_fallback_invocations": e_res.gpu_fallback_invocations,
+            });
+        }
+        Task::Conformers => {
+            if cli.basis_file.is_some() {
+                return Err("--task conformers currently requires a built-in --basis name".into());
+            }
+            let mut opt_opts = cli.optimizer.clone();
+            opt_opts.max_steps = cli.opt_max_cycles;
+            opt_opts.dispersion = cli.dispersion.clone();
+            opt_opts.gcp = cli.is_r2scan3c;
+            let conf_opts = calchem_opt::ConformerOptions {
+                max_conformers: cli.max_conformers,
+                ewin_kcal: cli.ewin_kcal,
+                rmsd_thresh_ang: cli.rmsd_thresh_ang,
+                temp_k: cli.temp_k,
+                reference,
+                grid_level,
+                scf_options: opts.clone(),
+                opt_options: opt_opts,
+                out_xyz_path: cli.conformers_xyz.clone(),
+            };
+            let c_res = calchem_opt::run_conformer_search(&mol, &cli.basis, &conf_opts)
+                .map_err(|e| e.to_string())?;
+            final_energy = c_res.lowest_energy_hartree;
+            e_disp = None;
+            e_gcp = None;
+            scf = ScfSummary {
+                converged: true,
+                iterations: c_res.n_optimized,
+                total_energy_hartree: c_res.lowest_energy_hartree,
+                electronic_energy_hartree: 0.0,
+                nuclear_repulsion_hartree: 0.0,
+                homo_hartree: None,
+                lumo_hartree: None,
+                diagnostics: calchem_model::ScfDiagnostics {
+                    iterations: c_res.n_optimized,
+                    energy_history: Vec::new(),
+                    rms_density_history: Vec::new(),
+                    diis_error_history: Vec::new(),
+                    gpu_kernel_invocations: c_res.gpu_kernel_invocations,
+                    gpu_fallback_invocations: c_res.gpu_fallback_invocations,
+                    diis_disk_backed: false,
+                    rij_metric_truncated_modes: 0,
+                    jfit_basis: opts.jfit_basis,
+                    lindep_dropped_modes: 0,
+                },
+            };
+            total_gpu_kernels_override = Some(c_res.gpu_kernel_invocations);
+            total_gpu_fallbacks_override = Some(c_res.gpu_fallback_invocations);
+            settings = serde_json::to_value(&c_res).map_err(|e| e.to_string())?;
+        }
 
     }
     let t_post = t_post0.elapsed();
@@ -4325,6 +4501,9 @@ fn run() -> Result<(), String> {
             Task::Polar => "Polar",
             Task::Vibronic => "Vibronic",
             Task::Nmr => "NMR",
+            Task::Epr => "EPR",
+            Task::CrystalEmbed => "CrystalEmbed",
+            Task::Conformers => "Conformers",
         };
         let spin_prefix = match cli.method {
             Method::Rhf | Method::Rks | Method::Rmp2 | Method::Rccsd | Method::RccsdT => "R",
@@ -4450,4 +4629,130 @@ fn main() {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
+}
+
+fn run_crystal_embed_cli(cli: &CliArgs) -> Result<(), String> {
+    let t_start = Instant::now();
+    let cif_path = cli.cif_path.as_deref().ok_or("Missing --cif path")?;
+    let cif = calchem_solv::crystal_embed::load_cif(Path::new(cif_path)).map_err(|e| e.to_string())?;
+    let charge = cli.charge_override.unwrap_or(0);
+    let mult = cli.mult_override.unwrap_or(1);
+    let cluster = calchem_solv::crystal_embed::build_crystal_cluster(
+        &cif,
+        cli.crystal_radius_ang,
+        charge,
+        mult,
+    )
+    .map_err(|e| e.to_string())?;
+    let mol = &cluster.central_mol;
+    let basis = if let Some(ref bf) = cli.basis_file {
+        BasisSet::from_external_file(Path::new(bf), mol).map_err(|e| e.to_string())?.0
+    } else {
+        BasisSet::from_name(&cli.basis, mol).map_err(|e| e.to_string())?
+    };
+    let xc_opt = match cli.method {
+        Method::Rhf | Method::Uhf => None,
+        Method::Rks | Method::Uks => Some(if cli.is_r2scan3c {
+            XcFunctional::R2scan
+        } else {
+            XcFunctional::from_name(&cli.xc).map_err(|e| e.to_string())?
+        }),
+        _ => return Err("--task crystal-embed supports RHF/UHF/RKS/UKS only".into()),
+    };
+    let grid_level = parse_grid_level(&cli.grid)?;
+    let scf_opts = ScfOptions {
+        max_iter: cli.max_iter,
+        conv_energy: cli.conv_energy.min(1e-9),
+        conv_density: cli.conv_density.min(1e-8),
+        use_diis: true,
+        diis_max_vecs: cli.diis_max_vecs,
+        level_shift: 0.0,
+        damping: 0.0,
+        direct: cli.direct,
+        density_fitting: cli.rij,
+        use_gpu: cli.gpu,
+        diis_disk: false,
+        diis_dir: None,
+        jfit_basis: cli.jfit_basis,
+        spherical: cli.spherical,
+        use_cosx: cli.cosx,
+        cosx_grid: cli.cosx_grid,
+        lindep_thresh: cli.lindep_thresh,
+        relativistic: cli.relativistic,
+    };
+    let embed_opts = calchem_solv::crystal_embed::CrystalEmbedOptions {
+        radius_ang: cli.crystal_radius_ang,
+        charge_model: cli.embed_charge,
+        max_iter: cli.embed_max_iter,
+        damping: cli.embed_damping,
+        dq_tol: 1e-4,
+        de_tol: 1e-7,
+        grid_level,
+        write_pc_path: cli.write_pc_path.clone(),
+    };
+    let res = calchem_solv::crystal_embed::run_crystal_embed(
+        &cif,
+        &cluster,
+        &basis,
+        xc_opt,
+        &scf_opts,
+        &embed_opts,
+    )
+    .map_err(|e| e.to_string())?;
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+    let payload = serde_json::json!({
+        "status": if res.converged { "converged" } else { "not_converged" },
+        "converged": res.converged,
+        "task": "crystal-embed",
+        "cif_path": cif_path,
+        "energy_hartree": res.crystal_energy_hartree,
+        "gas_energy_hartree": res.gas_energy_hartree,
+        "polarization_stabilization_hartree": res.polarization_stabilization_hartree,
+        "polarization_stabilization_kcal_mol": res.polarization_stabilization_kcal_mol,
+        "homo_gas_ev": res.homo_gas_ev,
+        "lumo_gas_ev": res.lumo_gas_ev,
+        "gap_gas_ev": res.gap_gas_ev,
+        "homo_crystal_ev": res.homo_crystal_ev,
+        "lumo_crystal_ev": res.lumo_crystal_ev,
+        "gap_crystal_ev": res.gap_crystal_ev,
+        "homo_shift_ev": res.homo_shift_ev,
+        "lumo_shift_ev": res.lumo_shift_ev,
+        "iterations": res.iterations,
+        "charge_model": res.charge_model,
+        "space_group": res.space_group,
+        "cell_params": res.cell_params,
+        "cell_volume_ang3": res.cell_volume_ang3,
+        "n_qm_atoms": res.n_qm_atoms,
+        "n_unit_cell_atoms": res.n_unit_cell_atoms,
+        "n_unit_cell_molecules": res.n_unit_cell_molecules,
+        "n_env_molecules": res.n_env_molecules,
+        "n_point_charges": res.n_point_charges,
+        "crystal_radius_ang": res.crystal_radius_ang,
+        "supercell_total_charge": res.supercell_total_charge,
+        "final_charges": res.final_charges,
+        "trace": res.trace,
+        "gpu_kernel_invocations": res.gpu_kernel_invocations,
+        "gpu_fallback_invocations": res.gpu_fallback_invocations,
+        "relativistic": scf_opts.relativistic.as_str(),
+        "wall_time_s": elapsed_s,
+    });
+    let out_str = if cli.json {
+        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+    } else {
+        format!(
+            "MOL-CRYSTAL-QMMM | converged={} iters={} env_mols={} pcs={} E_gas={:.10} Ha E_crys={:.10} Ha dE_pol={:.4} kcal/mol HOMO_shift={:+.4} eV LUMO_shift={:+.4} eV wall={:.2}s",
+            res.converged, res.iterations, res.n_env_molecules, res.n_point_charges,
+            res.gas_energy_hartree, res.crystal_energy_hartree,
+            res.polarization_stabilization_kcal_mol, res.homo_shift_ev, res.lumo_shift_ev, elapsed_s
+        )
+    };
+    if let Some(ref op) = cli.out_path {
+        std::fs::write(op, &out_str).map_err(|e| e.to_string())?;
+    } else {
+        println!("{out_str}");
+    }
+    if !res.converged {
+        return Err("MOL-CRYSTAL-QMMM did not converge".into());
+    }
+    Ok(())
 }

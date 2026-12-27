@@ -8,6 +8,7 @@
 //! - Self-Consistent Reaction Field (SCRF) for RHF and RKS and post-SCF PCM solvation (`scrf`)
 
 pub mod cavity;
+pub mod crystal_embed;
 pub mod gradient;
 pub mod hessian;
 pub mod matrix;

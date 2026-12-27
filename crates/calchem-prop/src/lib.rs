@@ -1,4 +1,5 @@
 pub mod coupling;
+pub mod epr;
 pub mod esp;
 pub mod excited_export;
 pub mod fchk;

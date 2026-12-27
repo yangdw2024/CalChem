@@ -13,6 +13,7 @@
 
 pub mod analytic_hessian;
 pub mod cpks;
+pub mod epr;
 pub mod hessian;
 pub mod masses;
 pub mod modes;
@@ -20,6 +21,7 @@ pub mod nmr;
 pub mod polar;
 pub mod thermo;
 
+pub use epr::{compute_epr, compute_epr_from_wfn, EprOutput};
 pub use hessian::{
     compute_cartesian_hessian_and_apt, resolve_hessian_mode, FreqOptions, HessianMode, VibMethod,
 };

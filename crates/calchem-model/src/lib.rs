@@ -297,6 +297,39 @@ fn default_lindep_thresh() -> f64 {
     1e-6
 }
 
+/// Scalar relativistic one-electron Hamiltonian mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RelativisticMode {
+    /// Non-relativistic one-electron Hamiltonian `h = T + V (+ ECP)`.
+    #[default]
+    None,
+    /// Exact all-electron spin-free two-component one-electron decoupling (`SFX2C-1e`).
+    Sfx2c1e,
+}
+
+impl RelativisticMode {
+    pub fn from_name(name: &str) -> Result<Self, CalcError> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "none" | "nr" | "nonrel" | "off" => Ok(Self::None),
+            "x2c" | "sfx2c" | "sfx2c-1e" | "sfx2c1e" | "sf-x2c-1e" => Ok(Self::Sfx2c1e),
+            other => Err(CalcError::UnsupportedMethod(format!(
+                "Unknown relativistic mode '{other}'; expected none or x2c (sfx2c-1e)"
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Sfx2c1e => "sfx2c-1e",
+        }
+    }
+
+    pub fn is_x2c(&self) -> bool {
+        matches!(self, Self::Sfx2c1e)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScfOptions {
     pub max_iter: usize,
@@ -330,6 +363,9 @@ pub struct ScfOptions {
     /// Canonical orthogonalization overlap eigenvalue cutoff (`S` eigenvalues below this are dropped).
     #[serde(default = "default_lindep_thresh")]
     pub lindep_thresh: f64,
+    /// Scalar relativistic one-electron Hamiltonian (`none` or `sfx2c-1e`).
+    #[serde(default)]
+    pub relativistic: RelativisticMode,
 }
 
 impl Default for ScfOptions {
@@ -352,6 +388,7 @@ impl Default for ScfOptions {
             use_cosx: false,
             cosx_grid: CosxGridLevel::Medium,
             lindep_thresh: default_lindep_thresh(),
+            relativistic: RelativisticMode::None,
         }
     }
 }

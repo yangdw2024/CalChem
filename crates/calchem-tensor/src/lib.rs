@@ -519,6 +519,59 @@ pub fn invert_spd_with_rank_info(
     Ok((out, n_truncated))
 }
 
+/// Solves `A * X = B` for general square `A (n x n)` and multi-RHS `B (n x m)` using
+/// `faer` partial-pivoting LU factorization. Returns `Err(CalcError::LinearAlgebra)` if
+/// `A` is singular or produces non-finite values.
+pub fn solve_linear_multi(a: &Matrix2D, b: &Matrix2D) -> Result<Matrix2D, CalcError> {
+    let n = a.rows;
+    if a.cols != n || b.rows != n {
+        return Err(CalcError::LinearAlgebra(
+            "Dimension mismatch in solve_linear_multi".into(),
+        ));
+    }
+    if n == 0 {
+        return Ok(Matrix2D::zeros(0, b.cols));
+    }
+    use faer::prelude::SpSolver as _;
+    let a_mat = faer::mat::from_row_major_slice::<f64, _, _>(&a.data, n, n);
+    let lu = a_mat.partial_piv_lu();
+    let mut rhs = faer::Mat::<f64>::zeros(n, b.cols);
+    for r in 0..n {
+        for c in 0..b.cols {
+            rhs[(r, c)] = b.get(r, c);
+        }
+    }
+    let sol = lu.solve(&rhs);
+    let mut out = Matrix2D::zeros(n, b.cols);
+    for r in 0..n {
+        for c in 0..b.cols {
+            let v = sol[(r, c)];
+            if !v.is_finite() {
+                return Err(CalcError::LinearAlgebra(
+                    "Singular matrix or non-finite result in solve_linear_multi".into(),
+                ));
+            }
+            out.set(r, c, v);
+        }
+    }
+    Ok(out)
+}
+
+/// Computes `B * A^{-1}` for general square `A (n x n)` and `B (m x n)` using partial-pivoting LU:
+/// `X = (A^{-T} * B^T)^T`.
+pub fn right_divide_matrix(b: &Matrix2D, a: &Matrix2D) -> Result<Matrix2D, CalcError> {
+    let n = a.rows;
+    if a.cols != n || b.cols != n {
+        return Err(CalcError::LinearAlgebra(
+            "Dimension mismatch in right_divide_matrix".into(),
+        ));
+    }
+    let at = transpose(a);
+    let bt = transpose(b);
+    let xt = solve_linear_multi(&at, &bt)?;
+    Ok(transpose(&xt))
+}
+
 /// Solves `A x = b` via Gaussian elimination with partial pivoting.
 /// Returns `Err(CalcError::LinearAlgebra)` if the matrix is singular or near-singular.
 pub fn solve_linear_system(a: &Matrix2D, b: &[f64]) -> Result<Vec<f64>, CalcError> {

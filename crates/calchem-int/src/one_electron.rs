@@ -337,7 +337,7 @@ pub fn nuclear_point_charge_energy(
 pub const ALPHA_FS_SQ_HALF: f64 = 0.5 / (137.035_999_084 * 137.035_999_084);
 
 #[inline]
-fn prim_grad_nuclear_grad(
+pub(crate) fn prim_grad_nuclear_grad(
     ca: [u8; 3],
     cb: [u8; 3],
     alpha: f64,
@@ -441,7 +441,7 @@ pub fn compute_spin_orbit_1e_with_charges(
             let mut bz = Matrix2D::zeros(na, nb);
 
             for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
-                let mut wa = [0.0f64; 10];
+                let mut wa = [0.0f64; 15];
                 for (ia, &ca) in comps_a.iter().enumerate() {
                     wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
                 }
@@ -450,7 +450,7 @@ pub fn compute_spin_orbit_1e_with_charges(
                     if pair.kab < 1e-18 {
                         continue;
                     }
-                    let mut wb = [0.0f64; 10];
+                    let mut wb = [0.0f64; 15];
                     for (ib, &cb) in comps_b.iter().enumerate() {
                         wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
                     }
@@ -629,7 +629,7 @@ pub fn compute_somf_spin_orbit_ao(
                 }
 
                 for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
-                    let mut wa = [0.0f64; 10];
+                    let mut wa = [0.0f64; 15];
                     for (ia, &ca) in comps_a.iter().enumerate() {
                         wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
                     }
@@ -638,12 +638,12 @@ pub fn compute_somf_spin_orbit_ao(
                         if pair_ab.kab < 1e-14 {
                             continue;
                         }
-                        let mut wb = [0.0f64; 10];
+                        let mut wb = [0.0f64; 15];
                         for (ib, &cb) in comps_b.iter().enumerate() {
                             wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
                         }
                         for (pc_idx, pc) in sh_c.primitives.iter().enumerate() {
-                            let mut wc = [0.0f64; 10];
+                            let mut wc = [0.0f64; 15];
                             for (ic, &cc) in comps_c.iter().enumerate() {
                                 wc[ic] = pc.coeff * sh_c.primitive_norm_for(pc_idx, cc);
                             }
@@ -652,7 +652,7 @@ pub fn compute_somf_spin_orbit_ao(
                                 if pair_ab.kab * pair_cd.kab < 1e-15 {
                                     continue;
                                 }
-                                let mut wd = [0.0f64; 10];
+                                let mut wd = [0.0f64; 15];
                                 for (id, &cd) in comps_d.iter().enumerate() {
                                     wd[id] = pd.coeff * sh_d.primitive_norm_for(pd_idx, cd);
                                 }
@@ -770,24 +770,24 @@ pub fn compute_somf_spin_orbit_ao(
                             let mut q_z = vec![0.0f64; na * nb * nc * nd];
 
                             for (pa_idx, pa) in sh_a.primitives.iter().enumerate() {
-                                let mut wa = [0.0f64; 10];
+                                let mut wa = [0.0f64; 15];
                                 for (ia, &ca) in comps_a.iter().enumerate() {
                                     wa[ia] = pa.coeff * sh_a.primitive_norm_for(pa_idx, ca);
                                 }
                                 for (pb_idx, pb) in sh_b.primitives.iter().enumerate() {
                                     let pair_ab = GaussianPair::new(pa.exponent, sh_a.center, pb.exponent, sh_b.center);
-                                    let mut wb = [0.0f64; 10];
+                                    let mut wb = [0.0f64; 15];
                                     for (ib, &cb) in comps_b.iter().enumerate() {
                                         wb[ib] = pb.coeff * sh_b.primitive_norm_for(pb_idx, cb);
                                     }
                                     for (pc_idx, pc) in sh_c.primitives.iter().enumerate() {
-                                        let mut wc = [0.0f64; 10];
+                                        let mut wc = [0.0f64; 15];
                                         for (ic, &cc) in comps_c.iter().enumerate() {
                                             wc[ic] = pc.coeff * sh_c.primitive_norm_for(pc_idx, cc);
                                         }
                                         for (pd_idx, pd) in sh_d.primitives.iter().enumerate() {
                                             let pair_cd = GaussianPair::new(pc.exponent, sh_c.center, pd.exponent, sh_d.center);
-                                            let mut wd = [0.0f64; 10];
+                                            let mut wd = [0.0f64; 15];
                                             for (id, &cd) in comps_d.iter().enumerate() {
                                                 wd[id] = pd.coeff * sh_d.primitive_norm_for(pd_idx, cd);
                                             }

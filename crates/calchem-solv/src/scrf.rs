@@ -3,7 +3,7 @@
 use calchem_basis::BasisSet;
 use calchem_dft::{GridLevel, MolecularGrid, RksVxcEngine, UksVxcEngine, XcFunctional};
 use calchem_int::{
-    compute_ecp, compute_kinetic, compute_nuclear, compute_overlap, overlap_primitive, GaussianPair,
+    compute_overlap, overlap_primitive, GaussianPair,
 };
 use calchem_model::{
     CalcError, Molecule, ScfDiagnostics, ScfOptions, ScfWavefunction, UhfWavefunction,
@@ -500,13 +500,7 @@ pub(crate) fn run_scrf_rhf_inner_with_engines(
 
     // 1. One-electron integrals and Fock builder (Stored / Direct / RI-J)
     let s = compute_overlap(basis);
-    let t = compute_kinetic(basis);
-    let v = compute_nuclear(basis, mol);
-    let v_ecp = compute_ecp(basis);
-    let mut h_core = Matrix2D::zeros(n, n);
-    for i in 0..n * n {
-        h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
-    }
+    let h_core = calchem_scf::build_hcore(mol, basis, scf_opts, &[])?;
     let cosx_stages = calchem_scf::build_cosx_stages_if_needed(mol, basis, scf_opts, true)?;
     let fock_builder = RksFockBuilder::with_jfit_and_cosx_stages(
         mol,
@@ -905,13 +899,7 @@ pub(crate) fn run_scrf_rks_inner_with_engines(
     let (n_occ, _) = basis.validate_rhf_valence(mol)?;
 
     let s = compute_overlap(basis);
-    let t = compute_kinetic(basis);
-    let v = compute_nuclear(basis, mol);
-    let v_ecp = compute_ecp(basis);
-    let mut h_core = Matrix2D::zeros(n, n);
-    for i in 0..n * n {
-        h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
-    }
+    let h_core = calchem_scf::build_hcore(mol, basis, scf_opts, &[])?;
     let need_exx = xc.exact_exchange_fraction().abs() >= 1e-15 || xc.range_separated_params().is_some();
     let cosx_stages = calchem_scf::build_cosx_stages_if_needed(mol, basis, scf_opts, need_exx)?;
     let fock_builder = RksFockBuilder::with_jfit_and_cosx_stages(
@@ -1361,13 +1349,7 @@ pub(crate) fn run_scrf_unrestricted_inner_with_engines(
     }
 
     let s = compute_overlap(basis);
-    let t = compute_kinetic(basis);
-    let v = compute_nuclear(basis, mol);
-    let v_ecp = compute_ecp(basis);
-    let mut h_core = Matrix2D::zeros(n, n);
-    for i in 0..n * n {
-        h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
-    }
+    let h_core = calchem_scf::build_hcore(mol, basis, scf_opts, &[])?;
 
     let need_exx_u = xc.map_or(true, |f| {
         f.exact_exchange_fraction().abs() >= 1e-15 || f.range_separated_params().is_some()

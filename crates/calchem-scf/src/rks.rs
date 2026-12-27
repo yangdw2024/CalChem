@@ -7,7 +7,7 @@ use crate::diis::DiisState;
 use crate::fock_builder::{RksFockAccumulator, RksFockBuilder};
 use calchem_basis::BasisSet;
 use calchem_dft::{GridLevel, MolecularGrid, RksVxcEngine, XcFunctional};
-use calchem_int::{compute_ecp, compute_kinetic, compute_nuclear, compute_overlap};
+use calchem_int::compute_overlap;
 use calchem_model::{CalcError, Molecule, ScfDiagnostics, ScfOptions, ScfWavefunction};
 use calchem_tensor::{frobenius_norm, rms_diff, Matrix2D};
 use std::time::{Duration, Instant};
@@ -100,19 +100,7 @@ pub fn rks_with_grid_and_guess_and_charges_with_engines(
     let profile = std::env::var_os("CALCHEM_PROFILE").is_some();
     let t_start = Instant::now();
     let s = compute_overlap(basis);
-    let t = compute_kinetic(basis);
-    let v = compute_nuclear(basis, mol);
-    let v_ecp = compute_ecp(basis);
-    let v_mm = if point_charges.is_empty() {
-        None
-    } else {
-        Some(calchem_int::compute_point_charge_potential(basis, point_charges))
-    };
-    let mut h_core = Matrix2D::zeros(n, n);
-    for i in 0..n * n {
-        let vm = v_mm.as_ref().map_or(0.0, |m| m.data[i]);
-        h_core.data[i] = t.data[i] + v.data[i] + v_ecp.data[i] + vm;
-    }
+    let h_core = crate::build_hcore(mol, basis, opts, point_charges)?;
     let d_1e = t_start.elapsed();
 
     let t_b0 = Instant::now();

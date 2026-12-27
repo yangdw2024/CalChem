@@ -1860,13 +1860,33 @@ fn ortho_against(v: &mut [f64], basis: &[Vec<f64>]) -> bool {
 }
 
 /// Runs a full `CASSCF` or equal-weight `SA-CASSCF` calculation starting from initial orthonormal
-/// spatial MO coefficients `mo_init` (`n_ao x n_mo`).
+/// spatial MO coefficients `mo_init` (`n_ao x n_mo`), using the non-relativistic core Hamiltonian.
 pub fn run_casscf(
     mol: &Molecule,
     basis: &BasisSet,
     mo_init: &Matrix2D,
     n_total_elec: usize,
     opts: &CasscfOptions,
+) -> Result<CasscfResult, CalcError> {
+    run_casscf_with_relativistic(
+        mol,
+        basis,
+        mo_init,
+        n_total_elec,
+        opts,
+        calchem_model::RelativisticMode::None,
+    )
+}
+
+/// Runs a full `CASSCF` or equal-weight `SA-CASSCF` calculation with an explicit scalar
+/// relativistic one-electron Hamiltonian mode (`None` or `Sfx2c1e`).
+pub fn run_casscf_with_relativistic(
+    mol: &Molecule,
+    basis: &BasisSet,
+    mo_init: &Matrix2D,
+    n_total_elec: usize,
+    opts: &CasscfOptions,
+    relativistic: calchem_model::RelativisticMode,
 ) -> Result<CasscfResult, CalcError> {
     let n_ao = basis.n_ao;
     let n_mo = mo_init.cols;
@@ -1908,13 +1928,21 @@ pub fn run_casscf(
     let weights = vec![1.0 / (opts.n_states as f64); opts.n_states];
 
     let s_ao = compute_overlap(basis);
-    let t_ao = compute_kinetic(basis);
-    let v_ao = compute_nuclear(basis, mol);
-    let v_ecp = compute_ecp(basis);
-    let mut h_core_ao = Matrix2D::zeros(n_ao, n_ao);
-    for i in 0..n_ao * n_ao {
-        h_core_ao.data[i] = t_ao.data[i] + v_ao.data[i] + v_ecp.data[i];
-    }
+    let h_core_ao = match relativistic {
+        calchem_model::RelativisticMode::None => {
+            let t_ao = compute_kinetic(basis);
+            let v_ao = compute_nuclear(basis, mol);
+            let v_ecp = compute_ecp(basis);
+            let mut h = Matrix2D::zeros(n_ao, n_ao);
+            for i in 0..n_ao * n_ao {
+                h.data[i] = t_ao.data[i] + v_ao.data[i] + v_ecp.data[i];
+            }
+            h
+        }
+        calchem_model::RelativisticMode::Sfx2c1e => {
+            calchem_int::compute_sfx2c1e_hcore(basis, mol)?
+        }
+    };
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 
     let eng = MoIntEngine::new(mol, basis, opts.use_ri, opts.use_gpu)?;

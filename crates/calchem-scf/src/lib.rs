@@ -13,7 +13,7 @@ pub mod stability;
 pub mod uhf;
 pub mod uks;
 
-pub use casscf::{run_casscf, CasscfOptions, CasscfResult, CasscfStateSummary};
+pub use casscf::{run_casscf, run_casscf_with_relativistic, CasscfOptions, CasscfResult, CasscfStateSummary};
 pub use ccsd::{
     ri_rccsd_t, ri_uccsd_t, CcsdCheckpointData, DominantT1, DominantT2, RiCcsdOptions, RiCcsdResult,
 };
@@ -36,6 +36,46 @@ pub use uks::{
     uks, uks_with_grid, uks_with_grid_and_guess, uks_with_grid_and_guess_and_charges_with_engines,
     uks_with_grid_and_guess_with_engines,
 };
+
+/// Builds the contracted Cartesian one-electron core Hamiltonian `h_core` (`n_ao x n_ao`),
+/// transparently handling non-relativistic `T + V + V_ECP (+ V_MM)` and exact all-electron
+/// scalar relativistic `SFX2C-1e` (`opts.relativistic == RelativisticMode::Sfx2c1e`), validating
+/// ECP incompatibility before SCF.
+pub fn build_hcore(
+    mol: &calchem_model::Molecule,
+    basis: &calchem_basis::BasisSet,
+    opts: &calchem_model::ScfOptions,
+    point_charges: &[calchem_model::PointCharge],
+) -> Result<calchem_tensor::Matrix2D, calchem_model::CalcError> {
+    let n = basis.n_ao;
+    let mut h_core = match opts.relativistic {
+        calchem_model::RelativisticMode::None => {
+            let t = calchem_int::compute_kinetic(basis);
+            let v = calchem_int::compute_nuclear(basis, mol);
+            let v_ecp = calchem_int::compute_ecp(basis);
+            let mut h = calchem_tensor::Matrix2D::zeros(n, n);
+            for i in 0..n * n {
+                h.data[i] = t.data[i] + v.data[i] + v_ecp.data[i];
+            }
+            h
+        }
+        calchem_model::RelativisticMode::Sfx2c1e => {
+            calchem_int::compute_sfx2c1e_hcore_full(
+                basis,
+                mol,
+                calchem_int::SPEED_OF_LIGHT_AU,
+                opts.spherical,
+            )?
+        }
+    };
+    if !point_charges.is_empty() {
+        let v_mm = calchem_int::compute_point_charge_potential(basis, point_charges);
+        for i in 0..n * n {
+            h_core.data[i] += v_mm.data[i];
+        }
+    }
+    Ok(h_core)
+}
 
 /// Determines whether Direct SCF (on-the-fly contraction) should be used.
 pub fn should_use_direct(

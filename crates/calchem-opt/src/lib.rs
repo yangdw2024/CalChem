@@ -5,6 +5,7 @@ use calchem_tensor::Matrix2D;
 use serde::{Deserialize, Serialize};
 
 pub mod aimd;
+pub mod conformers;
 pub mod dlc;
 pub mod irc;
 pub mod neb;
@@ -12,6 +13,11 @@ pub mod prfo;
 pub mod scan;
 
 pub use aimd::{run_aimd, AimdEnsemble, AimdOptions, AimdResult, AimdStepRecord};
+pub use conformers::{
+    detect_rotatable_bonds, dihedral_deg, heavy_atom_kabsch_rmsd_ang, run_conformer_search,
+    write_conformers_xyz, ConformerEnsembleResult, ConformerEntry, ConformerOptions,
+    RotatableBond, R_J_MOL_K, R_KCAL_MOL_K,
+};
 pub use dlc::{build_primitive_ics, eval_primitives_and_b, DlcSubspace, PrimitiveIc};
 pub use irc::{run_irc, IrcBranch, IrcDirection, IrcOptions, IrcPoint, IrcResult};
 pub use neb::{
