@@ -28,12 +28,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2022
             asset: calchem_cli-windows-x86_64.zip
             ext: ".exe"
             archive: zip
             cuda: true
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             asset: calchem_cli-linux-x86_64.tar.gz
             ext: ""
             archive: tar
@@ -67,7 +67,7 @@ jobs:
         if: ${{ !matrix.cuda }}
         run: cargo build --release -p calchem-cli --jobs 4
       - name: Gate - Audit Windows PE imports (zero hard CUDA deps)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-2022'
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -82,7 +82,7 @@ jobs:
             throw "Hard CUDA library dependency detected in Windows binary!"
           }
       - name: Gate - Audit Linux ELF imports (zero hard CUDA deps)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           deps=$(ldd target/release/calchem_cli)
           echo "$deps"
@@ -91,17 +91,17 @@ jobs:
             exit 1
           fi
       - name: Gate - Smoke test GPU auto-fallback on headless runner (Windows)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-2022'
         shell: pwsh
         run: |
           $xyz = Join-Path $env:RUNNER_TEMP "h2_smoke.xyz"
           "2`nH2 smoke`nH 0.0 0.0 0.0`nH 0.0 0.0 0.74" | Set-Content -Path $xyz -Encoding ascii
-          $out = & target/release/calchem_cli.exe --input $xyz --method rhf --basis sto-3g --gpu --json
+          $out = & target/release/calchem_cli.exe $xyz --method rhf --basis sto-3g --gpu --json
           if ($LASTEXITCODE -ne 0) { throw "Windows --gpu CPU fallback smoke failed: $LASTEXITCODE" }
           $obj = $out | ConvertFrom-Json
           if (-not $obj.converged) { throw "Windows smoke did not converge" }
       - name: Gate - Smoke test GPU auto-fallback on headless runner (Linux/macOS)
-        if: matrix.os != 'windows-latest'
+        if: matrix.os != 'windows-2022'
         run: |
           cat > "$RUNNER_TEMP/h2_smoke.xyz" <<'EOF'
           2
@@ -109,7 +109,7 @@ jobs:
           H 0.0 0.0 0.0
           H 0.0 0.0 0.74
           EOF
-          out=$(./target/release/calchem_cli --input "$RUNNER_TEMP/h2_smoke.xyz" --method rhf --basis sto-3g --gpu --json)
+          out=$(./target/release/calchem_cli "$RUNNER_TEMP/h2_smoke.xyz" --method rhf --basis sto-3g --gpu --json)
           echo "$out" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('converged'), d"
       - name: Package Windows Archive
         if: matrix.archive == 'zip'
