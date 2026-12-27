@@ -180,6 +180,7 @@ fn detect_windows_ccbin() -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
 fn find_vcvars64(ccbin: &Path) -> Option<PathBuf> {
     let mut cur = ccbin.to_path_buf();
     for _ in 0..8 {

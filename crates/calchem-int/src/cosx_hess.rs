@@ -2899,7 +2899,6 @@ impl CosxEngine {
 
     /// Pure-FP32 I/O variant of `eval_a_chunk_flat` halving PCIe transfers and skipping GPU f32<->f64 casts.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn eval_a_chunk_flat_f32_into(
         &self,
         batch_slice: &[CosxSpatialBatch],
