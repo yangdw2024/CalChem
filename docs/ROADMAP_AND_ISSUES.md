@@ -1,7 +1,7 @@
 # CalChem 全量问题台账与分阶段推进总规划
 
-> **生效日期**：2026-12-24（`v0.8.0` 封板准备版）  
-> **当前基线**：`v0.8.0`（在 `v0.7.0` M1~M5 基础上合入 `v0.8.0` M1~M5：cuBLAS/cuSOLVER 线性代数、`RI-ADC(2)`/`SOS-ADC(2)`、`TDDFT-ris`/`TDA-ris`、SCF/CPKS/TDDFT checkpoint/resume、QCSchema JSON CLI 模式、ASE Calculator 与 GROMACS-to-QM/MM 桥接，以及 465 原子受限显存流式验证）。  
+> **生效日期**：2026-12-26（`v0.9.0` 收官封板准备版）  
+> **当前基线**：`v0.9.0`（M1 单二进制动态 CUDA + M2 `.gbs`/BSE、`g`-shell `L=4`、`RI-CCSD(T)` + M3 `FCI`/`CASSCF`/`SA-CASSCF`/`SC-NEVPT2` + M4 `SFX2C-1e`/`EPR`/`CIF` 晶体嵌入/构象集合 + M5 五大引擎 `GMTKN55`/`S66`/`QUESTDB` 国际标准基准集与洁净环境 E2E）。  
 > **强制前置约束**：本规划下的一切研发、测试、基准对比与汇报，必须无条件遵守仓库根目录最高执行铁律 [AGENTS.md](../AGENTS.md)。
 
 ---
@@ -11,7 +11,8 @@
 ### 1.1 版本与交付状态
 | 状态层级 | 当前真实状态 | 说明 |
 |---|---|---|
-| **基线版本 (`v0.8.0`, Git `c07f625`)** | **2026-12-24 已发布** | 完成 `v0.7.0` + `v0.8.0` M1~M5（cuBLAS/cuSOLVER、`RI-ADC(2)`/`SOS-ADC(2)`、`TDDFT-ris`/`TDA-ris`、checkpoint/resume、QCSchema CLI、ASE Calculator 与 GROMACS-to-QM/MM 桥接）；当前进入 `v0.9.0` 研发周期。 |
+| **当前版本 (`v0.9.0`, M1–M5)** | **2026-12-26 本地封板准备** | 完成单二进制动态 CUDA 加载（零硬 CUDA DLL/so 依赖）、外部 `.gbs`/BSE、`g`-shell `L=4`、`RI-CCSD(T)` GPU、字符串 `FCI`/`CASSCF`/`SA-CASSCF`/`SC-NEVPT2`、`SFX2C-1e`、`EPR g/A`、`CIF` 晶体嵌入、构象集合检索，以及五大引擎（`CalChem`/`PySCF 2.15.1`/`ORCA 6.1.1`/`G16`/`REST 2026.1.1`）`GMTKN55`/`S66`/`QUESTDB` 国际基准集实测对标（详见 [`docs/INTERNATIONAL_BENCHMARKS_V090.md`](INTERNATIONAL_BENCHMARKS_V090.md)）。 |
+| **基线版本 (`v0.8.0`, Git `c07f625`)** | **2026-12-24 已发布** | 完成 `v0.7.0` + `v0.8.0` M1~M5（cuBLAS/cuSOLVER、`RI-ADC(2)`/`SOS-ADC(2)`、`TDDFT-ris`/`TDA-ris`、checkpoint/resume、QCSchema CLI、ASE Calculator 与 GROMACS-to-QM/MM 桥接）；当前进入 `v0.9.0` 收官封板。 |
 | **封板基线 (`v0.2.3`, Git `27929de`)** | **2026-11-24 已发布** | 完成 `OPEN-01/02/03` 物理闭环与 `calchem-py` 剥离；冻结二进制 `C00AB91F...` 备份于 `D:\YDW\Calc\qc_benchmark_runs\pilot\v023_final_C00AB91F\calchem_cli_C00AB91F.exe`；GitHub Release `456555083`（`windows-latest` CI 成功，`ubuntu-latest` CI 失败）与 `@yangdw2024/calchem@0.2.3` 已发布。 |
 | **当前发布版 (`v0.3.0`, Phase 3 + Tier-5)** | **2026-11-26 终验通过，发布中/已封板** | 完成 **OPEN-04**（Pure CPU SCF + TD-DFT 批量收缩，以及 CUDA `sm_120` GPU F-shell RI-J 3c / Direct-K / TD-DFT 响应 / 解析梯度全链路卸载）与 3 轮 Tier-5 白盒红队对抗加固；`cargo test --workspace` **`230 passed, 0 failed, 1 ignored`**（72 suites）、`cargo clippy` **exit 0**、`scripts/test_verify_calchem_job.py` **2/2 passed**。最终二进制 `build_target/release/calchem_cli.exe`（`22,292,480` B，SHA256 `C9F553BB0F96D183F34BD1E4A79563D0FAF750C33EFC3B6B9426DD908F1FD653`；Cubin SHA256 `5A7DBBFC0908E9A40DCD2BFE5DAA34CD9C98F2EEFCA919B7A1E379A4BC30F533`）已完成 `D:\YDW\Calc\qc_benchmark_runs\phase3_m6\final_benchmarks\` 全量实测与独立 `teamwork_victory_auditor` 终验（`VICTORY CONFIRMED`）。`crates/*/Cargo.toml` 保留 `0.2.2` 以保持与 `C9F553BB...` 源码一致。 |
 

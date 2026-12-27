@@ -1,15 +1,29 @@
-# Native Scientific Method Boundaries — `v0.8.0`
+# Native Scientific Method Boundaries — `v0.9.0`
 
-This document records the exact verified scope, approximations, defaults, and known limitations of the native pure Rust (+ optional multi-architecture CUDA) CalChem engine in `v0.8.0`.
+This document records the exact verified scope, approximations, defaults, and known limitations of the native pure Rust (+ single-binary dynamic CUDA) CalChem engine in `v0.9.0`.
+
+> For full five-engine cross-comparison tables (`GMTKN55`, `S66/S22`, `QUESTDB`, and same-host 8T timings against `PySCF 2.15.1`, `ORCA 6.1.1`, `Gaussian 16`, and `REST 2026.1.1`), see [`docs/INTERNATIONAL_BENCHMARKS_V090.md`](INTERNATIONAL_BENCHMARKS_V090.md).
 
 ---
 
 ## 1. Architecture & Packaging
 
-- CalChem is a 14-crate pure Rust workspace (`calchem-cli` native executable, all 14 crates + root `Cargo.toml` + `Cargo.lock` + `npm/package.json` + `pypi/pyproject.toml` + `CITATION.cff` aligned at `0.8.0`) with optional multi-architecture CUDA acceleration (`calchem-cuda`: `sm_80;sm_86;sm_89;sm_90;sm_120` + PTX fallback) and a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.8.0` in `npm/`).
-- Standard **MolSSI `QCSchema` JSON CLI mode** (`--qcschema <input.json>`): accepts `qcschema_input` v1 (`energy | gradient | hessian`) and emits `qcschema_output` v1 with `provenance.creator = "CalChem"`, paired with zero-dependency Python bridges in `tools/calchem-ase/` (ASE `CalChemCalculator`) and `tools/gmx_to_qmmm.py` (GROMACS `.gro`/`.top`/`.itp` neutral-group QM/MM splitter with Link-Atom annotations for `--point-charges`).
-- CalChem ships strictly as a native binary (`calchem_cli`) with no compiled Python extension bindings.
-- Frozen `v0.8.0` Windows Release binary: `target/release/calchem_cli.exe` (`57,331,712` bytes, SHA256 `D89FCA9713C15C038C7FFE9E12342EE6C9553B94A86F132A19B1B1836C4D5A2A`, `NewerThanExeCount = 0`).
+- CalChem is a 14-crate pure Rust workspace (`calchem-cli` native executable, all 14 crates + root `Cargo.toml` + `Cargo.lock` + `npm/package.json` + `pypi/pyproject.toml` + `pypi/calchem_qc/__init__.py` + `CITATION.cff` aligned at `0.9.0`) with **single-binary dynamic CUDA loading** (`sm_80;sm_86;sm_89;sm_90;sm_120` + PTX fallback; **zero** hard `libcudart`/`libcublas`/`libcusolver` runtime imports on Windows and Linux) and zero-dependency CLI wrappers (`@yangdw2024/calchem@0.9.0` in `npm/`, `calchem-qc==0.9.0` in `pypi/`).
+- Standard **MolSSI `QCSchema` JSON CLI mode** (`--qcschema <input.json>`): accepts `qcschema_input` v1 (`energy | gradient | hessian`) and emits `qcschema_output` v1 with `provenance.creator = "CalChem"`, paired with zero-dependency Python bridges in `tools/calchem-ase/` (ASE `CalChemCalculator`) and `tools/gmx_to_qmmm.py`.
+- Frozen `v0.9.0` Windows Release binary: `target/release/calchem_cli.exe` (`33,624,064` bytes, SHA256 `145727702A4387C54B39BAB21203F582D2288A6434981873FA9DAEB2F3ABD7EC`, `DUMPBIN_BAD_IMPORTS = 0`, `NewerThanExeCount = 0`). WSL2 Linux dynamic CUDA12 binary: `35 MB`, SHA256 `0e7b8297942ef664cfe65d4403181fdf06047c32a91c89c8c8c759a3dd4e2cc4`, zero hard CUDA `.so` deps (`ldd`), `gk=20, fb=0`.
+
+### `v0.9.0` New Verified Capabilities & Honest Boundaries (`M1`–`M5`)
+
+- **Dynamic CUDA 3-Tier Adaptive Loading (`M1`)**: Automatically selects CUDA driver + kernels (`CALCHEM_REQUIRE_CUDA=1` enforces `fb=0`), driver-only `nvcuda.dll`/`libcuda.so.1` without Toolkit DLLs, or graceful CPU fallback when no GPU is visible.
+- **External Basis Sets, `g`-Shell (`L=4`), & `RI-CCSD(T)` (`M2`)**: Supports `--basis-file` / `--aux-basis-file` (`.gbs` & MolSSI BSE `.json`), embedded `cc-pVDZ`/`cc-pVTZ`/`aug-cc-pVDZ` (`-rifit`), spherical `g`-shell integrals, and `--method ccsd|ccsd(t)|uccsd|uccsd(t)`.
+  - *Honest boundary*: Closed-shell `RCCSD(T)/cc-pVTZ --gpu` completes `CH3CN`/`Propyne`/`Allene` in `22–39 s` and `C4H4S` in `339 s` (`fb=0`, where ORCA/PySCF timed out at `360 s`); open-shell `UCCSD(T)/cc-pVTZ` remains substantially slower (`TS_H_N2O` timed out at `240 s` vs PySCF `117 s`). Analytic gradients/Hessians and solvation for `CCSD(T)` are cleanly rejected pre-SCF.
+- **Multireference `FCI` / `CASSCF` / `SA-CASSCF` / `SC-NEVPT2` (`M3`)**: Determinant-string `FCI`, state-specific & equal-weight `SA-CASSCF`, and multi-state `SC-NEVPT2` (`--method casscf|nevpt2`). Verified to `2.0e-7–4.0e-6 Eh` against ORCA `6.1.1` on `ethene (2,2)` and `water (6,5)`.
+  - *Honest boundary*: Implicit solvation (`--solv`) and analytic nuclear gradients are not yet supported for `CASSCF`/`SC-NEVPT2` and are rejected pre-SCF.
+- **`SFX2C-1e`, `EPR`, `CIF` Crystal Embedding & Conformers (`M4`)**:
+  - `--rel x2c` (`SFX2C-1e`): matches PySCF `2.15.1` `.sfx2c1e()` to **`1.88e-7 Eh`** on `CH3Br/def2-SVP`. Single-point and property tasks only; analytic `SFX2C-1e` nuclear gradients are cleanly rejected pre-SCF. All-electron iodine (`I`, `Z=53`) requires supplying an all-electron basis via `--basis-file` (`cc-pVDZ` omits `I`).
+  - `--task epr`: computes `g`-tensor (`gRMC`, `gGC`, `OZ-SOC`) and hyperfine `A` tensors. On `C4H4S+` `UB3LYP/def2-SVP`, `gRMC = -193.50 ppm` vs ORCA `-193.4 ppm` and `g_iso = 2.008899` vs `2.008525` (`107.2 s` GPU vs ORCA `30.1 s` — honest speed gap).
+  - `--task crystal-embed --cif <file.cif>` & `--task conformers`: verified end-to-end.
+- **Magnetic Response (`GIAO NMR`) & `RI-MP2` `DF-RHF` Gaps**: `Caffeine GIAO NMR` runs at `169.1 s` GPU (`gk=31, fb=0`) vs G16 `36.5 s` / ORCA `59.0 s` / PySCF `113.4 s` (2e GIAO integrals remain CPU-heavy). On `S66/S22` `cc-pVTZ`, `--direct` `RHF + RI-MP2` is slower than `PySCF`'s fused `DF-RHF + MP2`. Periodic boundary conditions (PBC solids) and two-component spin-orbit `X2C` are out of scope.
 
 ---
 

@@ -13,19 +13,21 @@
 [![Website](https://img.shields.io/badge/Website-Live_Portal-2563eb?style=flat-square&logo=githubpages&logoColor=white)](https://yangdw2024.github.io/CalChem/)
 [![Platform](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-475569?style=flat-square)](https://yangdw2024.github.io/CalChem/)
 
-[Method Boundaries](docs/NATIVE_METHOD_BOUNDARIES.md) | [Roadmap & Issues](docs/ROADMAP_AND_ISSUES.md) | [Changelog](CHANGELOG.md) | [ASE Bridge](tools/calchem-ase/README.md)
+[International Benchmarks (v0.9.0)](docs/INTERNATIONAL_BENCHMARKS_V090.md) | [Method Boundaries](docs/NATIVE_METHOD_BOUNDARIES.md) | [Roadmap & Issues](docs/ROADMAP_AND_ISSUES.md) | [Changelog](CHANGELOG.md) | [ASE Bridge](tools/calchem-ase/README.md)
 
 </div>
 
 ---
 
-Pure Rust (+ optional multi-architecture CUDA `sm_80/86/89/90/120` + PTX fallback) quantum chemistry CLI engine for molecular SCF, `RI-MP2`/`SCS-MP2`, double-hybrids, analytical gradients & Hessians, `DLC` optimization, `CI-NEB`/`NEB-TS`, `QM/MM`, `BO-AIMD`, spectra (`GIAO NMR`, `ECD/ORD`, `Raman`, `TVCF`), closed/open-shell TD-DFT, `RI-ADC(2)`/`TDDFT-ris`, `QCSchema` JSON interop, and Gaussian v3 `.fchk` export.
+Pure Rust (+ optional single-binary dynamic CUDA `sm_80/86/89/90/120` + PTX fallback, zero hard CUDA DLL/so imports) quantum chemistry CLI engine for molecular SCF, `r2SCAN-3c`, `RI-MP2`/`SCS-MP2`, double-hybrids, `RI-CCSD(T)` (`g`-shell `L=4`), `FCI`/`CASSCF`/`SA-CASSCF`/`SC-NEVPT2`, `SFX2C-1e` scalar relativity, analytical gradients & Hessians, `DLC` optimization, `CI-NEB`/`NEB-TS`, `CIF` crystal embedding / `QM/MM`, conformers, `BO-AIMD`, spectra (`GIAO NMR`, `EPR g/A`, `ECD/ORD`, `Raman`, `TVCF`), closed/open-shell TD-DFT, `RI-ADC(2)`/`TDDFT-ris`, `QCSchema` JSON interop, and Gaussian v3 `.fchk` export.
 
 ![CalChem Pure-Rust B3LYP/6-31G(d) H2O SCF Live Demo (78.5 ms)](docs/media/demo.gif)
 
-> **Current Release (`v0.8.0`)**: Native pure Rust (+ optional multi-architecture CUDA `sm_80/86/89/90/120` + PTX fallback) `calchem_cli` engine paired with a strict fail-fast zero-Python Node.js CLI wrapper (`@yangdw2024/calchem@0.8.0` in `npm/`).
-> - Frozen `v0.8.0` Windows Release binary (`target/release/calchem_cli.exe`, `57,331,712` bytes): SHA256 `D89FCA9713C15C038C7FFE9E12342EE6C9553B94A86F132A19B1B1836C4D5A2A` (`NewerThanExeCount = 0`).
-> - All 14 `crates/*/Cargo.toml` manifests, root `Cargo.toml`, `Cargo.lock`, `npm/package.json`, `pypi/pyproject.toml`, `CITATION.cff`, and `calchem_cli --version` are aligned at `0.8.0`.
+> **Current Release (`v0.9.0`)**: Single-binary dynamic CUDA (`DUMPBIN_BAD_IMPORTS = 0`, zero hard `libcudart`/`libcublas`/`libcusolver` deps) `calchem_cli` engine paired with `@yangdw2024/calchem@0.9.0` (`npm/`) and `calchem-qc==0.9.0` (`pypi/`).
+> - Frozen `v0.9.0` Windows Release binary (`target/release/calchem_cli.exe`, `33,624,064` bytes): SHA256 `145727702A4387C54B39BAB21203F582D2288A6434981873FA9DAEB2F3ABD7EC` (`DUMPBIN_BAD_IMPORTS = 0`, `NewerThanExeCount = 0`).
+> - WSL2 Ubuntu Linux single-binary dynamic CUDA12 (`35 MB`, SHA256 `0e7b8297942ef664cfe65d4403181fdf06047c32a91c89c8c8c759a3dd4e2cc4`): zero hard CUDA `.so` deps (`ldd`), `CALCHEM_REQUIRE_CUDA=1` live RTX 5060 Ti PTX JIT `gk=20, fb=0`.
+> - All 14 `crates/*/Cargo.toml` manifests, root `Cargo.toml`, `Cargo.lock`, `npm/package.json`, `pypi/pyproject.toml`, `pypi/calchem_qc/__init__.py`, `CITATION.cff`, and `calchem_cli --version` are aligned at `0.9.0`.
+> - Benchmarked across **five engines** (`CalChem v0.9.0 CPU/GPU`, `PySCF 2.15.1`, `ORCA 6.1.1`, `Gaussian 16`, `REST 2026.1.1`) on `GMTKN55`, `S66/S22`, and `QUESTDB`: see [docs/INTERNATIONAL_BENCHMARKS_V090.md](docs/INTERNATIONAL_BENCHMARKS_V090.md).
 
 ---
 

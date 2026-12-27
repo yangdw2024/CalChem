@@ -55,7 +55,7 @@
 ## 4. 落盘取证、版本一致性与发布边界
 
 1. **无落盘证据 = 未完成**：
-   - 所有数值结论必须给出仓库或 `D:\` 盘上的真实输出文件路径（JSON + 日志）及运行命令；单任务验收优先使用 [scripts/verify_calchem_job.py](file:///E:/YDW/Trae_Gaussian/scripts/verify_calchem_job.py) 校对几何与二进制 SHA256。
+   - 所有数值结论必须给出主项目内（如 `scratch/` 下）的真实输出文件路径（JSON + 日志）及运行命令；单任务验收优先使用 [scripts/verify_calchem_job.py](file:///E:/YDW/Trae_Gaussian/scripts/verify_calchem_job.py) 校对几何与二进制 SHA256。
 2. **二进制一致性与零漂移**：
    - 修改 Rust/CUDA 代码后，宣称 CLI 已修复前必须重新编译 Release 二进制并确认 SHA256 更新，严禁拿旧二进制的运行记录充数。
    - 验收与发布前必须核对所有源码文件修改时间不晚于 Release 二进制（`NewerThanExeCount == 0`），同一批终验与交付记录必须绑定同一份二进制 SHA256；终验通过后至发布封板前冻结 `crates/`，期间不得再改动源码。
@@ -73,8 +73,8 @@
    - 本机活跃计算总线程数**严格不超过 8 线程**（例如单任务 `RAYON_NUM_THREADS=8` 或 Pueue 并发度 2 × 4 线程），每次运行前必须显式设置 `RAYON_NUM_THREADS` 和 `OMP_NUM_THREADS`。
    - **构建与重计算严格串行**：严禁多个 Agent 或终端并发运行 `cargo build` / `cargo test`（防止 `build_target` 锁冲突），严禁在跑性能耗时或显存采样基准时并发占用 GPU 或大量 CPU 线程；多 Agent 并发仅限于只读代码审查与审计。
    - **Windows 构建并发上限与单里程碑短会话纪律**：本机运行 `cargo test` / `cargo clippy` 必须显式限定 `--jobs 2`（防止 MSVC + CUDA 并发编译耗尽 Windows 页面文件 `os error 1455`），日常 debug 编译建议限定 `CALCHEM_CUDA_ARCHS="sm_120"`（多架构 fatbin 仅在最终 Release 冻结构建开启）；大版本推进严格按 **“一个 Milestone 一个新短会话”**（或里程碑间执行 `/compact`）隔离上下文，禁止把多个大里程碑串联在单个超长会话中整夜无人值守批跑。
-2. **数据盘与源码盘分离**：
-   - **所有活跃计算、benchmark 输出、scratch 临时文件、checkpoint 一律放到 `D:\`**（如 `D:\YDW\Calc\qc_benchmark_runs\`），严禁把大量运行产物写到 `E:\` 源码盘。
+2. **目录收拢主项目内（严禁跨盘散建或与主项目同级建目录）**：
+   - **所有活跃计算、benchmark 输出、scratch 临时文件、checkpoint 与本地归档一律统一放在主项目目录内已被 `.gitignore` 忽略的 `scratch/` 或 `_archive/` 子目录下**（如 `scratch/runs/<milestone>/`、`_archive/`），严禁在 `D:\`、`E:\` 到处新建跨盘目录，也严禁在主项目同级父目录（`E:\YDW\` 或 `D:\YDW\`）创建平级衍生文件夹，同时严禁直接散落在仓库根目录污染 Git 工作树。
 3. **发布凭据与安全隔离**：
    - 所有发布 Token / 密钥必须保存在仓库之外的本机私有文件中（严禁写入仓库内任何文件或提交到 Git，严禁常驻写入 `~/.npmrc`）。
    - 执行 npm 发布时，仅通过临时 `--userconfig` 文件注入认证并在 `finally` 块中立即销毁该临时文件，同时清理 `~/.npmrc` 中残留的 `_authToken`；发布后必须校验默认 `npm whoami` 以非 0 退出。

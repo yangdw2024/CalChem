@@ -1,8 +1,33 @@
-# CalChem Public Reproducible Reference Suite (`v0.4.0`)
+# CalChem Public Reproducible Reference Suite (`v0.9.0`)
+
+For the full **five-engine international standard benchmark report** (`GMTKN55` 10 reactions, `S66/S22` 8 dimers, `QUESTDB` 6 molecules, and same-host 8T cross-comparison against `PySCF 2.15.1`, `ORCA 6.1.1`, `Gaussian 16`, and `REST 2026.1.1`), see:
+
+- **[`docs/INTERNATIONAL_BENCHMARKS_V090.md`](../../docs/INTERNATIONAL_BENCHMARKS_V090.md)**
+- **[`benchmarks/international_suite/`](../international_suite/README.md)** (`suite_manifest.json` + `run_international_suite.py`)
+
+---
+
+## `v0.9.0` Verified Snapshot (Ryzen 7 9700X 8T + RTX 5060 Ti 8 GiB, benchmark SHA256 `445FCFF7...3A55`; frozen `#include <cstring>` release SHA256 `14572770...D7EC`)
+
+| Benchmark Subset | Key Result vs Reference Engines (8T vs 8T) |
+|---|---|
+| `GMTKN55` `B3LYP-D3BJ/def2-TZVP` (closed-shell, `n=6`) | **`MAE = 0.0011 kcal/mol`** vs PySCF `2.15.1` (`0.0014` vs G16) |
+| `GMTKN55` `RI-MP2/cc-pVTZ` (`g`-shell, `--gpu`, `n=10`) | **`MAE = 0.0015 kcal/mol`** vs ORCA `6.1.1` (`0.0157` vs PySCF) |
+| `GMTKN55` `RI-CCSD(T)/cc-pVTZ` (`g`-shell, `--gpu`, `fb=0`) | **`MAE = 0.0111 kcal/mol`** vs PySCF (`n=8`), **`0.0066`** vs ORCA (`n=3`) |
+| `S66/S22` `r2SCAN-3c` (`n=8`, vs CBS, BSSE-uncorrected) | **`MAE = 0.1991 kcal/mol`** (ORCA `0.2018`, cross-MAE **`0.0068`**) |
+| `S66/S22` `RI-MP2` / `SCS-MP2/cc-pVTZ` (`--gpu`, `fb=0`) | **`MAE = 0.0002 / 0.0003 kcal/mol`** vs ORCA `6.1.1` |
+| `QUESTDB` `TD-B3LYP/def2-TZVP` (6 mols, `S1/T1`, `fb=0`) | **`<= 0.001 eV` vs G16** on all 6 `S1`; faster than both ORCA & G16 |
+| `QUESTDB` `SA2-CASSCF + SC-NEVPT2/def2-SVP` (`fb=0`) | `ethene`: **`6.5e-7 / 2.0e-7 Eh`** vs ORCA; `water (6,5)`: **`1.30s` vs `31.99s`** |
+| `Caffeine` (24 at) `B3LYP-D3BJ/6-31G(d,p)` Grad | CPU **`15.89 s`**, GPU **`6.55 s` (`fb=0`)** vs G16 `30.43 s`, ORCA `45.63 s`, PySCF `85.16 s` |
+| `Caffeine` / `1_DNTT` `B3LYP/def2-SVP` vs `REST 2026.1.1` | CPU **`15.96 / 43.21 s`**, GPU **`3.08 / 6.23 s`** vs REST `39.52 / 128.15 s` |
+| `CH3Br` `SFX2C-1e` `RHF/def2-SVP` | **`1.88e-7 Eh` vs PySCF `2.15.1`** (`1.22s` vs `2.29s` vs ORCA `19.18s`) |
+| `Caffeine` `GIAO NMR` / `C4H4S+` `EPR` (Honest Gaps) | NMR `169.08s` (G16 `36.46s`); EPR `107.18s` (ORCA `30.14s`, `gRMC -193.50 vs -193.4 ppm`) |
+
+---
+
+## Historical `v0.4.0` Reference Suite Table (Preserved for Traceability)
 
 All benchmark runs follow strict equal-condition reporting (same geometry SHA256, explicit `6D/10F` vs `5D/7F` basis convention, `conv_e=1e-10`, `conv_d=1e-8`, separated Pure CPU 8T vs `GPU + 8T CPU` with `gpu_fallback_invocations == 0`).
-
-## Verified Results (`v0.4.0`, SSF + Pruned `(99,590)` UltraFine, Multi-Arch CUDA Fatbin, `5D/7F`, Analytic PCM/SMD Grad, DLC)
 
 | Molecule (Atoms) | Method / Basis | Grid | Reference (G16 8T) | CalChem (`v0.4.0`) | ΔE (kcal/mol) | max\|Δg\| (Eh/Bohr) | max\|Δω\| (eV) | Wall Time (Mode) | Status |
 |---|---|---|---|---|---|---|---|---|---|
@@ -18,21 +43,15 @@ All benchmark runs follow strict equal-condition reporting (same geometry SHA256
 | IC2F (`22`) | `wB97X-D / 6-31G(d,p)` `RI-J(Auto)` SP | `Fine` | `-881.83326691` (`55.9 s` CPU 8T) | `-881.83332524` | `-0.0366` | N/A | N/A | `61.50 s` (GPU, `fb=0`) | **PASS** |
 | Caffeine (`24`) | `PBE-D3BJ / 6-31G(d,p)` `RI-J(Auto)` SP | `Fine` (SSF) | `-679.63198313` | `-679.63227668` | **`-0.1842`** | N/A | N/A | `6.95 s` (GPU, `fb=0`) | **KNOWN OUTLIER (`>0.1`, use `--direct`)** |
 
-## New `v0.4.0` Feature Verifications
-
-- **DLC Geometry Optimization (`calchem-opt`)**: Distorted 9-atom ethanol (`RHF/STO-3G`) converges in **`13` DLC steps** vs `60` Cartesian steps (**4.6× fewer steps**, identical energy to `1.1e-7 Eh`).
-- **Analytic PCM/SMD Nuclear Gradients (`calchem-solv`, `calchem-opt`, `calchem-cli`)**:
-  - Fixed-density analytic vs central FD (`CH3OH`, `h=1e-5` Bohr): `C-PCM` `8.92e-12`, `COSMO` `7.67e-12`, `IEF-PCM` `5.86e-12`, `SMD Water` `2.79e-11`, `SMD DMSO` `3.64e-11 Eh/Bohr`.
-  - Full relaxed SCRF analytic vs reconverged FD (`H2O`, `h=1e-4` Bohr): `IEF-PCM/Water` `1.43e-9`, `SMD/Water` `9.36e-9`, `SMD/DMSO` `1.60e-9 Eh/Bohr`.
-  - CLI `H2O RHF/STO-3G --solv smd --solvent water --task opt`: converged in `4` DLC steps (`max_g = 6.41e-7 Eh/Bohr`).
-- **Open-Shell SCF Stability (`calchem-scf`)**: Triplet `O2 UHF/STO-3G` lowest `(A + B)` eigenvalue = **`-0.0326779 Eh`**, matching Gaussian 16 `uhf/sto-3g stable` (`-0.0326779 Eh`) to all 7 digits.
-
 ## How to Reproduce
 
 ```bash
 # Build native release CLI (CPU or multi-arch CUDA fatbin if nvcc is in PATH)
-cargo build --release -p calchem-cli --jobs 4
+cargo build --release -p calchem-cli --jobs 2
 
 # Run portable reference suite (set CALCHEM_BIN if not in PATH)
-python benchmarks/reference_suite/run_reference_suite.py --threads 4 --out-dir ./bench_out
+python benchmarks/reference_suite/run_reference_suite.py --threads 8 --out-dir ./bench_out
+
+# Run 5-engine international benchmark suite
+python benchmarks/international_suite/run_international_suite.py --suite all --threads 8 --out-dir ./intl_out
 ```

@@ -1,0 +1,693 @@
+{
+  "schema": "calchem.international_suite.v1",
+  "version": "0.9.0",
+  "default_threads": 8,
+  "gmtkn55": {
+    "species": {
+      "H": {
+        "xyz": "geometries/gmtkn55/H.xyz",
+        "charge": 0,
+        "mult": 2,
+        "n_atoms": 1,
+        "sha256": "74f769bc5cb6f70274c7ddcf6c78b5c940972a05175afcfcfaa370fc82879334"
+      },
+      "Cl": {
+        "xyz": "geometries/gmtkn55/Cl.xyz",
+        "charge": 0,
+        "mult": 2,
+        "n_atoms": 1,
+        "sha256": "1c50595c65d8a3b2ee9fe0bbe4d553349109519c16c4363ee2f9b2ea4722c8df"
+      },
+      "H2": {
+        "xyz": "geometries/gmtkn55/H2.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 2,
+        "sha256": "f90f8f918ce6cf5b9f1a82bf7518096d0a37378e05855e27e3646fd0089bec73"
+      },
+      "F2": {
+        "xyz": "geometries/gmtkn55/F2.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 2,
+        "sha256": "4b2b4e84b25746a2bdc23fbec6b6b1c02d5acc159db4d127b9e220992719f9eb"
+      },
+      "HF": {
+        "xyz": "geometries/gmtkn55/HF.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 2,
+        "sha256": "a3de57cbd28385d3043e63c35b628379fc3e70d45006b359ab11d9307a2b619a"
+      },
+      "HCl": {
+        "xyz": "geometries/gmtkn55/HCl.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 2,
+        "sha256": "6f2f425aad3951e968a3ff507cb62371fb8cd64f2d377f1880abfc5c7f1ff6b0"
+      },
+      "CO": {
+        "xyz": "geometries/gmtkn55/CO.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 2,
+        "sha256": "765fb5c34f8984767af9eccef8b91b691a0bf068b32ae29073f73fbab256efee"
+      },
+      "N2": {
+        "xyz": "geometries/gmtkn55/N2.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 2,
+        "sha256": "4f684963c06270651b00ed5e688f18c45defe034ebba3a202245b34efb0c0b67"
+      },
+      "O2": {
+        "xyz": "geometries/gmtkn55/O2.xyz",
+        "charge": 0,
+        "mult": 3,
+        "n_atoms": 2,
+        "sha256": "3a705de50cd6ca6a35a45e3c60fc748b12748de09a197a5e6554b1ba9449b23f"
+      },
+      "OH": {
+        "xyz": "geometries/gmtkn55/OH.xyz",
+        "charge": 0,
+        "mult": 2,
+        "n_atoms": 2,
+        "sha256": "eadb02cf8f8b8f18e52304dc34b20ec338c8597737d10973a5dd8eedcafa48c0"
+      },
+      "H2O": {
+        "xyz": "geometries/gmtkn55/H2O.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 3,
+        "sha256": "6ae93a0b856df0242cd512d75029639ebf14ede83d28b028d44bc8674955ca20"
+      },
+      "CO2": {
+        "xyz": "geometries/gmtkn55/CO2.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 3,
+        "sha256": "f6861216c1c889ef2d330a5d8ea3918881fc1bca29bf8ccc5c74ade369647152"
+      },
+      "N2O": {
+        "xyz": "geometries/gmtkn55/N2O.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 3,
+        "sha256": "89a1f3d360a65433000ae7bda95dc6d3da5dbb53cef997416449fb48fc104dd8"
+      },
+      "NH3": {
+        "xyz": "geometries/gmtkn55/NH3.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 4,
+        "sha256": "901bd89e297974ab02f2b521a82169042ac53ce7fea1019f6117ef57331c9bbb"
+      },
+      "CH3": {
+        "xyz": "geometries/gmtkn55/CH3.xyz",
+        "charge": 0,
+        "mult": 2,
+        "n_atoms": 4,
+        "sha256": "8c0e0ee3d18e2cb62c249b1fb31ecaed4b5124d5d13e7ebb24e42f4af759061f"
+      },
+      "CH4": {
+        "xyz": "geometries/gmtkn55/CH4.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 5,
+        "sha256": "b00a5769d73e86c0d6c1e03add1f1d58df8ec4918ed1bc962e7c7fac3f5c245b"
+      },
+      "HCN": {
+        "xyz": "geometries/gmtkn55/HCN.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 3,
+        "sha256": "17f5d4528d6ef222c9450bb58ff670f32f2d2e8b77f1863d95b2a0967a89a715"
+      },
+      "HNC": {
+        "xyz": "geometries/gmtkn55/HNC.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 3,
+        "sha256": "13b63d9118be504db43db17f178743d44a0029a02fe68dc9d2e0679437659fbc"
+      },
+      "CH3CN": {
+        "xyz": "geometries/gmtkn55/CH3CN.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 6,
+        "sha256": "efde0d6d1d66bd0f8f1e1d934f85749b8d7d38f228b1d28fbfad255734fd6c28"
+      },
+      "CH3NC": {
+        "xyz": "geometries/gmtkn55/CH3NC.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 6,
+        "sha256": "6fd07ce3c446cd75fb7bbcea388a9811c6ad7c8ebf8a50202c551601fb633fa9"
+      },
+      "Propyne": {
+        "xyz": "geometries/gmtkn55/Propyne.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 7,
+        "sha256": "126e0ecbd70d1c21b291357afa8dd92f903ca798c8627bc9d69a537a42bbddf0"
+      },
+      "Allene": {
+        "xyz": "geometries/gmtkn55/Allene.xyz",
+        "charge": 0,
+        "mult": 1,
+        "n_atoms": 7,
+        "sha256": "2b238d0ce67e5218bbcaf71be9a68984240bb41c62c638a2dc50011cfb271296"
+      },
+      "TS_H_N2O": {
+        "xyz": "geometries/gmtkn55/TS_H_N2O.xyz",
+        "charge": 0,
+        "mult": 2,
+        "n_atoms": 4,
+        "sha256": "a9cc9b924b513e622bd08509a7e238ecc2b3c863ad13c384143ff179d874767a"
+      },
+      "TS_H_HCl": {
+        "xyz": "geometries/gmtkn55/TS_H_HCl.xyz",
+        "charge": 0,
+        "mult": 2,
+        "n_atoms": 3,
+        "sha256": "4812915d75909008af2ee9e21915736f2b9d8a2504195bc84eb4650ba5f3e7af"
+      },
+      "TS_OH_CH4": {
+        "xyz": "geometries/gmtkn55/TS_OH_CH4.xyz",
+        "charge": 0,
+        "mult": 2,
+        "n_atoms": 7,
+        "sha256": "137ae3c1c66ebf9b1d39a26bae8c19813055144196f651ea751644b5823eef42"
+      }
+    },
+    "reactions": [
+      {
+        "id": "G2RC-1",
+        "subset": "G2RC/W4-11",
+        "label": "H2 + F2 -> 2 HF",
+        "stoich": {
+          "HF": 2,
+          "H2": -1,
+          "F2": -1
+        },
+        "closed_shell": true,
+        "ccsd_t": true,
+        "ref_lit_kcal": -132.5,
+        "ref_note": "electronic (W4-11 est.)"
+      },
+      {
+        "id": "G2RC-2",
+        "subset": "G2RC/W4-11",
+        "label": "CO + H2O -> CO2 + H2",
+        "stoich": {
+          "CO2": 1,
+          "H2": 1,
+          "CO": -1,
+          "H2O": -1
+        },
+        "closed_shell": true,
+        "ccsd_t": true,
+        "ref_lit_kcal": -6.5,
+        "ref_note": "electronic (W4-11 est.)"
+      },
+      {
+        "id": "G2RC-3",
+        "subset": "G2RC/W4-11",
+        "label": "CH4 + 2 O2 -> CO2 + 2 H2O",
+        "stoich": {
+          "CO2": 1,
+          "H2O": 2,
+          "CH4": -1,
+          "O2": -2
+        },
+        "closed_shell": false,
+        "ccsd_t": true,
+        "ref_lit_kcal": -194.0,
+        "ref_note": "electronic (triplet O2)"
+      },
+      {
+        "id": "G2RC-4",
+        "subset": "G2RC/W4-11",
+        "label": "N2 + 3 H2 -> 2 NH3",
+        "stoich": {
+          "NH3": 2,
+          "N2": -1,
+          "H2": -3
+        },
+        "closed_shell": true,
+        "ccsd_t": true,
+        "ref_lit_kcal": -39.0,
+        "ref_note": "electronic (W4-11 est.)"
+      },
+      {
+        "id": "BH76-1",
+        "subset": "BH76",
+        "label": "H + N2O -> TS_H_N2O (fwd barrier)",
+        "stoich": {
+          "TS_H_N2O": 1,
+          "H": -1,
+          "N2O": -1
+        },
+        "closed_shell": false,
+        "ccsd_t": true,
+        "ref_lit_kcal": 18.1,
+        "ref_note": "BH76/NHTBH38 V_f (classical)"
+      },
+      {
+        "id": "BH76-2",
+        "subset": "BH76",
+        "label": "H + HCl -> TS_H_HCl (fwd barrier)",
+        "stoich": {
+          "TS_H_HCl": 1,
+          "H": -1,
+          "HCl": -1
+        },
+        "closed_shell": false,
+        "ccsd_t": true,
+        "ref_lit_kcal": 5.5,
+        "ref_note": "BH76/HTBH38 V_f (classical)"
+      },
+      {
+        "id": "BH76-3",
+        "subset": "BH76",
+        "label": "OH + CH4 -> TS_OH_CH4 (fwd barrier)",
+        "stoich": {
+          "TS_OH_CH4": 1,
+          "OH": -1,
+          "CH4": -1
+        },
+        "closed_shell": false,
+        "ccsd_t": false,
+        "ref_lit_kcal": 6.7,
+        "ref_note": "BH76/HTBH38 V_f (classical)"
+      },
+      {
+        "id": "ISO34-1",
+        "subset": "ISO34/BH76",
+        "label": "HCN -> HNC",
+        "stoich": {
+          "HNC": 1,
+          "HCN": -1
+        },
+        "closed_shell": true,
+        "ccsd_t": true,
+        "ref_lit_kcal": 15.1,
+        "ref_note": "BH76/W4-11 (48.1 - 33.0)"
+      },
+      {
+        "id": "ISO34-2",
+        "subset": "ISO34",
+        "label": "CH3CN -> CH3NC",
+        "stoich": {
+          "CH3NC": 1,
+          "CH3CN": -1
+        },
+        "closed_shell": true,
+        "ccsd_t": true,
+        "ref_lit_kcal": 23.8,
+        "ref_note": "electronic (CCSD(T)/CBS est.)"
+      },
+      {
+        "id": "ISO34-3",
+        "subset": "ISO34",
+        "label": "Propyne -> Allene",
+        "stoich": {
+          "Allene": 1,
+          "Propyne": -1
+        },
+        "closed_shell": true,
+        "ccsd_t": true,
+        "ref_lit_kcal": 1.6,
+        "ref_note": "electronic (ISO34/W1-F12 est.)"
+      }
+    ],
+    "methods": [
+      "b3lyp_d3bj_def2tzvp",
+      "r2scan_3c",
+      "ri_mp2_ccpvtz",
+      "ri_ccsd_t_ccpvtz"
+    ]
+  },
+  "s66": {
+    "complexes": [
+      {
+        "id": "S66-1",
+        "slug": "water_dimer",
+        "category": "HB",
+        "label": "Water dimer (S66-1)",
+        "ref_e_int_kcal_mol": -4.918,
+        "ref_source": "Psi4 S66.py (Rezac et al. JCTC 2011)",
+        "dimer_xyz": "geometries/s66/water_dimer_dimer.xyz",
+        "monoA_xyz": "geometries/s66/water_dimer_monoA.xyz",
+        "monoB_xyz": "geometries/s66/water_dimer_monoB.xyz",
+        "dimer_sha256": "5b02c1dc1f1b7452818420bb05f2565a9fb7065fd2929a7d479be5f40cb555eb",
+        "monoA_sha256": "970600d9dbd4ee59abe6c42a90fcdbcb0b4aa863bce908dbab721aeb827a9a6c",
+        "monoB_sha256": "1f00656a4748d4022042aebcb140385b4b3f3b15d27f330b12f9c00b0ac4de3d",
+        "n_atoms": 6,
+        "n_atoms_A": 3,
+        "n_atoms_B": 3
+      },
+      {
+        "id": "S66-5",
+        "slug": "methanol_dimer",
+        "category": "HB",
+        "label": "Methanol dimer (S66-5)",
+        "ref_e_int_kcal_mol": -5.757,
+        "ref_source": "Psi4 S66.py (Rezac et al. JCTC 2011)",
+        "dimer_xyz": "geometries/s66/methanol_dimer_dimer.xyz",
+        "monoA_xyz": "geometries/s66/methanol_dimer_monoA.xyz",
+        "monoB_xyz": "geometries/s66/methanol_dimer_monoB.xyz",
+        "dimer_sha256": "611e34708915a65f2e040d61f1c0f7ba0ae17f939283873b4412eee61b334782",
+        "monoA_sha256": "79037a047fd5b8902c99b2894e84b547a23bee9c98d4f9606bdaf58d9dd34a7c",
+        "monoB_sha256": "ce8218f1c29c2a427e51c5df1333c3e76288386f5e47a9bbf2730c2b44c45bd6",
+        "n_atoms": 12,
+        "n_atoms_A": 6,
+        "n_atoms_B": 6
+      },
+      {
+        "id": "S22-4",
+        "slug": "formamide_dimer",
+        "category": "HB",
+        "label": "Formamide dimer (S22-4)",
+        "ref_e_int_kcal_mol": -16.062,
+        "ref_source": "Psi4 S22.py (S22B, Marshall et al. JCP 2011)",
+        "dimer_xyz": "geometries/s66/formamide_dimer_dimer.xyz",
+        "monoA_xyz": "geometries/s66/formamide_dimer_monoA.xyz",
+        "monoB_xyz": "geometries/s66/formamide_dimer_monoB.xyz",
+        "dimer_sha256": "897535aa7c7bfef2056912b140adc4afa9ddbf849026f5ad28ad1de7c3163851",
+        "monoA_sha256": "7db432121d41a974cb06226af13189cf8152bbd6e738806bafb907e22469c637",
+        "monoB_sha256": "26288dfbfccffd66199034169c70359a233126ecc018958406a547bad9ffee8d",
+        "n_atoms": 12,
+        "n_atoms_A": 6,
+        "n_atoms_B": 6
+      },
+      {
+        "id": "S22-8",
+        "slug": "methane_dimer",
+        "category": "Dispersion",
+        "label": "Methane dimer (S22-8)",
+        "ref_e_int_kcal_mol": -0.527,
+        "ref_source": "Psi4 S22.py (S22B, Marshall et al. JCP 2011)",
+        "dimer_xyz": "geometries/s66/methane_dimer_dimer.xyz",
+        "monoA_xyz": "geometries/s66/methane_dimer_monoA.xyz",
+        "monoB_xyz": "geometries/s66/methane_dimer_monoB.xyz",
+        "dimer_sha256": "2eb68ce3e936deb74f1114638fefb9fc334765dac80edd7dd3dbf86eca3fc12f",
+        "monoA_sha256": "8748c8ba67839cb635bbadd81071e8ddaf5772ac7ef8cd7c5692af455ef41157",
+        "monoB_sha256": "b06aad156c4bf41b4e52a00b25ebe7b08c733fb097b0489b75a028a2e96389c5",
+        "n_atoms": 10,
+        "n_atoms_A": 5,
+        "n_atoms_B": 5
+      },
+      {
+        "id": "S22-9",
+        "slug": "ethene_dimer",
+        "category": "Dispersion",
+        "label": "Ethene dimer (S22-9)",
+        "ref_e_int_kcal_mol": -1.472,
+        "ref_source": "Psi4 S22.py (S22B, Marshall et al. JCP 2011)",
+        "dimer_xyz": "geometries/s66/ethene_dimer_dimer.xyz",
+        "monoA_xyz": "geometries/s66/ethene_dimer_monoA.xyz",
+        "monoB_xyz": "geometries/s66/ethene_dimer_monoB.xyz",
+        "dimer_sha256": "0a43f12ea321d87aca052af81a08f3eaa654b4cfc0a381f87be60f75aabd2bd5",
+        "monoA_sha256": "d2bc39619921f61457ff5096cae47177a530e865f025ca83b8862c6b22ed9775",
+        "monoB_sha256": "40479c443ee6d3bf01b15e3a5b1639fa0712fe264508d4ca4f764de0a177e127",
+        "n_atoms": 12,
+        "n_atoms_A": 6,
+        "n_atoms_B": 6
+      },
+      {
+        "id": "S66-24",
+        "slug": "benzene_dimer_pd",
+        "category": "Pi-Pi",
+        "label": "Benzene dimer PD (S66-24)",
+        "ref_e_int_kcal_mol": -2.822,
+        "ref_source": "Psi4 S66.py (Rezac et al. JCTC 2011)",
+        "dimer_xyz": "geometries/s66/benzene_dimer_pd_dimer.xyz",
+        "monoA_xyz": "geometries/s66/benzene_dimer_pd_monoA.xyz",
+        "monoB_xyz": "geometries/s66/benzene_dimer_pd_monoB.xyz",
+        "dimer_sha256": "adda1064e0cf1cf6c51e839f3ee54071dbaf7557c4f2bfb8887b7990024cd4c9",
+        "monoA_sha256": "222df159721f26bf0c75368ce423c2abb70b208f3d1db6051677ec7d123756ad",
+        "monoB_sha256": "e34f6ebb34dc3653b17fb7df58c1963a5a1327bb5c4b2c91ee8ef6d37d95fcb8",
+        "n_atoms": 24,
+        "n_atoms_A": 12,
+        "n_atoms_B": 12
+      },
+      {
+        "id": "S66-25",
+        "slug": "pyridine_dimer",
+        "category": "Pi-Pi",
+        "label": "Pyridine dimer PD (S66-25)",
+        "ref_e_int_kcal_mol": -3.895,
+        "ref_source": "Psi4 S66.py (Rezac et al. JCTC 2011)",
+        "dimer_xyz": "geometries/s66/pyridine_dimer_dimer.xyz",
+        "monoA_xyz": "geometries/s66/pyridine_dimer_monoA.xyz",
+        "monoB_xyz": "geometries/s66/pyridine_dimer_monoB.xyz",
+        "dimer_sha256": "2b7d7aa538f4d7320f93ce62d866211b317c3603603d9fa6918f1d05cae66eab",
+        "monoA_sha256": "09eda6dd9ba47f7fab2e3576cb99ba31d4e1b73ca8cc31e3d91ebe73b38cf245",
+        "monoB_sha256": "b62ee183dcb1546ff87d03043fa2a45cc793a5fdbc272bedb3bc836ef9cb8343",
+        "n_atoms": 22,
+        "n_atoms_A": 11,
+        "n_atoms_B": 11
+      },
+      {
+        "id": "S66-54",
+        "slug": "benzene_water",
+        "category": "Mixed",
+        "label": "Benzene-Water OH-pi (S66-54)",
+        "ref_e_int_kcal_mol": -3.277,
+        "ref_source": "Psi4 S66.py (Rezac et al. JCTC 2011)",
+        "dimer_xyz": "geometries/s66/benzene_water_dimer.xyz",
+        "monoA_xyz": "geometries/s66/benzene_water_monoA.xyz",
+        "monoB_xyz": "geometries/s66/benzene_water_monoB.xyz",
+        "dimer_sha256": "fc5b52aa62a52d8a9ac1e47940508db5ff0f43c9d910a647ae2a1fdd1bfad451",
+        "monoA_sha256": "c9254b8bea719e2e4503e04581f2d82f3c57b7ad8419a97bd5df318459c1bb6d",
+        "monoB_sha256": "af38a0ed5042e1c70aa702f530aee4d9a02e951bcb39442679c15d5f4e0d4d3f",
+        "n_atoms": 15,
+        "n_atoms_A": 12,
+        "n_atoms_B": 3
+      }
+    ],
+    "methods": [
+      "b3lyp_d3bj_def2tzvp",
+      "r2scan_3c",
+      "ri_mp2_ccpvtz",
+      "scs_mp2_ccpvtz"
+    ],
+    "bsse_policy": "uncorrected E(AB) - E(A) - E(B) across all engines for exact apples-to-apples parity"
+  },
+  "questdb": {
+    "cases": [
+      {
+        "id": "water",
+        "xyz": "geometries/questdb/water.xyz",
+        "nstates_s": 3,
+        "nstates_t": 2,
+        "cas_e": 6,
+        "cas_o": 5,
+        "sa_states": 2,
+        "ref_states": [
+          {
+            "spin": "singlet",
+            "label": "1B1 (n->3s)",
+            "tbe_ev": 7.7
+          },
+          {
+            "spin": "triplet",
+            "label": "3B1 (n->3s)",
+            "tbe_ev": 7.33
+          }
+        ],
+        "n_atoms": 3,
+        "sha256": "1bb118f1202694f2baffc64bef1a358a9d5e7882f2b960205a925acf97a4cbce"
+      },
+      {
+        "id": "formaldehyde",
+        "xyz": "geometries/questdb/formaldehyde.xyz",
+        "nstates_s": 3,
+        "nstates_t": 2,
+        "cas_e": 4,
+        "cas_o": 4,
+        "sa_states": 2,
+        "ref_states": [
+          {
+            "spin": "singlet",
+            "label": "1A2 (n->pi*)",
+            "tbe_ev": 3.97
+          },
+          {
+            "spin": "triplet",
+            "label": "3A2 (n->pi*)",
+            "tbe_ev": 3.58
+          },
+          {
+            "spin": "triplet",
+            "label": "3A1 (pi->pi*)",
+            "tbe_ev": 6.07
+          }
+        ],
+        "n_atoms": 4,
+        "sha256": "f390e0d819216e3e0e59ea19984f81f8f90dc06446929b1403a155bede8cc14d"
+      },
+      {
+        "id": "ethene",
+        "xyz": "geometries/questdb/ethene.xyz",
+        "nstates_s": 3,
+        "nstates_t": 2,
+        "cas_e": 2,
+        "cas_o": 2,
+        "sa_states": 2,
+        "ref_states": [
+          {
+            "spin": "singlet",
+            "label": "1B1u (pi->pi*)",
+            "tbe_ev": 7.93
+          },
+          {
+            "spin": "triplet",
+            "label": "3B1u (pi->pi*)",
+            "tbe_ev": 4.54
+          }
+        ],
+        "n_atoms": 6,
+        "sha256": "058597c80d0a0abcb90f34182715f928c9705f12ffea8ae4eaa089b1e7f2a20d"
+      },
+      {
+        "id": "acrolein",
+        "xyz": "geometries/questdb/acrolein.xyz",
+        "nstates_s": 3,
+        "nstates_t": 2,
+        "cas_e": 6,
+        "cas_o": 5,
+        "sa_states": 2,
+        "ref_states": [
+          {
+            "spin": "singlet",
+            "label": "1A'' (n->pi*)",
+            "tbe_ev": 3.78
+          },
+          {
+            "spin": "singlet",
+            "label": "1A' (pi->pi*)",
+            "tbe_ev": 6.69
+          },
+          {
+            "spin": "triplet",
+            "label": "3A'' (n->pi*)",
+            "tbe_ev": 3.51
+          }
+        ],
+        "n_atoms": 8,
+        "sha256": "760a54bfcfd409bbc810aaf0647a5e2726f5bcd682f0a258e5ed9753e33fc1f2"
+      },
+      {
+        "id": "pyrrole",
+        "xyz": "geometries/questdb/pyrrole.xyz",
+        "nstates_s": 3,
+        "nstates_t": 2,
+        "cas_e": 6,
+        "cas_o": 5,
+        "sa_states": 2,
+        "ref_states": [
+          {
+            "spin": "singlet",
+            "label": "1A2 (pi->3s/Ry)",
+            "tbe_ev": 5.24
+          },
+          {
+            "spin": "singlet",
+            "label": "1B2 (pi->pi*)",
+            "tbe_ev": 6.26
+          },
+          {
+            "spin": "triplet",
+            "label": "3B2 (pi->pi*)",
+            "tbe_ev": 4.51
+          }
+        ],
+        "n_atoms": 10,
+        "sha256": "1f6b02ddbde6d8c001c06cee99161b1d52e2707945b7e987616b3c2994214737"
+      },
+      {
+        "id": "thiophene",
+        "xyz": "geometries/questdb/thiophene.xyz",
+        "nstates_s": 3,
+        "nstates_t": 2,
+        "cas_e": 6,
+        "cas_o": 5,
+        "sa_states": 2,
+        "ref_states": [
+          {
+            "spin": "singlet",
+            "label": "1A1 (pi->pi*)",
+            "tbe_ev": 5.64
+          },
+          {
+            "spin": "singlet",
+            "label": "1B2 (pi->pi*)",
+            "tbe_ev": 5.98
+          },
+          {
+            "spin": "triplet",
+            "label": "3B2 (pi->pi*)",
+            "tbe_ev": 3.92
+          }
+        ],
+        "n_atoms": 9,
+        "sha256": "c1db378736ea68a5a187c9552d6678a56f3b86b5e6ab2bdae319d20c3b351cf9"
+      }
+    ],
+    "methods": [
+      "td_b3lyp_def2tzvp",
+      "ri_adc2_def2svp",
+      "sa_casscf_sc_nevpt2_def2svp"
+    ],
+    "note": "TBE reference values are QUESTDB literature estimates (Loos et al. JCTC/WIREs 2020-2021, aug-cc-pVTZ); basis-set truncation differences vs def2-TZVP/def2-SVP are disclosed."
+  },
+  "five_engine": {
+    "geometries": {
+      "caffeine": {
+        "xyz": "geometries/five_engine/caffeine.xyz",
+        "n_atoms": 24,
+        "sha256": "4967e90eb680727b8449f197565dc14c6555868d01da8720e716ad5b8c97b214"
+      },
+      "1_dntt": {
+        "xyz": "geometries/five_engine/1_dntt.xyz",
+        "n_atoms": 36,
+        "sha256": "e393a805c7756da09f72332ae87bd3d911d79a8cea31f93416218799f3e6de8a"
+      },
+      "ch2o": {
+        "xyz": "geometries/five_engine/ch2o.xyz",
+        "n_atoms": 4,
+        "sha256": "b1d9b9344a37d10d24ff7b70c18231b0e074c4d3cf5dfe200fc37cb64b59777f"
+      },
+      "c4h4s": {
+        "xyz": "geometries/five_engine/c4h4s.xyz",
+        "n_atoms": 9,
+        "sha256": "1bd19c36166599b41dae5d2546908d1b67809d88aabd0cfe003acc2df5aa963a"
+      },
+      "benzene": {
+        "xyz": "geometries/five_engine/benzene.xyz",
+        "n_atoms": 12,
+        "sha256": "b40adee78b02b0d66044f9016ab4dae31ae5b13380be5a0d685fba177c620494"
+      },
+      "ch3br": {
+        "xyz": "geometries/five_engine/ch3br.xyz",
+        "n_atoms": 5,
+        "sha256": "2b5ad5eef54bb98ce18cbde2dffe89e50fd2cc7500b112079d8c42f148dcdadf"
+      },
+      "hi": {
+        "xyz": "geometries/five_engine/hi.xyz",
+        "n_atoms": 2,
+        "sha256": "8f1f6e5ad95a001a9dd3233d1ddfc262f82a101142a6ee8186c5302d752c8ecb"
+      }
+    },
+    "engines": [
+      "calchem_cpu",
+      "calchem_gpu",
+      "pyscf",
+      "orca",
+      "g16",
+      "rest"
+    ]
+  }
+}

@@ -11,6 +11,7 @@ struct float4 { float x, y, z, w; };
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
