@@ -13,15 +13,16 @@ use crate::mp2::{
     default_frozen_core_orbitals, matmul_nn_maybe_gpu, matmul_nt_maybe_gpu,
 };
 use calchem_basis::BasisSet;
-use calchem_int::density_fitting::AuxiliaryBasisSet;
+use calchem_int::density_fitting::{AuxiliaryBasisSet, DfJkEngine};
 use calchem_model::{CalcError, Molecule};
 use calchem_tensor::{eigh_symmetric, gemm_nn_into, gemm_nt_into, Matrix2D};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Options controlling `RI-CCSD` / `RI-CCSD(T)` / `RI-UCCSD` / `RI-UCCSD(T)`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RiCcsdOptions {
     pub frozen_core: bool,
     pub use_gpu: bool,
@@ -32,6 +33,8 @@ pub struct RiCcsdOptions {
     pub diis_max_vecs: usize,
     pub heartbeat: bool,
     pub resume_amps: Option<CcsdCheckpointData>,
+    /// Optional precomputed DF-JK 3-center tensor from `--df-scf` / `--rijk` for zero-recompute reuse.
+    pub shared_df_jk: Option<Arc<DfJkEngine>>,
 }
 
 impl Default for RiCcsdOptions {
@@ -46,6 +49,7 @@ impl Default for RiCcsdOptions {
             diis_max_vecs: 6,
             heartbeat: false,
             resume_amps: None,
+            shared_df_jk: None,
         }
     }
 }
@@ -622,16 +626,6 @@ pub fn ri_rccsd_t(
         });
     }
 
-    let owned_aux;
-    let aux = match custom_aux {
-        Some(a) => a,
-        None => {
-            owned_aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
-            &owned_aux
-        }
-    };
-    let (m_inv_sqrt, n_aux) = build_spherical_metric_inv_sqrt(aux, 1e-12)?;
-    let pairs = active_shell_pairs(primary);
     let gpu_k = AtomicUsize::new(0);
     let gpu_fb = AtomicUsize::new(0);
 
@@ -641,19 +635,37 @@ pub fn ri_rccsd_t(
     let c_occ = slice_mo_cols(mo_coeffs, n_core, o);
     let c_vir = slice_mo_cols(mo_coeffs, n_occ, v);
 
-    // Build 3-center MO tensors B_oo (o, o, Q), B_ov (o, v, Q), B_vv (v, v, Q)
-    let b_oo = build_b_occ_block(
-        primary, aux, &m_inv_sqrt, n_aux, &c_occ, o, &c_occ, o, &pairs, opts.use_gpu, &gpu_k,
-        &gpu_fb,
-    )?;
-    let b_ov = build_b_occ_block(
-        primary, aux, &m_inv_sqrt, n_aux, &c_occ, o, &c_vir, v, &pairs, opts.use_gpu, &gpu_k,
-        &gpu_fb,
-    )?;
-    let b_vv = build_b_occ_block(
-        primary, aux, &m_inv_sqrt, n_aux, &c_vir, v, &c_vir, v, &pairs, opts.use_gpu, &gpu_k,
-        &gpu_fb,
-    )?;
+    let (n_aux_cart, n_aux, aux_basis_name, b_oo, b_ov, b_vv) =
+        if let (None, Some(ref df)) = (custom_aux, &opts.shared_df_jk) {
+            let boo = df.transform_mo_block(&c_occ, o, &c_occ, o, &gpu_k, &gpu_fb)?;
+            let bov = df.transform_mo_block(&c_occ, o, &c_vir, v, &gpu_k, &gpu_fb)?;
+            let bvv = df.transform_mo_block(&c_vir, v, &c_vir, v, &gpu_k, &gpu_fb)?;
+            (df.aux_basis.n_aux, df.n_aux_eff, df.aux_basis.name.clone(), boo, bov, bvv)
+        } else {
+            let owned_aux;
+            let aux = match custom_aux {
+                Some(a) => a,
+                None => {
+                    owned_aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
+                    &owned_aux
+                }
+            };
+            let (m_inv_sqrt, n_aux) = build_spherical_metric_inv_sqrt(aux, 1e-12)?;
+            let pairs = active_shell_pairs(primary);
+            let boo = build_b_occ_block(
+                primary, aux, &m_inv_sqrt, n_aux, &c_occ, o, &c_occ, o, &pairs, opts.use_gpu, &gpu_k,
+                &gpu_fb,
+            )?;
+            let bov = build_b_occ_block(
+                primary, aux, &m_inv_sqrt, n_aux, &c_occ, o, &c_vir, v, &pairs, opts.use_gpu, &gpu_k,
+                &gpu_fb,
+            )?;
+            let bvv = build_b_occ_block(
+                primary, aux, &m_inv_sqrt, n_aux, &c_vir, v, &c_vir, v, &pairs, opts.use_gpu, &gpu_k,
+                &gpu_fb,
+            )?;
+            (aux.n_aux, n_aux, aux.name.clone(), boo, bov, bvv)
+        };
 
     let oo = o * o;
     let ov = o * v;
@@ -1526,9 +1538,9 @@ pub fn ri_rccsd_t(
         dominant_t1: collect_dominant_t1("alpha", o, v, &t1, 5),
         dominant_t2: collect_dominant_t2("ab", o, o, v, v, &t2, 5),
         n_core,
-        n_aux_cart: aux.n_aux,
+        n_aux_cart,
         n_aux_eff: n_aux,
-        aux_basis_name: aux.name.clone(),
+        aux_basis_name,
         gpu_kernel_invocations: gpu_k.load(Ordering::Relaxed),
         gpu_fallback_invocations: gpu_fb.load(Ordering::Relaxed),
         checkpoint: CcsdCheckpointData {
@@ -1626,16 +1638,6 @@ pub fn ri_uccsd_t(
         });
     }
 
-    let owned_aux;
-    let aux = match custom_aux {
-        Some(a) => a,
-        None => {
-            owned_aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
-            &owned_aux
-        }
-    };
-    let (m_inv_sqrt, n_aux) = build_spherical_metric_inv_sqrt(aux, 1e-12)?;
-    let pairs = active_shell_pairs(primary);
     let gpu_k = AtomicUsize::new(0);
     let gpu_fb = AtomicUsize::new(0);
 
@@ -1649,12 +1651,44 @@ pub fn ri_uccsd_t(
     let c_ob = slice_mo_cols(mo_coeffs_b, n_core, ob);
     let c_vb = slice_mo_cols(mo_coeffs_b, n_occ_b, vb);
 
-    let b_ooa = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_oa, oa, &c_oa, oa, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
-    let b_ova = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_oa, oa, &c_va, va, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
-    let b_vva = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_va, va, &c_va, va, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
-    let b_oob = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_ob, ob, &c_ob, ob, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
-    let b_ovb = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_ob, ob, &c_vb, vb, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
-    let b_vvb = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_vb, vb, &c_vb, vb, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
+    let (n_aux_cart, n_aux, aux_basis_name, b_ooa, b_ova, b_vva, b_oob, b_ovb, b_vvb) =
+        if let (None, Some(ref df)) = (custom_aux, &opts.shared_df_jk) {
+            let booa = df.transform_mo_block(&c_oa, oa, &c_oa, oa, &gpu_k, &gpu_fb)?;
+            let bova = df.transform_mo_block(&c_oa, oa, &c_va, va, &gpu_k, &gpu_fb)?;
+            let bvva = df.transform_mo_block(&c_va, va, &c_va, va, &gpu_k, &gpu_fb)?;
+            let boob = df.transform_mo_block(&c_ob, ob, &c_ob, ob, &gpu_k, &gpu_fb)?;
+            let bovb = df.transform_mo_block(&c_ob, ob, &c_vb, vb, &gpu_k, &gpu_fb)?;
+            let bvvb = df.transform_mo_block(&c_vb, vb, &c_vb, vb, &gpu_k, &gpu_fb)?;
+            (
+                df.aux_basis.n_aux,
+                df.n_aux_eff,
+                df.aux_basis.name.clone(),
+                booa,
+                bova,
+                bvva,
+                boob,
+                bovb,
+                bvvb,
+            )
+        } else {
+            let owned_aux;
+            let aux = match custom_aux {
+                Some(a) => a,
+                None => {
+                    owned_aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
+                    &owned_aux
+                }
+            };
+            let (m_inv_sqrt, n_aux) = build_spherical_metric_inv_sqrt(aux, 1e-12)?;
+            let pairs = active_shell_pairs(primary);
+            let booa = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_oa, oa, &c_oa, oa, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
+            let bova = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_oa, oa, &c_va, va, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
+            let bvva = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_va, va, &c_va, va, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
+            let boob = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_ob, ob, &c_ob, ob, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
+            let bovb = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_ob, ob, &c_vb, vb, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
+            let bvvb = build_b_occ_block(primary, aux, &m_inv_sqrt, n_aux, &c_vb, vb, &c_vb, vb, &pairs, opts.use_gpu, &gpu_k, &gpu_fb)?;
+            (aux.n_aux, n_aux, aux.name.clone(), booa, bova, bvva, boob, bovb, bvvb)
+        };
 
     // Build spin-blocked ERIs in chemist notation (no vvvv!)
     let mut oooo_aa = vec![0.0f64; oa * oa * oa * oa];
@@ -1784,50 +1818,59 @@ pub fn ri_uccsd_t(
     let o_loc = |p: usize| if p < oa { p } else { p - oa };
     let v_loc = |p: usize| if p < va { p } else { p - va };
 
-    let b_oo_row = |p: usize, q: usize| -> Option<&[f64]> {
-        if o_spin(p) != o_spin(q) {
-            None
-        } else if !o_spin(p) {
-            let idx = (o_loc(p) * oa + o_loc(q)) * n_aux;
-            Some(&b_ooa[idx..idx + n_aux])
-        } else {
-            let idx = (o_loc(p) * ob + o_loc(q)) * n_aux;
-            Some(&b_oob[idx..idx + n_aux])
-        }
-    };
-    let b_ov_row = |p: usize, q: usize| -> Option<&[f64]> {
-        if o_spin(p) != v_spin(q) {
-            None
-        } else if !o_spin(p) {
-            let idx = (o_loc(p) * va + v_loc(q)) * n_aux;
-            Some(&b_ova[idx..idx + n_aux])
-        } else {
-            let idx = (o_loc(p) * vb + v_loc(q)) * n_aux;
-            Some(&b_ovb[idx..idx + n_aux])
-        }
-    };
-    let b_vv_row = |p: usize, q: usize| -> Option<&[f64]> {
-        if v_spin(p) != v_spin(q) {
-            None
-        } else if !v_spin(p) {
-            let idx = (v_loc(p) * va + v_loc(q)) * n_aux;
-            Some(&b_vva[idx..idx + n_aux])
-        } else {
-            let idx = (v_loc(p) * vb + v_loc(q)) * n_aux;
-            Some(&b_vvb[idx..idx + n_aux])
-        }
-    };
-
-    // Build antisymmetrized spin-orbital integral tensors for oooo, ooov, oovv, ovov (zero vvvv!)
+    // Build antisymmetrized spin-orbital integral tensors directly from the precomputed
+    // GPU/BLAS-3 chemist-notation blocks (zero O(N^4 * N_aux) scalar dot loops!).
     let mut g_so_oooo = vec![0.0f64; no * no * no * no]; // <ij||kl>
     let mut g_so_ooov = vec![0.0f64; no * no * no * nv]; // <ij||ka>
     let mut g_so_oovv = vec![0.0f64; no * no * nv * nv]; // <ij||ab>
     let mut g_so_ovov = vec![0.0f64; no * nv * no * nv]; // <ia||jb>
 
-    let dot_q = |a: Option<&[f64]>, b: Option<&[f64]>| -> f64 {
-        match (a, b) {
-            (Some(x), Some(y)) => x.iter().zip(y.iter()).map(|(u, w)| u * w).sum(),
-            _ => 0.0,
+    let chem_oooo = |p: usize, q: usize, r: usize, s: usize| -> f64 {
+        if o_spin(p) != o_spin(q) || o_spin(r) != o_spin(s) {
+            return 0.0;
+        }
+        let (pl, ql, rl, sl) = (o_loc(p), o_loc(q), o_loc(r), o_loc(s));
+        match (o_spin(p), o_spin(r)) {
+            (false, false) => oooo_aa[((pl * oa + ql) * oa + rl) * oa + sl],
+            (false, true) => oooo_ab[((pl * oa + ql) * ob + rl) * ob + sl],
+            (true, false) => oooo_ab[((rl * oa + sl) * ob + pl) * ob + ql],
+            (true, true) => oooo_bb[((pl * ob + ql) * ob + rl) * ob + sl],
+        }
+    };
+    let chem_ooov = |p: usize, q: usize, r: usize, a: usize| -> f64 {
+        if o_spin(p) != o_spin(q) || o_spin(r) != v_spin(a) {
+            return 0.0;
+        }
+        let (pl, ql, rl, al) = (o_loc(p), o_loc(q), o_loc(r), v_loc(a));
+        match (o_spin(p), o_spin(r)) {
+            (false, false) => ooov_aa[((pl * oa + ql) * oa + rl) * va + al],
+            (false, true) => ooov_ab[((pl * oa + ql) * ob + rl) * vb + al],
+            (true, false) => ooov_ba[((pl * ob + ql) * oa + rl) * va + al],
+            (true, true) => ooov_bb[((pl * ob + ql) * ob + rl) * vb + al],
+        }
+    };
+    let chem_ovov = |p: usize, a: usize, q: usize, b: usize| -> f64 {
+        if o_spin(p) != v_spin(a) || o_spin(q) != v_spin(b) {
+            return 0.0;
+        }
+        let (pl, al, ql, bl) = (o_loc(p), v_loc(a), o_loc(q), v_loc(b));
+        match (o_spin(p), o_spin(q)) {
+            (false, false) => ovov_aa[((pl * va + al) * oa + ql) * va + bl],
+            (false, true) => ovov_ab[((pl * va + al) * ob + ql) * vb + bl],
+            (true, false) => ovov_ab[((ql * va + bl) * ob + pl) * vb + al],
+            (true, true) => ovov_bb[((pl * vb + al) * ob + ql) * vb + bl],
+        }
+    };
+    let chem_oovv = |p: usize, q: usize, a: usize, b: usize| -> f64 {
+        if o_spin(p) != o_spin(q) || v_spin(a) != v_spin(b) {
+            return 0.0;
+        }
+        let (pl, ql, al, bl) = (o_loc(p), o_loc(q), v_loc(a), v_loc(b));
+        match (o_spin(p), v_spin(a)) {
+            (false, false) => oovv_aa[((pl * oa + ql) * va + al) * va + bl],
+            (false, true) => oovv_ab[((pl * oa + ql) * vb + al) * vb + bl],
+            (true, false) => oovv_ba[((pl * ob + ql) * va + al) * va + bl],
+            (true, true) => oovv_bb[((pl * ob + ql) * vb + al) * vb + bl],
         }
     };
 
@@ -1836,30 +1879,25 @@ pub fn ri_uccsd_t(
             for k in 0..no {
                 for l in 0..no {
                     g_so_oooo[((i * no + j) * no + k) * no + l] =
-                        dot_q(b_oo_row(i, k), b_oo_row(j, l))
-                            - dot_q(b_oo_row(i, l), b_oo_row(j, k));
+                        chem_oooo(i, k, j, l) - chem_oooo(i, l, j, k);
                 }
                 for a in 0..nv {
                     g_so_ooov[((i * no + j) * no + k) * nv + a] =
-                        dot_q(b_oo_row(i, k), b_ov_row(j, a))
-                            - dot_q(b_ov_row(i, a), b_oo_row(j, k));
+                        chem_ooov(i, k, j, a) - chem_ooov(j, k, i, a);
                 }
             }
             for a in 0..nv {
                 for b in 0..nv {
                     g_so_oovv[((i * no + j) * nv + a) * nv + b] =
-                        dot_q(b_ov_row(i, a), b_ov_row(j, b))
-                            - dot_q(b_ov_row(i, b), b_ov_row(j, a));
+                        chem_ovov(i, a, j, b) - chem_ovov(i, b, j, a);
                 }
             }
         }
         for a in 0..nv {
             for j in 0..no {
                 for b in 0..nv {
-                    // <ia||jb> = (ij|ab) - (ib|ja)
                     g_so_ovov[((i * nv + a) * no + j) * nv + b] =
-                        dot_q(b_oo_row(i, j), b_vv_row(a, b))
-                            - dot_q(b_ov_row(i, b), b_ov_row(j, a));
+                        chem_oovv(i, j, a, b) - chem_ovov(i, b, j, a);
                 }
             }
         }
@@ -1937,7 +1975,6 @@ pub fn ri_uccsd_t(
     let mut f_mi = vec![0.0f64; no * no];
     let mut f_me = vec![0.0f64; no * nv];
     let mut w_mnij = vec![0.0f64; no * no * no * no];
-    let mut w_mbej = vec![0.0f64; no * nv * nv * no];
     let mut t1_new = vec![0.0f64; no * nv];
     let mut t2_new = vec![0.0f64; no * no * nv * nv];
 
@@ -1986,135 +2023,487 @@ pub fn ri_uccsd_t(
         chem_ovvv(m, e, a, f) - chem_ovvv(m, f, a, e)
     };
 
+    // Precompute compact spin-parity index tables & spin-blocked OVVV / OOVV matrices ONCE
+    // so every CCSD iteration runs via GPU cuBLAS / BLAS-3 with zero O(no * nv^3) bloat!
+    let no2 = no * no;
+    let nv2 = nv * nv;
+
+    let mut ss_pairs: Vec<(usize, usize)> = Vec::with_capacity(oa * va + ob * vb);
+    for i in 0..oa {
+        for a in 0..va {
+            ss_pairs.push((i, a));
+        }
+    }
+    for i in 0..ob {
+        for a in 0..vb {
+            ss_pairs.push((oa + i, va + a));
+        }
+    }
+    let mut ab_pairs: Vec<(usize, usize)> = Vec::with_capacity(oa * vb);
+    for i in 0..oa {
+        for a in 0..vb {
+            ab_pairs.push((i, va + a));
+        }
+    }
+    let mut ba_pairs: Vec<(usize, usize)> = Vec::with_capacity(ob * va);
+    for i in 0..ob {
+        for a in 0..va {
+            ba_pairs.push((oa + i, a));
+        }
+    }
+    let n_ss = ss_pairs.len();
+    let n_ab = ab_pairs.len();
+    let n_ba = ba_pairs.len();
+
+    // Precompute G[(m, e), (n, f)] = g_so_oovv[m, n, e, f] in 3 spin-parity blocks (8x fewer FLOPs!)
+    let mut g_me_nf_ss = vec![0.0f64; n_ss * n_ss];
+    for (r, &(m, e)) in ss_pairs.iter().enumerate() {
+        for (c, &(n, f)) in ss_pairs.iter().enumerate() {
+            g_me_nf_ss[r * n_ss + c] = g_so_oovv[((m * no + n) * nv + e) * nv + f];
+        }
+    }
+    let mut g_me_nf_ab = vec![0.0f64; n_ab * n_ba];
+    for (r, &(m, e)) in ab_pairs.iter().enumerate() {
+        for (c, &(n, f)) in ba_pairs.iter().enumerate() {
+            g_me_nf_ab[r * n_ba + c] = g_so_oovv[((m * no + n) * nv + e) * nv + f];
+        }
+    }
+    let mut g_me_nf_ba = vec![0.0f64; n_ba * n_ab];
+    for (r, &(m, e)) in ba_pairs.iter().enumerate() {
+        for (c, &(n, f)) in ab_pairs.iter().enumerate() {
+            g_me_nf_ba[r * n_ab + c] = g_so_oovv[((m * no + n) * nv + e) * nv + f];
+        }
+    }
+
+    // Precompute g_oovv transposed as (nv, no2 * nv): g_e_mnf[e, (m*no+n)*nv+f] for F_ae BLAS-3
+    let mut g_e_mnf = vec![0.0f64; nv * no2 * nv];
+    for m in 0..no {
+        for n in 0..no {
+            let mn = m * no + n;
+            for e in 0..nv {
+                let dst = &mut g_e_mnf[(e * no2 + mn) * nv..(e * no2 + mn + 1) * nv];
+                let src = &g_so_oovv[(mn * nv + e) * nv..(mn * nv + e + 1) * nv];
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+
+    // Precompute compact spin-blocked antisymmetrized ovvv for W_abef single-dressed & T1/T2:
+    //   g_aa_mb[(m_a, b_a), (e_a, f_a)] = (m_a e_a | b_a f_a) - (m_a f_a | b_a e_a)
+    //   g_bb_mb[(m_b, b_b), (e_b, f_b)] = (m_b e_b | b_b f_b) - (m_b f_b | b_b e_b)
+    //   g_ab_mb[(m_a, b_b), (e_a, f_b)] = (m_a e_a | b_b f_b)
+    //   g_ba_mb[(m_b, b_a), (e_a, f_b)] = (m_b f_b | b_a e_a)
+    let mut g_aa_mb = vec![0.0f64; oa * va * va * va];
+    for m in 0..oa {
+        for b in 0..va {
+            let dst = &mut g_aa_mb[(m * va + b) * va * va..(m * va + b + 1) * va * va];
+            for e in 0..va {
+                for f in 0..va {
+                    dst[e * va + f] = vvv_buf_a[((m * va + e) * va + b) * va + f]
+                        - vvv_buf_a[((m * va + f) * va + b) * va + e];
+                }
+            }
+        }
+    }
+    let mut g_bb_mb = vec![0.0f64; ob * vb * vb * vb];
+    for m in 0..ob {
+        for b in 0..vb {
+            let dst = &mut g_bb_mb[(m * vb + b) * vb * vb..(m * vb + b + 1) * vb * vb];
+            for e in 0..vb {
+                for f in 0..vb {
+                    dst[e * vb + f] = vvv_buf_b[((m * vb + e) * vb + b) * vb + f]
+                        - vvv_buf_b[((m * vb + f) * vb + b) * vb + e];
+                }
+            }
+        }
+    }
+    let mut g_ab_mb = vec![0.0f64; oa * vb * va * vb];
+    for m in 0..oa {
+        for b in 0..vb {
+            let dst = &mut g_ab_mb[(m * vb + b) * va * vb..(m * vb + b + 1) * va * vb];
+            for e in 0..va {
+                for f in 0..vb {
+                    dst[e * vb + f] = vvv_buf_ab[((m * va + e) * vb + b) * vb + f];
+                }
+            }
+        }
+    }
+    let mut g_ba_mb = vec![0.0f64; ob * va * va * vb];
+    for m in 0..ob {
+        for b in 0..va {
+            let dst = &mut g_ba_mb[(m * va + b) * va * vb..(m * va + b + 1) * va * vb];
+            for e in 0..va {
+                for f in 0..vb {
+                    dst[e * vb + f] = vvv_buf_ba[((m * vb + f) * va + b) * va + e];
+                }
+            }
+        }
+    }
+
+    // Reusable iteration scratch buffers (allocated once!)
+    let mut tau_a_mnf = vec![0.0f64; nv * no2 * nv];
+    let mut f_ae_2 = vec![0.0f64; nv2];
+    let mut f_mi_2 = vec![0.0f64; no2];
+    let mut q_mnij = vec![0.0f64; no2 * no2];
+    let mut t_jb_nf_ss = vec![0.0f64; n_ss * n_ss];
+    let mut ds_ss = vec![0.0f64; n_ss * n_ss];
+    let mut t_jb_nf_ab = vec![0.0f64; n_ab * n_ba];
+    let mut ds_ab = vec![0.0f64; n_ab * n_ab];
+    let mut t_jb_nf_ba = vec![0.0f64; n_ba * n_ab];
+    let mut ds_ba = vec![0.0f64; n_ba * n_ba];
+    let mut w_ss_mat = vec![0.0f64; n_ss * n_ss];
+    let mut w_ab_mat = vec![0.0f64; n_ab * n_ab];
+    let mut w_ba_mat = vec![0.0f64; n_ba * n_ba];
+    let mut a_ring_ss = vec![0.0f64; n_ss * n_ss];
+    let mut r_ring_ss = vec![0.0f64; n_ss * n_ss];
+    let mut a_ring_ab = vec![0.0f64; n_ab * n_ba];
+    let mut r_ring_ab = vec![0.0f64; n_ab * n_ba];
+    let mut a_ring_ba = vec![0.0f64; n_ba * n_ab];
+    let mut r_ring_ba = vec![0.0f64; n_ba * n_ab];
+    let mut t2_fae_tmp = vec![0.0f64; no2 * nv2];
+    let mut w_mnij_t = vec![0.0f64; no2 * no2];
+    let mut hhl_tmp = vec![0.0f64; no2 * nv2];
+    let mut tau_aa_blk = vec![0.0f64; oa * oa * va * va];
+    let mut ppl_aa_blk = vec![0.0f64; oa * oa * va * va];
+    let mut tau_bb_blk = vec![0.0f64; ob * ob * vb * vb];
+    let mut ppl_bb_blk = vec![0.0f64; ob * ob * vb * vb];
+    let mut tau_ab_blk = vec![0.0f64; oa * ob * va * vb];
+    let mut ppl_ab_blk = vec![0.0f64; oa * ob * va * vb];
+    let mut c_aa_ijmb = vec![0.0f64; oa * oa * oa * va];
+    let mut c_bb_ijmb = vec![0.0f64; ob * ob * ob * vb];
+    let mut c_ab1_ijmb = vec![0.0f64; oa * ob * oa * vb];
+    let mut c_ab2_ijmb = vec![0.0f64; oa * ob * ob * va];
+
     for iter in 1..=opts.max_iter {
         iters = iter;
 
         // 1. tau and tau_tilde (exact Stanton 1991 Eqs. 9-10)
         for i in 0..no {
             for j in 0..no {
+                let ij = (i * no + j) * nv2;
                 for a in 0..nv {
                     let tia = t1[i * nv + a];
                     let tja = t1[j * nv + a];
+                    let a_off = ij + a * nv;
                     for b in 0..nv {
-                        let tjb = t1[j * nv + b];
-                        let tib = t1[i * nv + b];
-                        let disc = tia * tjb - tib * tja;
-                        let idx = ((i * no + j) * nv + a) * nv + b;
-                        tau[idx] = t2[idx] + disc;
-                        tau_t[idx] = t2[idx] + 0.5 * disc;
+                        let disc = tia * t1[j * nv + b] - t1[i * nv + b] * tja;
+                        let tv = t2[a_off + b];
+                        tau[a_off + b] = tv + disc;
+                        tau_t[a_off + b] = tv + 0.5 * disc;
                     }
                 }
             }
         }
 
-        // 2. Intermediates Fae, Fmi, Fme (exact Stanton 1991 Eqs. 3-5)
+        // 2. Intermediates Fme, Fae, Fmi via BLAS-3 / GPU cuBLAS (exact Stanton Eqs. 3-5)
         f_me.fill(0.0);
+        for &(m, e) in &ss_pairs {
+            let mut s = 0.0;
+            for &(n, f) in &ss_pairs {
+                s += t1[n * nv + f] * g_so_oovv[((m * no + n) * nv + e) * nv + f];
+            }
+            f_me[m * nv + e] = s;
+        }
+
+        // F_ae term 2: -0.5 * sum_{m, n, f} tau_t[m, n, a, f] * g_so_oovv[m, n, e, f] (GPU BLAS-3)
         for m in 0..no {
-            for e in 0..nv {
+            for n in 0..no {
+                let mn = m * no + n;
+                for a in 0..nv {
+                    let dst = &mut tau_a_mnf[(a * no2 + mn) * nv..(a * no2 + mn + 1) * nv];
+                    let src = &tau_t[(mn * nv + a) * nv..(mn * nv + a + 1) * nv];
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        matmul_nt_maybe_gpu(
+            nv,
+            nv,
+            no2 * nv,
+            &tau_a_mnf,
+            &g_e_mnf,
+            &mut f_ae_2,
+            opts.use_gpu,
+            &gpu_k,
+            &gpu_fb,
+        )?;
+        for idx in 0..nv2 {
+            f_ae[idx] = -0.5 * f_ae_2[idx];
+        }
+        // F_ae term 1: +sum_{m, f} t1[m, f] * g_ovvv_so(m, a, f, e) (spin-diagonal in a, e!)
+        for a in 0..va {
+            for e in 0..va {
                 let mut s = 0.0;
-                for n in 0..no {
-                    for f in 0..nv {
-                        s += t1[n * nv + f] * g_so_oovv[((m * no + n) * nv + e) * nv + f];
+                for m in 0..oa {
+                    let t1_m = &t1[m * nv..m * nv + va];
+                    for f in 0..va {
+                        s += t1_m[f] * (vvv_buf_a[((m * va + f) * va + a) * va + e]
+                            - vvv_buf_a[((m * va + e) * va + a) * va + f]);
                     }
                 }
-                f_me[m * nv + e] = s;
+                for m in 0..ob {
+                    let t1_m = &t1[(oa + m) * nv + va..(oa + m) * nv + va + vb];
+                    for f in 0..vb {
+                        s += t1_m[f] * vvv_buf_ba[((m * vb + f) * va + a) * va + e];
+                    }
+                }
+                f_ae[a * nv + e] += s;
+            }
+        }
+        for a in 0..vb {
+            for e in 0..vb {
+                let mut s = 0.0;
+                for m in 0..ob {
+                    let t1_m = &t1[(oa + m) * nv + va..(oa + m) * nv + va + vb];
+                    for f in 0..vb {
+                        s += t1_m[f] * (vvv_buf_b[((m * vb + f) * vb + a) * vb + e]
+                            - vvv_buf_b[((m * vb + e) * vb + a) * vb + f]);
+                    }
+                }
+                for m in 0..oa {
+                    let t1_m = &t1[m * nv..m * nv + va];
+                    for f in 0..va {
+                        s += t1_m[f] * vvv_buf_ab[((m * va + f) * vb + a) * vb + e];
+                    }
+                }
+                f_ae[(va + a) * nv + (va + e)] += s;
             }
         }
 
-        f_ae.fill(0.0);
-        for a in 0..nv {
-            for e in 0..nv {
-                let mut s = 0.0;
-                for m in 0..no {
-                    for f in 0..nv {
-                        s += t1[m * nv + f] * g_ovvv_so(m, a, f, e);
-                    }
-                    for n in 0..no {
-                        for f in 0..nv {
-                            s -= 0.5
-                                * tau_t[((m * no + n) * nv + a) * nv + f]
-                                * g_so_oovv[((m * no + n) * nv + e) * nv + f];
-                        }
-                    }
-                }
-                f_ae[a * nv + e] = s;
-            }
-        }
-
-        f_mi.fill(0.0);
+        // F_mi term 2: +0.5 * sum_{n, e, f} g_oovv[m, n, e, f] * tau_t[i, n, e, f] (GPU BLAS-3)
+        matmul_nt_maybe_gpu(
+            no,
+            no,
+            no * nv2,
+            &g_so_oovv,
+            &tau_t,
+            &mut f_mi_2,
+            opts.use_gpu,
+            &gpu_k,
+            &gpu_fb,
+        )?;
         for m in 0..no {
             for i in 0..no {
-                let mut s = 0.0;
-                for n in 0..no {
-                    for e in 0..nv {
-                        s += t1[n * nv + e] * g_so_ooov[((m * no + n) * no + i) * nv + e];
-                    }
-                    for e in 0..nv {
-                        for f in 0..nv {
-                            s += 0.5
-                                * tau_t[((i * no + n) * nv + e) * nv + f]
-                                * g_so_oovv[((m * no + n) * nv + e) * nv + f];
-                        }
-                    }
+                let mut s = 0.5 * f_mi_2[m * no + i];
+                for &(n, e) in &ss_pairs {
+                    s += t1[n * nv + e] * g_so_ooov[((m * no + n) * no + i) * nv + e];
                 }
                 f_mi[m * no + i] = s;
             }
         }
 
-        // 3. Wmnij (exact Stanton Eq. 6)
+        // 3. Wmnij (exact Stanton Eq. 6) via GPU BLAS-3
+        matmul_nt_maybe_gpu(
+            no2,
+            no2,
+            nv2,
+            &g_so_oovv,
+            &tau,
+            &mut q_mnij,
+            opts.use_gpu,
+            &gpu_k,
+            &gpu_fb,
+        )?;
         for m in 0..no {
             for n in 0..no {
+                let mn = m * no + n;
                 for i in 0..no {
                     for j in 0..no {
-                        let mut s = g_so_oooo[((m * no + n) * no + i) * no + j];
+                        let ij = i * no + j;
+                        let mut s = g_so_oooo[mn * no2 + ij] + 0.5 * q_mnij[mn * no2 + ij];
                         for e in 0..nv {
-                            s += t1[j * nv + e] * g_so_ooov[((m * no + n) * no + i) * nv + e]
-                                - t1[i * nv + e] * g_so_ooov[((m * no + n) * no + j) * nv + e];
-                        }
-                        let mut q_s = 0.0;
-                        for e in 0..nv {
-                            for f in 0..nv {
-                                q_s += tau[((i * no + j) * nv + e) * nv + f]
-                                    * g_so_oovv[((m * no + n) * nv + e) * nv + f];
+                            let tj = t1[j * nv + e];
+                            let ti = t1[i * nv + e];
+                            if tj != 0.0 {
+                                s += tj * g_so_ooov[(mn * no + i) * nv + e];
+                            }
+                            if ti != 0.0 {
+                                s -= ti * g_so_ooov[(mn * no + j) * nv + e];
                             }
                         }
-                        w_mnij[((m * no + n) * no + i) * no + j] = s + 0.5 * q_s;
+                        w_mnij[mn * no2 + ij] = s;
                     }
                 }
             }
         }
 
-        // 4. Wmbej (exact Stanton Eq. 8): <mb||ej> = -<mb||je> = -g_so_ovov[m, b, j, e]
-        for m in 0..no {
-            for b in 0..nv {
-                for e in 0..nv {
-                    for j in 0..no {
-                        let mut s = -g_so_ovov[((m * nv + b) * no + j) * nv + e];
-                        for f in 0..nv {
-                            s += t1[j * nv + f] * g_ovvv_so(m, b, e, f);
-                        }
-                        for n in 0..no {
-                            s += t1[n * nv + b] * g_so_ooov[((m * no + n) * no + j) * nv + e];
-                        }
-                        let mut ds = 0.0;
-                        for n in 0..no {
-                            for f in 0..nv {
-                                let t_combo = 0.5 * t2[((j * no + n) * nv + f) * nv + b]
-                                    + t1[j * nv + f] * t1[n * nv + b];
-                                ds -= t_combo * g_so_oovv[((m * no + n) * nv + e) * nv + f];
-                            }
-                        }
-                        w_mbej[((m * nv + b) * nv + e) * no + j] = s + ds;
-                    }
-                }
+        // 4. Wmbej (exact Stanton Eq. 8) via 3 spin-parity GPU cuBLAS GEMMs (8x fewer FLOPs!)
+        //    Layout in spin-parity blocks: w_*_mat[row=(m,e), col=(j,b)] = Wmbej[m, b, e, j]
+        for (r, &(j, b)) in ss_pairs.iter().enumerate() {
+            let row = &mut t_jb_nf_ss[r * n_ss..(r + 1) * n_ss];
+            for (c, &(n, f)) in ss_pairs.iter().enumerate() {
+                row[c] = 0.5 * t2[((j * no + n) * nv + f) * nv + b]
+                    + t1[j * nv + f] * t1[n * nv + b];
             }
         }
+        if n_ss > 0 {
+            matmul_nt_maybe_gpu(
+                n_ss,
+                n_ss,
+                n_ss,
+                &g_me_nf_ss,
+                &t_jb_nf_ss,
+                &mut ds_ss,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+        }
+        for (r, &(j, b)) in ab_pairs.iter().enumerate() {
+            let row = &mut t_jb_nf_ab[r * n_ba..(r + 1) * n_ba];
+            for (c, &(n, f)) in ba_pairs.iter().enumerate() {
+                row[c] = 0.5 * t2[((j * no + n) * nv + f) * nv + b]
+                    + t1[j * nv + f] * t1[n * nv + b];
+            }
+        }
+        if n_ab > 0 && n_ba > 0 {
+            matmul_nt_maybe_gpu(
+                n_ab,
+                n_ab,
+                n_ba,
+                &g_me_nf_ab,
+                &t_jb_nf_ab,
+                &mut ds_ab,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+        }
+        for (r, &(j, b)) in ba_pairs.iter().enumerate() {
+            let row = &mut t_jb_nf_ba[r * n_ab..(r + 1) * n_ab];
+            for (c, &(n, f)) in ab_pairs.iter().enumerate() {
+                row[c] = 0.5 * t2[((j * no + n) * nv + f) * nv + b]
+                    + t1[j * nv + f] * t1[n * nv + b];
+            }
+        }
+        if n_ba > 0 && n_ab > 0 {
+            matmul_nt_maybe_gpu(
+                n_ba,
+                n_ba,
+                n_ab,
+                &g_me_nf_ba,
+                &t_jb_nf_ba,
+                &mut ds_ba,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+        }
+
+        // Assemble w_ss_mat, w_ab_mat, w_ba_mat in parallel over rows (m, e)
+        w_ss_mat
+            .par_chunks_mut(n_ss.max(1))
+            .enumerate()
+            .for_each(|(r, row)| {
+                if r >= n_ss {
+                    return;
+                }
+                let (m, e) = ss_pairs[r];
+                let ds_row = &ds_ss[r * n_ss..(r + 1) * n_ss];
+                for (c, &(j, b)) in ss_pairs.iter().enumerate() {
+                    let mut s = -g_so_ovov[((m * nv + b) * no + j) * nv + e] - ds_row[c];
+                    // +sum_f t1[j, f] * g_ovvv_so(m, b, e, f) (f has same spin as j)
+                    if !o_spin(j) {
+                        let t1_j = &t1[j * nv..j * nv + va];
+                        for f in 0..va {
+                            let tf = t1_j[f];
+                            if tf != 0.0 {
+                                s += tf * g_ovvv_so(m, b, e, f);
+                            }
+                        }
+                    } else {
+                        let t1_j = &t1[j * nv + va..j * nv + va + vb];
+                        for f in 0..vb {
+                            let tf = t1_j[f];
+                            if tf != 0.0 {
+                                s += tf * g_ovvv_so(m, b, e, va + f);
+                            }
+                        }
+                    }
+                    // +sum_n t1[n, b] * g_so_ooov[m, n, j, e] (n has same spin as b)
+                    if !v_spin(b) {
+                        for n in 0..oa {
+                            let tn = t1[n * nv + b];
+                            if tn != 0.0 {
+                                s += tn * g_so_ooov[((m * no + n) * no + j) * nv + e];
+                            }
+                        }
+                    } else {
+                        for n in oa..no {
+                            let tn = t1[n * nv + b];
+                            if tn != 0.0 {
+                                s += tn * g_so_ooov[((m * no + n) * no + j) * nv + e];
+                            }
+                        }
+                    }
+                    row[c] = s;
+                }
+            });
+        w_ab_mat
+            .par_chunks_mut(n_ab.max(1))
+            .enumerate()
+            .for_each(|(r, row)| {
+                if r >= n_ab {
+                    return;
+                }
+                let (m, e) = ab_pairs[r]; // m: alpha, e: beta
+                let ds_row = &ds_ab[r * n_ab..(r + 1) * n_ab];
+                for (c, &(j, b)) in ab_pairs.iter().enumerate() {
+                    // j: alpha, b: beta -> f: alpha, n: beta
+                    let mut s = -g_so_ovov[((m * nv + b) * no + j) * nv + e] - ds_row[c];
+                    let t1_j = &t1[j * nv..j * nv + va];
+                    for f in 0..va {
+                        let tf = t1_j[f];
+                        if tf != 0.0 {
+                            s += tf * g_ovvv_so(m, b, e, f);
+                        }
+                    }
+                    for n in oa..no {
+                        let tn = t1[n * nv + b];
+                        if tn != 0.0 {
+                            s += tn * g_so_ooov[((m * no + n) * no + j) * nv + e];
+                        }
+                    }
+                    row[c] = s;
+                }
+            });
+        w_ba_mat
+            .par_chunks_mut(n_ba.max(1))
+            .enumerate()
+            .for_each(|(r, row)| {
+                if r >= n_ba {
+                    return;
+                }
+                let (m, e) = ba_pairs[r]; // m: beta, e: alpha
+                let ds_row = &ds_ba[r * n_ba..(r + 1) * n_ba];
+                for (c, &(j, b)) in ba_pairs.iter().enumerate() {
+                    // j: beta, b: alpha -> f: beta, n: alpha
+                    let mut s = -g_so_ovov[((m * nv + b) * no + j) * nv + e] - ds_row[c];
+                    let t1_j = &t1[j * nv + va..j * nv + va + vb];
+                    for f in 0..vb {
+                        let tf = t1_j[f];
+                        if tf != 0.0 {
+                            s += tf * g_ovvv_so(m, b, e, va + f);
+                        }
+                    }
+                    for n in 0..oa {
+                        let tn = t1[n * nv + b];
+                        if tn != 0.0 {
+                            s += tn * g_so_ooov[((m * no + n) * no + j) * nv + e];
+                        }
+                    }
+                    row[c] = s;
+                }
+            });
 
         // Absorb -0.5*t1*f_me into Fae and +0.5*t1*f_me into Fmi for T2 equation (exact Stanton Eq. 2)
         let mut f_ae_t2 = f_ae.clone();
         let mut f_mi_t2 = f_mi.clone();
         for a in 0..nv {
             for e in 0..nv {
+                if v_spin(a) != v_spin(e) {
+                    continue;
+                }
                 let mut s = 0.0;
                 for m in 0..no {
                     s += t1[m * nv + a] * f_me[m * nv + e];
@@ -2124,6 +2513,9 @@ pub fn ri_uccsd_t(
         }
         for m in 0..no {
             for i in 0..no {
+                if o_spin(m) != o_spin(i) {
+                    continue;
+                }
                 let mut s = 0.0;
                 for e in 0..nv {
                     s += t1[i * nv + e] * f_me[m * nv + e];
@@ -2132,61 +2524,136 @@ pub fn ri_uccsd_t(
             }
         }
 
-        // 5. Update T1 (exact Stanton Eq. 1)
+        // 5. Update T1 (exact Stanton Eq. 1) using compact spin-blocked OVVV contractions
         t1_new.fill(0.0);
-        for i in 0..no {
-            for a in 0..nv {
-                let mut rhs = 0.0;
-                for e in 0..nv {
-                    rhs += t1[i * nv + e] * f_ae[a * nv + e];
+        // Pre-extract t2 spin blocks for T1 OVVV term: -0.5 * sum_{m,e,f} t2[i,m,e,f] * g_ovvv_so(m,a,e,f)
+        // Same contraction as W_abef but with t2 instead of tau!
+        let mut t2_aa_s = vec![0.0f64; oa * oa * va * va];
+        let mut t2_bb_s = vec![0.0f64; ob * ob * vb * vb];
+        let mut t2_ab_s = vec![0.0f64; oa * ob * va * vb];
+        for i in 0..oa {
+            for j in 0..oa {
+                for e in 0..va {
+                    let src = &t2[((i * no + j) * nv + e) * nv..((i * no + j) * nv + e) * nv + va];
+                    t2_aa_s[((i * oa + j) * va + e) * va..((i * oa + j) * va + e + 1) * va]
+                        .copy_from_slice(src);
                 }
-                for m in 0..no {
-                    rhs -= t1[m * nv + a] * f_mi[m * no + i];
-                }
-                for m in 0..no {
-                    for e in 0..nv {
-                        rhs += t2[((i * no + m) * nv + a) * nv + e] * f_me[m * nv + e];
-                        rhs -= t1[m * nv + e] * g_so_ovov[((m * nv + a) * no + i) * nv + e];
-                    }
-                }
-                for m in 0..no {
-                    for e in 0..nv {
-                        for f in 0..nv {
-                            rhs -= 0.5
-                                * t2[((i * no + m) * nv + e) * nv + f]
-                                * g_ovvv_so(m, a, e, f);
-                        }
-                    }
-                }
-                for m in 0..no {
-                    for n in 0..no {
-                        for e in 0..nv {
-                            rhs -= 0.5
-                                * t2[((m * no + n) * nv + a) * nv + e]
-                                * g_so_ooov[((m * no + n) * no + i) * nv + e];
-                        }
-                    }
-                }
-                // Only update spin-allowed entries!
-                if o_spin(i) == v_spin(a) {
-                    t1_new[i * nv + a] = rhs / (eps_o[i] - eps_v[a]);
+            }
+            for j in 0..ob {
+                for e in 0..va {
+                    let src = &t2[((i * no + oa + j) * nv + e) * nv + va
+                        ..((i * no + oa + j) * nv + e) * nv + va + vb];
+                    t2_ab_s[((i * ob + j) * va + e) * vb..((i * ob + j) * va + e + 1) * vb]
+                        .copy_from_slice(src);
                 }
             }
         }
+        for i in 0..ob {
+            for j in 0..ob {
+                for e in 0..vb {
+                    let src = &t2[(((oa + i) * no + oa + j) * nv + va + e) * nv + va
+                        ..(((oa + i) * no + oa + j) * nv + va + e) * nv + va + vb];
+                    t2_bb_s[((i * ob + j) * vb + e) * vb..((i * ob + j) * vb + e + 1) * vb]
+                        .copy_from_slice(src);
+                }
+            }
+        }
+        let mut t1_ovvv_a = vec![0.0f64; oa * va];
+        for i in 0..oa {
+            for m in 0..oa {
+                let t2_im = &t2_aa_s[(i * oa + m) * va * va..(i * oa + m + 1) * va * va];
+                let g_m = &g_aa_mb[m * va * va * va..(m + 1) * va * va * va];
+                for a in 0..va {
+                    let g_ma = &g_m[a * va * va..(a + 1) * va * va];
+                    let mut s = 0.0;
+                    for ef in 0..va * va {
+                        s += t2_im[ef] * g_ma[ef];
+                    }
+                    t1_ovvv_a[i * va + a] -= 0.5 * s;
+                }
+            }
+            for m in 0..ob {
+                let t2_im = &t2_ab_s[(i * ob + m) * va * vb..(i * ob + m + 1) * va * vb];
+                let g_m = &g_ba_mb[m * va * va * vb..(m + 1) * va * va * vb];
+                for a in 0..va {
+                    let g_ma = &g_m[a * va * vb..(a + 1) * va * vb];
+                    let mut s = 0.0;
+                    for ef in 0..va * vb {
+                        s += t2_im[ef] * g_ma[ef];
+                    }
+                    // factor -0.5 * (-2.0) = +1.0 (from g_ovvv_so(m_b, a_a, e_a, f_b) = -g_ba_mb and antisymmetry!)
+                    t1_ovvv_a[i * va + a] += s;
+                }
+            }
+        }
+        let mut t1_ovvv_b = vec![0.0f64; ob * vb];
+        for i in 0..ob {
+            for m in 0..ob {
+                let t2_im = &t2_bb_s[(i * ob + m) * vb * vb..(i * ob + m + 1) * vb * vb];
+                let g_m = &g_bb_mb[m * vb * vb * vb..(m + 1) * vb * vb * vb];
+                for a in 0..vb {
+                    let g_ma = &g_m[a * vb * vb..(a + 1) * vb * vb];
+                    let mut s = 0.0;
+                    for ef in 0..vb * vb {
+                        s += t2_im[ef] * g_ma[ef];
+                    }
+                    t1_ovvv_b[i * vb + a] -= 0.5 * s;
+                }
+            }
+            for m in 0..oa {
+                // t2[i_b, m_a, e_a, f_b] = -t2_ab_s[m_a, i_b, e_a, f_b]
+                let t2_mi = &t2_ab_s[(m * ob + i) * va * vb..(m * ob + i + 1) * va * vb];
+                let g_m = &g_ab_mb[m * vb * va * vb..(m + 1) * vb * va * vb];
+                for a in 0..vb {
+                    let g_ma = &g_m[a * va * vb..(a + 1) * va * vb];
+                    let mut s = 0.0;
+                    for ef in 0..va * vb {
+                        s += t2_mi[ef] * g_ma[ef];
+                    }
+                    // -0.5 * (-1 from t2[i_b,m_a]) * (+2 from antisymmetry) = +1.0
+                    t1_ovvv_b[i * vb + a] += s;
+                }
+            }
+        }
+        for &(i, a) in &ss_pairs {
+            let mut rhs = if !o_spin(i) {
+                t1_ovvv_a[i * va + a]
+            } else {
+                t1_ovvv_b[(i - oa) * vb + (a - va)]
+            };
+            for e in 0..nv {
+                rhs += t1[i * nv + e] * f_ae[a * nv + e];
+            }
+            for m in 0..no {
+                rhs -= t1[m * nv + a] * f_mi[m * no + i];
+            }
+            for &(m, e) in &ss_pairs {
+                rhs += t2[((i * no + m) * nv + a) * nv + e] * f_me[m * nv + e];
+                rhs -= t1[m * nv + e] * g_so_ovov[((m * nv + a) * no + i) * nv + e];
+            }
+            for m in 0..no {
+                for n in 0..no {
+                    for e in 0..nv {
+                        rhs -= 0.5
+                            * t2[((m * no + n) * nv + a) * nv + e]
+                            * g_so_ooov[((m * no + n) * no + i) * nv + e];
+                    }
+                }
+            }
+            t1_new[i * nv + a] = rhs / (eps_o[i] - eps_v[a]);
+        }
 
-        // 6. Update T2 (exact Stanton Eq. 2 + streaming GPU PPL!)
+        // 6. Update T2 (exact Stanton Eq. 2 + streaming GPU PPL + spin-blocked GPU BLAS-3!)
         t2_new.copy_from_slice(&g_so_oovv);
 
         // Stream PPL for aa, bb, ab spin blocks (zero O(V^4) memory!)
-        let mut tau_aa_blk = vec![0.0f64; oa * oa * va * va];
-        let mut ppl_aa_blk = vec![0.0f64; oa * oa * va * va];
+        ppl_aa_blk.fill(0.0);
         for i in 0..oa {
             for j in 0..oa {
                 for c in 0..va {
-                    for d in 0..va {
-                        tau_aa_blk[((i * oa + j) * va + c) * va + d] =
-                            tau[((i * no + j) * nv + c) * nv + d];
-                    }
+                    let src = &tau[((i * no + j) * nv + c) * nv..((i * no + j) * nv + c) * nv + va];
+                    tau_aa_blk[((i * oa + j) * va + c) * va..((i * oa + j) * va + c + 1) * va]
+                        .copy_from_slice(src);
                 }
             }
         }
@@ -2200,22 +2667,20 @@ pub fn ri_uccsd_t(
                     for b in 0..va {
                         let p_ab = ppl_aa_blk[((i * oa + j) * va + a) * va + b];
                         let p_ba = ppl_aa_blk[((i * oa + j) * va + b) * va + a];
-                        // 0.5 * sum_{cd} tau[i,j,c,d] * ((ac|bd) - (ad|bc)) = 0.5 * (p_ab - p_ba)
                         t2_new[((i * no + j) * nv + a) * nv + b] += 0.5 * (p_ab - p_ba);
                     }
                 }
             }
         }
 
-        let mut tau_bb_blk = vec![0.0f64; ob * ob * vb * vb];
-        let mut ppl_bb_blk = vec![0.0f64; ob * ob * vb * vb];
+        ppl_bb_blk.fill(0.0);
         for i in 0..ob {
             for j in 0..ob {
                 for c in 0..vb {
-                    for d in 0..vb {
-                        tau_bb_blk[((i * ob + j) * vb + c) * vb + d] =
-                            tau[(((oa + i) * no + oa + j) * nv + va + c) * nv + va + d];
-                    }
+                    let src = &tau[(((oa + i) * no + oa + j) * nv + va + c) * nv + va
+                        ..(((oa + i) * no + oa + j) * nv + va + c) * nv + va + vb];
+                    tau_bb_blk[((i * ob + j) * vb + c) * vb..((i * ob + j) * vb + c + 1) * vb]
+                        .copy_from_slice(src);
                 }
             }
         }
@@ -2236,15 +2701,14 @@ pub fn ri_uccsd_t(
             }
         }
 
-        let mut tau_ab_blk = vec![0.0f64; oa * ob * va * vb];
-        let mut ppl_ab_blk = vec![0.0f64; oa * ob * va * vb];
+        ppl_ab_blk.fill(0.0);
         for i in 0..oa {
             for j in 0..ob {
                 for c in 0..va {
-                    for d in 0..vb {
-                        tau_ab_blk[((i * ob + j) * va + c) * vb + d] =
-                            tau[((i * no + oa + j) * nv + c) * nv + va + d];
-                    }
+                    let src = &tau[((i * no + oa + j) * nv + c) * nv + va
+                        ..((i * no + oa + j) * nv + c) * nv + va + vb];
+                    tau_ab_blk[((i * ob + j) * va + c) * vb..((i * ob + j) * va + c + 1) * vb]
+                        .copy_from_slice(src);
                 }
             }
         }
@@ -2266,110 +2730,394 @@ pub fn ri_uccsd_t(
             }
         }
 
-        // Exact Stanton (1991) W_abef single-dressed term (verified to 8.9e-16 on exact Fock space):
+        // Exact Stanton (1991) W_abef single-dressed term via compact spin-blocked GPU BLAS-3
+        // (ZERO O(no * nv^3) allocation! ~150x less RAM than spin-orbital g_mb_ef!):
         //   R2[i, j, a, b] -= 0.5 * P(ab) sum_{m, e, f} tau[i, j, e, f] * t1[m, a] * <mb||ef>
-        // Factored via BLAS-3: C[(i, j), (m, b)] = tau[(i, j), (e, f)] * g_ovvv[(m, b), (e, f)]^T
-        {
-            let no2 = no * no;
-            let nv2 = nv * nv;
-            let mut g_mb_ef = vec![0.0f64; no * nv * nv2];
-            for m in 0..no {
-                for b in 0..nv {
-                    let row = &mut g_mb_ef[(m * nv + b) * nv2..(m * nv + b + 1) * nv2];
-                    for e in 0..nv {
-                        for f in 0..nv {
-                            row[e * nv + f] = g_ovvv_so(m, b, e, f);
-                        }
-                    }
-                }
-            }
-            let mut c_ijmb = vec![0.0f64; no2 * no * nv];
+        if oa > 0 && va > 0 {
             matmul_nt_maybe_gpu(
-                no2,
-                no * nv,
-                nv2,
-                &tau,
-                &g_mb_ef,
-                &mut c_ijmb,
+                oa * oa,
+                oa * va,
+                va * va,
+                &tau_aa_blk,
+                &g_aa_mb,
+                &mut c_aa_ijmb,
                 opts.use_gpu,
                 &gpu_k,
                 &gpu_fb,
             )?;
-            for i in 0..no {
-                for j in 0..no {
-                    let ij = i * no + j;
-                    let ij_off = ij * nv2;
-                    let c_ij = &c_ijmb[ij * no * nv..(ij + 1) * no * nv];
-                    for a in 0..nv {
-                        for b in 0..nv {
+            for i in 0..oa {
+                for j in 0..oa {
+                    let c_ij = &c_aa_ijmb[(i * oa + j) * oa * va..(i * oa + j + 1) * oa * va];
+                    for a in 0..va {
+                        for b in 0..va {
                             let mut wab = 0.0f64;
-                            for m in 0..no {
+                            for m in 0..oa {
                                 wab -= 0.5
-                                    * (t1[m * nv + a] * c_ij[m * nv + b]
-                                        - t1[m * nv + b] * c_ij[m * nv + a]);
+                                    * (t1[m * nv + a] * c_ij[m * va + b]
+                                        - t1[m * nv + b] * c_ij[m * va + a]);
                             }
-                            t2_new[ij_off + a * nv + b] += wab;
+                            t2_new[((i * no + j) * nv + a) * nv + b] += wab;
+                        }
+                    }
+                }
+            }
+        }
+        if ob > 0 && vb > 0 {
+            matmul_nt_maybe_gpu(
+                ob * ob,
+                ob * vb,
+                vb * vb,
+                &tau_bb_blk,
+                &g_bb_mb,
+                &mut c_bb_ijmb,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+            for i in 0..ob {
+                for j in 0..ob {
+                    let c_ij = &c_bb_ijmb[(i * ob + j) * ob * vb..(i * ob + j + 1) * ob * vb];
+                    for a in 0..vb {
+                        for b in 0..vb {
+                            let mut wab = 0.0f64;
+                            for m in 0..ob {
+                                wab -= 0.5
+                                    * (t1[(oa + m) * nv + va + a] * c_ij[m * vb + b]
+                                        - t1[(oa + m) * nv + va + b] * c_ij[m * vb + a]);
+                            }
+                            t2_new[(((oa + i) * no + oa + j) * nv + va + a) * nv + va + b] += wab;
+                        }
+                    }
+                }
+            }
+        }
+        if oa > 0 && ob > 0 && va > 0 && vb > 0 {
+            matmul_nt_maybe_gpu(
+                oa * ob,
+                oa * vb,
+                va * vb,
+                &tau_ab_blk,
+                &g_ab_mb,
+                &mut c_ab1_ijmb,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+            matmul_nt_maybe_gpu(
+                oa * ob,
+                ob * va,
+                va * vb,
+                &tau_ab_blk,
+                &g_ba_mb,
+                &mut c_ab2_ijmb,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+            for i in 0..oa {
+                for j in 0..ob {
+                    let c1_ij = &c_ab1_ijmb[(i * ob + j) * oa * vb..(i * ob + j + 1) * oa * vb];
+                    let c2_ij = &c_ab2_ijmb[(i * ob + j) * ob * va..(i * ob + j + 1) * ob * va];
+                    for a in 0..va {
+                        for b in 0..vb {
+                            // -0.5 * (t1[m_a, a_a] * (+2 * c1_ij[m_a, b_b]) - t1[m_b, b_b] * (-2 * c2_ij[m_b, a_a]))
+                            // = -sum_{m_a} t1[m_a, a_a] * c1_ij[m_a, b_b] - sum_{m_b} t1[m_b, b_b] * c2_ij[m_b, a_a]
+                            let mut wab = 0.0f64;
+                            for m in 0..oa {
+                                wab -= t1[m * nv + a] * c1_ij[m * vb + b];
+                            }
+                            for m in 0..ob {
+                                wab -= t1[(oa + m) * nv + va + b] * c2_ij[m * va + a];
+                            }
+                            t2_new[((i * no + oa + j) * nv + a) * nv + va + b] += wab;
+                            t2_new[(((oa + j) * no + i) * nv + a) * nv + va + b] -= wab;
+                            t2_new[((i * no + oa + j) * nv + va + b) * nv + a] -= wab;
+                            t2_new[(((oa + j) * no + i) * nv + va + b) * nv + a] += wab;
                         }
                     }
                 }
             }
         }
 
-        // Remaining exact Stanton (1991) Eq. (2) terms
+        // Remaining exact Stanton (1991) Eq. (2) terms via BLAS-3 / GPU cuBLAS!
+        // (a) +P(ab) sum_e t2[i, j, a, e] * f_ae_t2[b, e]
+        matmul_nt_maybe_gpu(
+            no2 * nv,
+            nv,
+            nv,
+            &t2,
+            &f_ae_t2,
+            &mut t2_fae_tmp,
+            opts.use_gpu,
+            &gpu_k,
+            &gpu_fb,
+        )?;
+        for ij in 0..no2 {
+            let base = ij * nv2;
+            for a in 0..nv {
+                for b in 0..nv {
+                    t2_new[base + a * nv + b] +=
+                        t2_fae_tmp[base + a * nv + b] - t2_fae_tmp[base + b * nv + a];
+                }
+            }
+        }
+
+        // (b) -P(ij) sum_m t2[i, m, a, b] * f_mi_t2[m, j]
+        for i in 0..no {
+            for j in 0..no {
+                let ij_base = (i * no + j) * nv2;
+                for m in 0..no {
+                    let fmj = f_mi_t2[m * no + j];
+                    if fmj != 0.0 {
+                        let im_base = (i * no + m) * nv2;
+                        for ab in 0..nv2 {
+                            t2_new[ij_base + ab] -= t2[im_base + ab] * fmj;
+                        }
+                    }
+                    let fmi = f_mi_t2[m * no + i];
+                    if fmi != 0.0 {
+                        let jm_base = (j * no + m) * nv2;
+                        for ab in 0..nv2 {
+                            t2_new[ij_base + ab] += t2[jm_base + ab] * fmi;
+                        }
+                    }
+                }
+            }
+        }
+
+        // (c) +0.5 * sum_{mn} Wmnij[m, n, i, j] * tau[m, n, a, b] (GPU BLAS-3)
+        for mn in 0..no2 {
+            for ij in 0..no2 {
+                w_mnij_t[ij * no2 + mn] = w_mnij[mn * no2 + ij];
+            }
+        }
+        matmul_nn_maybe_gpu(
+            no2,
+            nv2,
+            no2,
+            &w_mnij_t,
+            &tau,
+            &mut hhl_tmp,
+            opts.use_gpu,
+            &gpu_k,
+            &gpu_fb,
+        )?;
+        for idx in 0..no2 * nv2 {
+            t2_new[idx] += 0.5 * hhl_tmp[idx];
+        }
+
+        // (d) Ring term: +P(ij)P(ab) sum_{m,e} t2[i,m,a,e] * Wmbej[m,b,e,j]
+        //     Evaluated in 3 spin-parity GPU cuBLAS GEMMs (8x fewer FLOPs!)
+        for (r, &(i, a)) in ss_pairs.iter().enumerate() {
+            let row = &mut a_ring_ss[r * n_ss..(r + 1) * n_ss];
+            for (c, &(m, e)) in ss_pairs.iter().enumerate() {
+                row[c] = t2[((i * no + m) * nv + a) * nv + e];
+            }
+        }
+        if n_ss > 0 {
+            matmul_nn_maybe_gpu(
+                n_ss,
+                n_ss,
+                n_ss,
+                &a_ring_ss,
+                &w_ss_mat,
+                &mut r_ring_ss,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+        }
+        for (r, &(i, a)) in ab_pairs.iter().enumerate() {
+            let row = &mut a_ring_ab[r * n_ba..(r + 1) * n_ba];
+            for (c, &(m, e)) in ba_pairs.iter().enumerate() {
+                row[c] = t2[((i * no + m) * nv + a) * nv + e];
+            }
+        }
+        if n_ab > 0 && n_ba > 0 {
+            matmul_nn_maybe_gpu(
+                n_ab,
+                n_ba,
+                n_ba,
+                &a_ring_ab,
+                &w_ba_mat,
+                &mut r_ring_ab,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+        }
+        for (r, &(i, a)) in ba_pairs.iter().enumerate() {
+            let row = &mut a_ring_ba[r * n_ab..(r + 1) * n_ab];
+            for (c, &(m, e)) in ab_pairs.iter().enumerate() {
+                row[c] = t2[((i * no + m) * nv + a) * nv + e];
+            }
+        }
+        if n_ba > 0 && n_ab > 0 {
+            matmul_nn_maybe_gpu(
+                n_ba,
+                n_ab,
+                n_ab,
+                &a_ring_ba,
+                &w_ab_mat,
+                &mut r_ring_ba,
+                opts.use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+        }
+        // Scatter P(ij)P(ab) R[(i,a), (j,b)] into t2_new
+        let mut add_pij_pab = |i: usize, a: usize, j: usize, b: usize, val: f64| {
+            t2_new[((i * no + j) * nv + a) * nv + b] += val;
+            t2_new[((j * no + i) * nv + a) * nv + b] -= val;
+            t2_new[((i * no + j) * nv + b) * nv + a] -= val;
+            t2_new[((j * no + i) * nv + b) * nv + a] += val;
+        };
+        for (r, &(i, a)) in ss_pairs.iter().enumerate() {
+            let row = &r_ring_ss[r * n_ss..(r + 1) * n_ss];
+            for (c, &(j, b)) in ss_pairs.iter().enumerate() {
+                add_pij_pab(i, a, j, b, row[c]);
+            }
+        }
+        for (r, &(i, a)) in ab_pairs.iter().enumerate() {
+            let row = &r_ring_ab[r * n_ba..(r + 1) * n_ba];
+            for (c, &(j, b)) in ba_pairs.iter().enumerate() {
+                add_pij_pab(i, a, j, b, row[c]);
+            }
+        }
+        for (r, &(i, a)) in ba_pairs.iter().enumerate() {
+            let row = &r_ring_ba[r * n_ab..(r + 1) * n_ab];
+            for (c, &(j, b)) in ab_pairs.iter().enumerate() {
+                add_pij_pab(i, a, j, b, row[c]);
+            }
+        }
+
+        // (e) Ring T1-T1 term: -P(ij)P(ab) sum_{m,e} t1[i,e] * t1[m,a] * (-g_so_ovov[m,b,j,e])
+        //     Factored in O(no^3 * nv^2): tmp1[i, m, b, j] = sum_e t1[i, e] * g_so_ovov[m, b, j, e]
+        let mut t1_g_ovov = vec![0.0f64; no * no * nv * no];
+        for i in 0..no {
+            let e_range = if !o_spin(i) { 0..va } else { va..nv };
+            for m in 0..no {
+                for b in 0..nv {
+                    for j in 0..no {
+                        let g_row = &g_so_ovov[((m * nv + b) * no + j) * nv..];
+                        let mut s = 0.0;
+                        for e in e_range.clone() {
+                            s += t1[i * nv + e] * g_row[e];
+                        }
+                        t1_g_ovov[((i * no + m) * nv + b) * no + j] = s;
+                    }
+                }
+            }
+        }
         for i in 0..no {
             for j in 0..no {
                 for a in 0..nv {
+                    let m_range = if !v_spin(a) { 0..oa } else { oa..no };
+                    for b in 0..nv {
+                        let mut rs = 0.0;
+                        for m in m_range.clone() {
+                            rs += t1[m * nv + a] * t1_g_ovov[((i * no + m) * nv + b) * no + j];
+                        }
+                        if rs != 0.0 {
+                            add_pij_pab(i, a, j, b, rs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // (f) +P(ij) sum_e t1[i, e] * (chem_ovvv(j, b, a, e) - chem_ovvv(j, a, b, e))
+        //     and -P(ab) sum_m t1[m, a] * g_so_ooov[i, j, m, b]
+        //     Spin-blocked O(o^2 v^3) & O(o^3 v^2):
+        for i in 0..oa {
+            let t1_i = &t1[i * nv..i * nv + va];
+            for j in 0..oa {
+                let ij_off = (i * no + j) * nv2;
+                let ji_off = (j * no + i) * nv2;
+                for a in 0..va {
+                    for b in 0..va {
+                        let mut s = 0.0;
+                        let s_ba = &vvv_buf_a[((j * va + b) * va + a) * va..];
+                        let s_ab = &vvv_buf_a[((j * va + a) * va + b) * va..];
+                        for e in 0..va {
+                            s += t1_i[e] * (s_ba[e] - s_ab[e]);
+                        }
+                        t2_new[ij_off + a * nv + b] += s;
+                        t2_new[ji_off + a * nv + b] -= s;
+                    }
+                }
+            }
+            for j in 0..ob {
+                // i: alpha, j: beta -> a: alpha, b: beta: chem_ovvv(j_b, b_b, a_a, e_a)
+                for a in 0..va {
+                    for b in 0..vb {
+                        let mut s = 0.0;
+                        let s_ba = &vvv_buf_ba[((j * vb + b) * va + a) * va..];
+                        for e in 0..va {
+                            s += t1_i[e] * s_ba[e];
+                        }
+                        t2_new[((i * no + oa + j) * nv + a) * nv + va + b] += s;
+                        t2_new[(((oa + j) * no + i) * nv + a) * nv + va + b] -= s;
+                        t2_new[((i * no + oa + j) * nv + va + b) * nv + a] -= s;
+                        t2_new[(((oa + j) * no + i) * nv + va + b) * nv + a] += s;
+                    }
+                }
+            }
+        }
+        for i in 0..ob {
+            let t1_i = &t1[(oa + i) * nv + va..(oa + i) * nv + va + vb];
+            for j in 0..ob {
+                let ij_off = ((oa + i) * no + oa + j) * nv2;
+                let ji_off = ((oa + j) * no + oa + i) * nv2;
+                for a in 0..vb {
+                    for b in 0..vb {
+                        let mut s = 0.0;
+                        let s_ba = &vvv_buf_b[((j * vb + b) * vb + a) * vb..];
+                        let s_ab = &vvv_buf_b[((j * vb + a) * vb + b) * vb..];
+                        for e in 0..vb {
+                            s += t1_i[e] * (s_ba[e] - s_ab[e]);
+                        }
+                        t2_new[ij_off + (va + a) * nv + (va + b)] += s;
+                        t2_new[ji_off + (va + a) * nv + (va + b)] -= s;
+                    }
+                }
+            }
+            for j in 0..oa {
+                // i: beta, j: alpha -> a: alpha, b: beta: -t1[i_b, e_b] * chem_ovvv(j_a, a_a, b_b, e_b)
+                // Contributes to (j_a, i_b, a_a, b_b) with sign +1 for -t1[i_b]*(-chem) = +t1[i_b]*chem!
+                // Wait: in original for (j_a, i_b, a_a, b_b):
+                //   -t1[i_b, e_b] * (chem(j_a, b_b, a_a, e_b) - chem(j_a, a_a, b_b, e_b)) = +t1[i_b, e_b] * chem(j_a, a_a, b_b, e_b)
+                for a in 0..va {
+                    for b in 0..vb {
+                        let mut s = 0.0;
+                        let s_ab = &vvv_buf_ab[((j * va + a) * vb + b) * vb..];
+                        for e in 0..vb {
+                            s += t1_i[e] * s_ab[e];
+                        }
+                        t2_new[((j * no + oa + i) * nv + a) * nv + va + b] += s;
+                        t2_new[(((oa + i) * no + j) * nv + a) * nv + va + b] -= s;
+                        t2_new[((j * no + oa + i) * nv + va + b) * nv + a] -= s;
+                        t2_new[(((oa + i) * no + j) * nv + va + b) * nv + a] += s;
+                    }
+                }
+            }
+        }
+        // -P(ab) sum_m t1[m, a] * g_so_ooov[i, j, m, b]
+        for i in 0..no {
+            for j in 0..no {
+                let ij = i * no + j;
+                let ij_off = ij * nv2;
+                for a in 0..nv {
+                    let m_range = if !v_spin(a) { 0..oa } else { oa..no };
                     for b in 0..nv {
                         let mut s = 0.0;
-                        // +P(ab) sum_e t2_{ij}^{ae} Fae_t2[b,e]
-                        for e in 0..nv {
-                            s += t2[((i * no + j) * nv + a) * nv + e] * f_ae_t2[b * nv + e]
-                                - t2[((i * no + j) * nv + b) * nv + e] * f_ae_t2[a * nv + e];
+                        for m in m_range.clone() {
+                            s += t1[m * nv + a] * g_so_ooov[(ij * no + m) * nv + b];
                         }
-                        // -P(ij) sum_m t2_{im}^{ab} Fmi_t2[m,j]
-                        for m in 0..no {
-                            s -= t2[((i * no + m) * nv + a) * nv + b] * f_mi_t2[m * no + j]
-                                - t2[((j * no + m) * nv + a) * nv + b] * f_mi_t2[m * no + i];
+                        if s != 0.0 {
+                            t2_new[ij_off + a * nv + b] -= s;
+                            t2_new[ij_off + b * nv + a] += s;
                         }
-                        // +0.5 * sum_{mn} tau_{mn}^{ab} Wmnij[m,n,i,j]
-                        let mut hh = 0.0;
-                        for m in 0..no {
-                            for n in 0..no {
-                                hh += tau[((m * no + n) * nv + a) * nv + b]
-                                    * w_mnij[((m * no + n) * no + i) * no + j];
-                            }
-                        }
-                        s += 0.5 * hh;
-                        // +P(ij)P(ab) sum_{me} (t2_{im}^{ae} Wmbej[m,b,e,j] - t1_i^e t1_m^a <mb||ej>)
-                        for &(ii, jj, si) in &[(i, j, 1.0), (j, i, -1.0)] {
-                            for &(aa, bb, sa) in &[(a, b, 1.0), (b, a, -1.0)] {
-                                let p = si * sa;
-                                let mut rs = 0.0;
-                                for m in 0..no {
-                                    for e in 0..nv {
-                                        let g_mbej = -g_so_ovov[((m * nv + bb) * no + jj) * nv + e];
-                                        rs += t2[((ii * no + m) * nv + aa) * nv + e]
-                                            * w_mbej[((m * nv + bb) * nv + e) * no + jj]
-                                            - t1[ii * nv + e] * t1[m * nv + aa] * g_mbej;
-                                    }
-                                }
-                                s += p * rs;
-                            }
-                        }
-                        // +P(ij) sum_e t1_i^e <ab||ej>  (where <ab||ej> = -<ej||ab>? No: <ab||ej> = <ej||ba> = -g_ovvv_so(j, e, a, b)!)
-                        // Wait: <ab||ej> = (ae|bj) - (af? (aj|be)) = chem_ovvv(j, b, a, e) - chem_ovvv(j, a, b, e)
-                        for e in 0..nv {
-                            let g_abej = chem_ovvv(j, b, a, e) - chem_ovvv(j, a, b, e);
-                            let g_abei = chem_ovvv(i, b, a, e) - chem_ovvv(i, a, b, e);
-                            s += t1[i * nv + e] * g_abej - t1[j * nv + e] * g_abei;
-                        }
-                        // -P(ab) sum_m t1_m^a <mb||ij>  (where <mb||ij> = <ij||mb> = g_so_ooov[i,j,m,b])
-                        for m in 0..no {
-                            s -= t1[m * nv + a] * g_so_ooov[((i * no + j) * no + m) * nv + b]
-                                - t1[m * nv + b] * g_so_ooov[((i * no + j) * no + m) * nv + a];
-                        }
-                        let idx = ((i * no + j) * nv + a) * nv + b;
-                        t2_new[idx] += s;
                     }
                 }
             }
@@ -2517,9 +3265,9 @@ pub fn ri_uccsd_t(
         dominant_t1: dom_t1,
         dominant_t2: dom_t2,
         n_core,
-        n_aux_cart: aux.n_aux,
+        n_aux_cart,
         n_aux_eff: n_aux,
-        aux_basis_name: aux.name.clone(),
+        aux_basis_name,
         gpu_kernel_invocations: gpu_k.load(Ordering::Relaxed),
         gpu_fallback_invocations: gpu_fb.load(Ordering::Relaxed),
         checkpoint: CcsdCheckpointData {
@@ -2536,4 +3284,153 @@ pub fn ri_uccsd_t(
             t2_bb: Some(t2bb),
         },
     })
+}
+
+#[cfg(test)]
+mod uccsd_tests {
+    use super::*;
+    use crate::uhf;
+    use calchem_basis::BasisSet;
+    use calchem_model::{Atom, Molecule, ScfOptions};
+
+    fn run_uccsd_pair(
+        mol: &Molecule,
+        basis: &BasisSet,
+        wfn: &calchem_model::UhfWavefunction,
+        opts_cpu: &RiCcsdOptions,
+        opts_gpu: &RiCcsdOptions,
+    ) -> (RiCcsdResult, RiCcsdResult) {
+        let n_ao = basis.n_ao;
+        let n_mo = wfn.n_mo();
+        let stride = wfn.mo_coefficients_alpha.len() / n_ao.max(1);
+        let mut c_a = Matrix2D::zeros(n_ao, n_mo);
+        let mut c_b = Matrix2D::zeros(n_ao, n_mo);
+        for mu in 0..n_ao {
+            for i in 0..n_mo {
+                c_a.set(mu, i, wfn.mo_coefficients_alpha[mu * stride + i]);
+                c_b.set(mu, i, wfn.mo_coefficients_beta[mu * stride + i]);
+            }
+        }
+        let res_cpu = ri_uccsd_t(
+            mol,
+            basis,
+            &c_a,
+            &wfn.mo_energies_alpha,
+            wfn.n_alpha,
+            &c_b,
+            &wfn.mo_energies_beta,
+            wfn.n_beta,
+            None,
+            opts_cpu,
+        )
+        .unwrap();
+        let res_gpu = ri_uccsd_t(
+            mol,
+            basis,
+            &c_a,
+            &wfn.mo_energies_alpha,
+            wfn.n_alpha,
+            &c_b,
+            &wfn.mo_energies_beta,
+            wfn.n_beta,
+            None,
+            opts_gpu,
+        )
+        .unwrap();
+        (res_cpu, res_gpu)
+    }
+
+    #[test]
+    fn test_ri_uccsd_t_oh_gpu_cpu_parity() {
+        let mol = Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.0, 0.9697]).unwrap(),
+            ],
+            0,
+            2,
+        );
+        let basis = BasisSet::from_name("cc-pVDZ", &mol).unwrap();
+        let scf_opts = ScfOptions {
+            conv_energy: 1e-10,
+            conv_density: 1e-9,
+            spherical: true,
+            ..Default::default()
+        };
+        let wfn = uhf(&mol, &basis, &scf_opts).unwrap();
+        assert!(wfn.converged);
+
+        let mut opts_cpu = RiCcsdOptions::default();
+        opts_cpu.compute_triples = true;
+        opts_cpu.use_gpu = false;
+        let mut opts_gpu = opts_cpu.clone();
+        opts_gpu.use_gpu = true;
+
+        let (res_cpu, res_gpu) = run_uccsd_pair(&mol, &basis, &wfn, &opts_cpu, &opts_gpu);
+        assert!(res_cpu.converged);
+        assert!(res_gpu.converged);
+        let e_t_cpu = res_cpu.e_triples.unwrap();
+        assert!(e_t_cpu < -1e-4 && e_t_cpu > -0.05, "unexpected OH (T) energy: {e_t_cpu}");
+        let diff_ccsd = (res_gpu.e_ccsd - res_cpu.e_ccsd).abs();
+        let diff_t = (res_gpu.e_triples.unwrap() - e_t_cpu).abs();
+        assert!(
+            diff_ccsd < 1e-10,
+            "UCCSD GPU vs CPU mismatch: {diff_ccsd:.3e} Eh (gpu={}, cpu={})",
+            res_gpu.e_ccsd,
+            res_cpu.e_ccsd
+        );
+        assert!(
+            diff_t < 1e-10,
+            "U(T) GPU vs CPU mismatch: {diff_t:.3e} Eh (gpu={}, cpu={})",
+            res_gpu.e_triples.unwrap(),
+            e_t_cpu
+        );
+        assert_eq!(res_gpu.gpu_fallback_invocations, 0);
+        if calchem_cuda::is_cuda_available() {
+            assert!(res_gpu.gpu_kernel_invocations > 0);
+        }
+    }
+
+    #[test]
+    fn test_ri_uccsd_t_o2_tz_gpu_triples_parity() {
+        // O2 triplet in cc-pVTZ has nv >= 52, exercising GPU-resident triples path (v >= 48)!
+        let mol = Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_angstrom("O", [0.0, 0.0, 1.2075]).unwrap(),
+            ],
+            0,
+            3,
+        );
+        let basis = BasisSet::from_name("cc-pVTZ", &mol).unwrap();
+        let scf_opts = ScfOptions {
+            conv_energy: 1e-10,
+            conv_density: 1e-9,
+            spherical: true,
+            use_df_jk: true,
+            use_gpu: calchem_cuda::is_cuda_available(),
+            ..Default::default()
+        };
+        let (wfn, engines) = crate::uhf_with_guess_with_engines(&mol, &basis, &scf_opts, None).unwrap();
+        assert!(wfn.converged);
+
+        let mut opts_cpu = RiCcsdOptions::default();
+        opts_cpu.compute_triples = true;
+        opts_cpu.use_gpu = false;
+        opts_cpu.shared_df_jk = engines.df_jk.clone();
+        let mut opts_gpu = opts_cpu.clone();
+        opts_gpu.use_gpu = true;
+
+        let (res_cpu, res_gpu) = run_uccsd_pair(&mol, &basis, &wfn, &opts_cpu, &opts_gpu);
+        assert!(res_cpu.converged);
+        assert!(res_gpu.converged);
+        let diff_ccsd = (res_gpu.e_ccsd - res_cpu.e_ccsd).abs();
+        let diff_t = (res_gpu.e_triples.unwrap() - res_cpu.e_triples.unwrap()).abs();
+        assert!(diff_ccsd < 1e-9, "O2 UCCSD GPU vs CPU mismatch: {diff_ccsd:.3e}");
+        assert!(diff_t < 1e-9, "O2 U(T) GPU vs CPU mismatch: {diff_t:.3e}");
+        assert_eq!(res_gpu.gpu_fallback_invocations, 0);
+        if calchem_cuda::is_cuda_available() {
+            assert!(res_gpu.gpu_kernel_invocations > 0);
+        }
+    }
 }

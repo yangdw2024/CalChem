@@ -27,7 +27,7 @@ struct AuxShellGpu {
 
 struct AuxPrimGpu {
     double gamma_p;
-    double cp_norm[10];
+    double cp_norm[15];
 };
 
 struct ShellPair3CGpu {
@@ -46,8 +46,8 @@ struct PrimPair3CGpu {
     double qc[3];
     double qd[3];
     double two_pi25_kab_over_q;
-    double ci_norm[6];
-    double cj_norm[6];
+    double ci_norm[10];
+    double cj_norm[10];
 };
 
 struct AoShellGpu {
@@ -7176,6 +7176,45 @@ __device__ __forceinline__ void boys_batch_dev(int max_m, double t, double* out)
     }
 }
 
+__device__ __forceinline__ void boys_batch_highm_dev(int max_m, double t, double* out) {
+    if (t < 1e-10) {
+        for (int m = 0; m <= max_m; ++m) {
+            double dm = (double)(2 * m);
+            out[m] = 1.0 / (dm + 1.0) - t / (dm + 3.0) + 0.5 * t * t / (dm + 5.0);
+        }
+        return;
+    }
+    if (t >= 35.0) {
+        const double inv_2t = 0.5 / t;
+        out[0] = 0.5 * sqrt(3.14159265358979323846 / t);
+        for (int m = 1; m <= max_m; ++m) {
+            out[m] = (double)(2 * m - 1) * out[m - 1] * inv_2t;
+        }
+        return;
+    }
+    if (t >= 18.0) {
+        const double inv_2t = 0.5 / t;
+        const double exp_mt = exp(-t);
+        out[0] = 0.5 * sqrt(3.14159265358979323846 / t) * erf(sqrt(t));
+        for (int m = 1; m <= max_m; ++m) {
+            out[m] = ((double)(2 * m - 1) * out[m - 1] - exp_mt) * inv_2t;
+        }
+        return;
+    }
+    const double exp_mt = exp(-t);
+    const double two_t = 2.0 * t;
+    const int m_top = max_m + 54;
+    double fm = 0.0;
+    for (int m = m_top; m > max_m; --m) {
+        fm = (two_t * fm + exp_mt) / (double)(2 * m - 1);
+    }
+    out[max_m] = fm;
+    for (int m = max_m; m >= 1; --m) {
+        fm = (two_t * fm + exp_mt) / (double)(2 * m - 1);
+        out[m - 1] = fm;
+    }
+}
+
 __device__ __forceinline__ void boys_batch_table_f64(
     int max_m,
     double rho,
@@ -7288,14 +7327,14 @@ __device__ __forceinline__ void boys_batch_table_f32(
     }
 }
 
-// Static table of 35 components for L <= 4
+// Static table of 84 components for L <= 6 (indices 0..34 match L <= 4)
 struct Comp3C {
     signed char x, y, z, L;
     signed char axis, n_k, idx1, idx2;
     signed char sub[3];
 };
 
-__constant__ const Comp3C COMPS_3C[35] = {
+__constant__ const Comp3C COMPS_3C[84] = {
     {0, 0, 0, 0, 0, 0, 0, -1, {-1, -1, -1}}, // 0: (0,0,0)
     {1, 0, 0, 1, 0, 0, 0, -1, {0, -1, -1}}, // 1: (1,0,0)
     {0, 1, 0, 1, 1, 0, 0, -1, {-1, 0, -1}}, // 2: (0,1,0)
@@ -7331,9 +7370,58 @@ __constant__ const Comp3C COMPS_3C[35] = {
     {0, 2, 2, 4, 1, 1, 18, 9, {-1, 18, 17}}, // 32: (0,2,2)
     {0, 1, 3, 4, 1, 0, 19, -1, {-1, 19, 18}}, // 33: (0,1,3)
     {0, 0, 4, 4, 2, 3, 19, 9, {-1, -1, 19}}, // 34: (0,0,4)
+    {5, 0, 0, 5, 0, 4, 20, 10, {20, -1, -1}}, // 35: (5,0,0)
+    {4, 1, 0, 5, 0, 3, 21, 11, {21, 20, -1}}, // 36: (4,1,0)
+    {4, 0, 1, 5, 0, 3, 22, 12, {22, -1, 20}}, // 37: (4,0,1)
+    {3, 2, 0, 5, 0, 2, 23, 13, {23, 21, -1}}, // 38: (3,2,0)
+    {3, 1, 1, 5, 0, 2, 24, 14, {24, 22, 21}}, // 39: (3,1,1)
+    {3, 0, 2, 5, 0, 2, 25, 15, {25, -1, 22}}, // 40: (3,0,2)
+    {2, 3, 0, 5, 0, 1, 26, 16, {26, 23, -1}}, // 41: (2,3,0)
+    {2, 2, 1, 5, 0, 1, 27, 17, {27, 24, 23}}, // 42: (2,2,1)
+    {2, 1, 2, 5, 0, 1, 28, 18, {28, 25, 24}}, // 43: (2,1,2)
+    {2, 0, 3, 5, 0, 1, 29, 19, {29, -1, 25}}, // 44: (2,0,3)
+    {1, 4, 0, 5, 0, 0, 30, -1, {30, 26, -1}}, // 45: (1,4,0)
+    {1, 3, 1, 5, 0, 0, 31, -1, {31, 27, 26}}, // 46: (1,3,1)
+    {1, 2, 2, 5, 0, 0, 32, -1, {32, 28, 27}}, // 47: (1,2,2)
+    {1, 1, 3, 5, 0, 0, 33, -1, {33, 29, 28}}, // 48: (1,1,3)
+    {1, 0, 4, 5, 0, 0, 34, -1, {34, -1, 29}}, // 49: (1,0,4)
+    {0, 5, 0, 5, 1, 4, 30, 16, {-1, 30, -1}}, // 50: (0,5,0)
+    {0, 4, 1, 5, 1, 3, 31, 17, {-1, 31, 30}}, // 51: (0,4,1)
+    {0, 3, 2, 5, 1, 2, 32, 18, {-1, 32, 31}}, // 52: (0,3,2)
+    {0, 2, 3, 5, 1, 1, 33, 19, {-1, 33, 32}}, // 53: (0,2,3)
+    {0, 1, 4, 5, 1, 0, 34, -1, {-1, 34, 33}}, // 54: (0,1,4)
+    {0, 0, 5, 5, 2, 4, 34, 19, {-1, -1, 34}}, // 55: (0,0,5)
+    {6, 0, 0, 6, 0, 5, 35, 20, {35, -1, -1}}, // 56: (6,0,0)
+    {5, 1, 0, 6, 0, 4, 36, 21, {36, 35, -1}}, // 57: (5,1,0)
+    {5, 0, 1, 6, 0, 4, 37, 22, {37, -1, 35}}, // 58: (5,0,1)
+    {4, 2, 0, 6, 0, 3, 38, 23, {38, 36, -1}}, // 59: (4,2,0)
+    {4, 1, 1, 6, 0, 3, 39, 24, {39, 37, 36}}, // 60: (4,1,1)
+    {4, 0, 2, 6, 0, 3, 40, 25, {40, -1, 37}}, // 61: (4,0,2)
+    {3, 3, 0, 6, 0, 2, 41, 26, {41, 38, -1}}, // 62: (3,3,0)
+    {3, 2, 1, 6, 0, 2, 42, 27, {42, 39, 38}}, // 63: (3,2,1)
+    {3, 1, 2, 6, 0, 2, 43, 28, {43, 40, 39}}, // 64: (3,1,2)
+    {3, 0, 3, 6, 0, 2, 44, 29, {44, -1, 40}}, // 65: (3,0,3)
+    {2, 4, 0, 6, 0, 1, 45, 30, {45, 41, -1}}, // 66: (2,4,0)
+    {2, 3, 1, 6, 0, 1, 46, 31, {46, 42, 41}}, // 67: (2,3,1)
+    {2, 2, 2, 6, 0, 1, 47, 32, {47, 43, 42}}, // 68: (2,2,2)
+    {2, 1, 3, 6, 0, 1, 48, 33, {48, 44, 43}}, // 69: (2,1,3)
+    {2, 0, 4, 6, 0, 1, 49, 34, {49, -1, 44}}, // 70: (2,0,4)
+    {1, 5, 0, 6, 0, 0, 50, -1, {50, 45, -1}}, // 71: (1,5,0)
+    {1, 4, 1, 6, 0, 0, 51, -1, {51, 46, 45}}, // 72: (1,4,1)
+    {1, 3, 2, 6, 0, 0, 52, -1, {52, 47, 46}}, // 73: (1,3,2)
+    {1, 2, 3, 6, 0, 0, 53, -1, {53, 48, 47}}, // 74: (1,2,3)
+    {1, 1, 4, 6, 0, 0, 54, -1, {54, 49, 48}}, // 75: (1,1,4)
+    {1, 0, 5, 6, 0, 0, 55, -1, {55, -1, 49}}, // 76: (1,0,5)
+    {0, 6, 0, 6, 1, 5, 50, 30, {-1, 50, -1}}, // 77: (0,6,0)
+    {0, 5, 1, 6, 1, 4, 51, 31, {-1, 51, 50}}, // 78: (0,5,1)
+    {0, 4, 2, 6, 1, 3, 52, 32, {-1, 52, 51}}, // 79: (0,4,2)
+    {0, 3, 3, 6, 1, 2, 53, 33, {-1, 53, 52}}, // 80: (0,3,3)
+    {0, 2, 4, 6, 1, 1, 54, 34, {-1, 54, 53}}, // 81: (0,2,4)
+    {0, 1, 5, 6, 1, 0, 55, -1, {-1, 55, 54}}, // 82: (0,1,5)
+    {0, 0, 6, 6, 2, 5, 55, 34, {-1, -1, 55}}, // 83: (0,0,6)
 };
 
-__constant__ const signed char ADD_AXIS_3C[35][3] = {
+__constant__ const signed char ADD_AXIS_3C[84][3] = {
     {1, 2, 3}, // 0: (0,0,0)
     {4, 5, 6}, // 1: (1,0,0)
     {5, 7, 8}, // 2: (0,1,0)
@@ -7354,21 +7442,70 @@ __constant__ const signed char ADD_AXIS_3C[35][3] = {
     {27, 31, 32}, // 17: (0,2,1)
     {28, 32, 33}, // 18: (0,1,2)
     {29, 33, 34}, // 19: (0,0,3)
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
-    {-1, -1, -1},
+    {35, 36, 37}, // 20: (4,0,0)
+    {36, 38, 39}, // 21: (3,1,0)
+    {37, 39, 40}, // 22: (3,0,1)
+    {38, 41, 42}, // 23: (2,2,0)
+    {39, 42, 43}, // 24: (2,1,1)
+    {40, 43, 44}, // 25: (2,0,2)
+    {41, 45, 46}, // 26: (1,3,0)
+    {42, 46, 47}, // 27: (1,2,1)
+    {43, 47, 48}, // 28: (1,1,2)
+    {44, 48, 49}, // 29: (1,0,3)
+    {45, 50, 51}, // 30: (0,4,0)
+    {46, 51, 52}, // 31: (0,3,1)
+    {47, 52, 53}, // 32: (0,2,2)
+    {48, 53, 54}, // 33: (0,1,3)
+    {49, 54, 55}, // 34: (0,0,4)
+    {56, 57, 58}, // 35: (5,0,0)
+    {57, 59, 60}, // 36: (4,1,0)
+    {58, 60, 61}, // 37: (4,0,1)
+    {59, 62, 63}, // 38: (3,2,0)
+    {60, 63, 64}, // 39: (3,1,1)
+    {61, 64, 65}, // 40: (3,0,2)
+    {62, 66, 67}, // 41: (2,3,0)
+    {63, 67, 68}, // 42: (2,2,1)
+    {64, 68, 69}, // 43: (2,1,2)
+    {65, 69, 70}, // 44: (2,0,3)
+    {66, 71, 72}, // 45: (1,4,0)
+    {67, 72, 73}, // 46: (1,3,1)
+    {68, 73, 74}, // 47: (1,2,2)
+    {69, 74, 75}, // 48: (1,1,3)
+    {70, 75, 76}, // 49: (1,0,4)
+    {71, 77, 78}, // 50: (0,5,0)
+    {72, 78, 79}, // 51: (0,4,1)
+    {73, 79, 80}, // 52: (0,3,2)
+    {74, 80, 81}, // 53: (0,2,3)
+    {75, 81, 82}, // 54: (0,1,4)
+    {76, 82, 83}, // 55: (0,0,5)
+    {-1, -1, -1}, // 56: (6,0,0)
+    {-1, -1, -1}, // 57: (5,1,0)
+    {-1, -1, -1}, // 58: (5,0,1)
+    {-1, -1, -1}, // 59: (4,2,0)
+    {-1, -1, -1}, // 60: (4,1,1)
+    {-1, -1, -1}, // 61: (4,0,2)
+    {-1, -1, -1}, // 62: (3,3,0)
+    {-1, -1, -1}, // 63: (3,2,1)
+    {-1, -1, -1}, // 64: (3,1,2)
+    {-1, -1, -1}, // 65: (3,0,3)
+    {-1, -1, -1}, // 66: (2,4,0)
+    {-1, -1, -1}, // 67: (2,3,1)
+    {-1, -1, -1}, // 68: (2,2,2)
+    {-1, -1, -1}, // 69: (2,1,3)
+    {-1, -1, -1}, // 70: (2,0,4)
+    {-1, -1, -1}, // 71: (1,5,0)
+    {-1, -1, -1}, // 72: (1,4,1)
+    {-1, -1, -1}, // 73: (1,3,2)
+    {-1, -1, -1}, // 74: (1,2,3)
+    {-1, -1, -1}, // 75: (1,1,4)
+    {-1, -1, -1}, // 76: (1,0,5)
+    {-1, -1, -1}, // 77: (0,6,0)
+    {-1, -1, -1}, // 78: (0,5,1)
+    {-1, -1, -1}, // 79: (0,4,2)
+    {-1, -1, -1}, // 80: (0,3,3)
+    {-1, -1, -1}, // 81: (0,2,4)
+    {-1, -1, -1}, // 82: (0,1,5)
+    {-1, -1, -1}, // 83: (0,0,6)
 };
 
 extern "C" __global__ void eri3c_build_packed_kernel(
@@ -8347,9 +8484,9 @@ extern "C" __global__ void eri3c_stream_sp_q_pmax_kernel(
     const ShellPair3CGpu sp = shell_pairs[sp_idx];
     const int li = sp.li, lj = sp.lj;
     double res = 0.0;
-    if (li >= 0 && li <= 2 && lj >= 0 && lj <= 2) {
-        const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : 6);
-        const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : 6);
+    if (li >= 0 && li <= 3 && lj >= 0 && lj <= 3) {
+        const int ni = (li == 0) ? 1 : ((li == 1) ? 3 : ((li == 2) ? 6 : 10));
+        const int nj = (lj == 0) ? 1 : ((lj == 1) ? 3 : ((lj == 2) ? 6 : 10));
         const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
         if (sp.col_offset >= 0 && sp.col_offset <= width - n_cols) {
             double p_max = 0.0;
@@ -9259,6 +9396,719 @@ extern "C" __global__ void eri3c_build_packed_f32_kernel(
             for (int c = 0; c < ni * nj; ++c) {
                 b_out[base + (size_t)c] = (float)acc[p_blk + c];
             }
+        }
+    }
+}
+
+__device__ __forceinline__ int n_funcs_l_dev(int l) {
+    return (l == 0) ? 1 : ((l == 1) ? 3 : ((l == 2) ? 6 : ((l == 3) ? 10 : 15)));
+}
+
+__device__ __forceinline__ int comp_off_l_dev(int l) {
+    return (l == 0) ? 0 : ((l == 1) ? 1 : ((l == 2) ? 4 : 10));
+}
+
+__device__ __forceinline__ double eri3c_highl_hrr_val(
+    const double* V_row,
+    int a_idx,
+    int lj,
+    int b,
+    const double rab[3]
+) {
+    if (lj == 0) {
+        return V_row[a_idx];
+    } else if (lj == 1) {
+        int a_k = ADD_AXIS_3C[a_idx][b];
+        return V_row[a_k] + rab[b] * V_row[a_idx];
+    } else if (lj == 2) {
+        const int D_K[6] = {0, 0, 0, 1, 1, 2};
+        const int D_L[6] = {0, 1, 2, 1, 2, 2};
+        int k = D_K[b], l = D_L[b];
+        int a_k = ADD_AXIS_3C[a_idx][k];
+        int a_kl = ADD_AXIS_3C[a_k][l];
+        int a_l = ADD_AXIS_3C[a_idx][l];
+        double term1 = V_row[a_kl] + rab[l] * V_row[a_k];
+        double term2 = V_row[a_l] + rab[l] * V_row[a_idx];
+        return term1 + rab[k] * term2;
+    } else {
+        const int F_U[10] = {0, 0, 0, 0, 0, 0, 1, 1, 1, 2};
+        const int F_V[10] = {0, 0, 0, 1, 1, 2, 1, 1, 2, 2};
+        const int F_W[10] = {0, 1, 2, 1, 2, 2, 1, 2, 2, 2};
+        int u = F_U[b], v = F_V[b], w = F_W[b];
+        int a_u = ADD_AXIS_3C[a_idx][u];
+        int a_v = ADD_AXIS_3C[a_idx][v];
+        int a_w = ADD_AXIS_3C[a_idx][w];
+        int a_uv = ADD_AXIS_3C[a_u][v];
+        int a_uw = ADD_AXIS_3C[a_u][w];
+        int a_vw = ADD_AXIS_3C[a_v][w];
+        int a_uvw = ADD_AXIS_3C[a_uv][w];
+        double t_uv = V_row[a_uvw] + rab[w] * V_row[a_uv];
+        double t_u  = V_row[a_uw]  + rab[w] * V_row[a_u];
+        double t_v  = V_row[a_vw]  + rab[w] * V_row[a_v];
+        double t_0  = V_row[a_w]   + rab[w] * V_row[a_idx];
+        return (t_uv + rab[v] * t_u) + rab[u] * (t_v + rab[v] * t_0);
+    }
+}
+
+__device__ __forceinline__ void eri3c_highl_eval_vp(
+    int lp,
+    int l_ket,
+    int n_ket,
+    double p,
+    const double rp[3],
+    const PrimPair3CGpu& pp,
+    double V_P[15][84]
+) {
+    const double q = pp.q;
+    const double zeta = p + q;
+    const double inv_zeta = 1.0 / zeta;
+    const double inv_2zeta = 0.5 * inv_zeta;
+    const double inv_2p = 0.5 / p;
+    const double inv_2q = 0.5 / q;
+    const double rho = p * q * inv_zeta;
+    const double rho_over_q = rho / q;
+    const double rho_over_p = rho / p;
+    const double dx = rp[0] - pp.p_center[0];
+    const double dy = rp[1] - pp.p_center[1];
+    const double dz = rp[2] - pp.p_center[2];
+    const double pq2 = dx * dx + dy * dy + dz * dz;
+
+    const int max_m = lp + l_ket;
+    double boys[11];
+    boys_batch_highm_dev(max_m, rho * pq2, boys);
+    const double pref = pp.two_pi25_kab_over_q / (p * sqrt(zeta));
+
+    const double wx = (p * rp[0] + q * pp.p_center[0]) * inv_zeta;
+    const double wy = (p * rp[1] + q * pp.p_center[1]) * inv_zeta;
+    const double wz = (p * rp[2] + q * pp.p_center[2]) * inv_zeta;
+    const double wp[3] = {wx - rp[0], wy - rp[1], wz - rp[2]};
+    const double wq[3] = {wx - pp.p_center[0], wy - pp.p_center[1], wz - pp.p_center[2]};
+    const int D_K[6] = {0, 0, 0, 1, 1, 2};
+    const int D_L[6] = {0, 1, 2, 1, 2, 2};
+
+    double V0[84][11];
+    for (int m = 0; m <= max_m; ++m) {
+        V0[0][m] = pref * boys[m];
+    }
+    for (int idx = 1; idx < n_ket; ++idx) {
+        const Comp3C& c = COMPS_3C[idx];
+        int axis = c.axis, idx1 = c.idx1, idx2 = c.idx2, n_k = c.n_k;
+        for (int m = 0; m <= max_m - c.L; ++m) {
+            double val = pp.qc[axis] * V0[idx1][m] + wq[axis] * V0[idx1][m + 1];
+            if (n_k > 0) {
+                val += (double)n_k * inv_2q * (V0[idx2][m] - rho_over_q * V0[idx2][m + 1]);
+            }
+            V0[idx][m] = val;
+        }
+    }
+
+    if (lp == 0) {
+        for (int idx = 0; idx < n_ket; ++idx) V_P[0][idx] = V0[idx][0];
+    } else if (lp == 1) {
+        for (int u = 0; u < 3; ++u) {
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                double val = wp[u] * V0[idx][1];
+                int sub_idx = c.sub[u];
+                if (sub_idx >= 0) {
+                    int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                    val += (double)cu * inv_2zeta * V0[sub_idx][1];
+                }
+                V_P[u][idx] = val;
+            }
+        }
+    } else if (lp == 2) {
+        double V1[3][84][2];
+        for (int u = 0; u < 3; ++u) {
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                int sub_idx = c.sub[u];
+                int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                for (int m_sub = 0; m_sub < 2; ++m_sub) {
+                    double val = wp[u] * V0[idx][m_sub + 1];
+                    if (sub_idx >= 0) val += (double)cu * inv_2zeta * V0[sub_idx][m_sub + 1];
+                    V1[u][idx][m_sub] = val;
+                }
+            }
+        }
+        for (int kl = 0; kl < 6; ++kl) {
+            int u = D_K[kl], v = D_L[kl];
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                double val = wp[u] * V1[v][idx][1];
+                if (u == v) val += inv_2p * (V0[idx][0] - rho_over_p * V0[idx][1]);
+                int sub_idx = c.sub[u];
+                if (sub_idx >= 0) {
+                    int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                    val += (double)cu * inv_2zeta * V1[v][sub_idx][1];
+                }
+                V_P[kl][idx] = val;
+            }
+        }
+    } else if (lp == 3) {
+        double V1[3][84][3];
+        for (int u = 0; u < 3; ++u) {
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                int sub_idx = c.sub[u];
+                int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                for (int m_sub = 0; m_sub < 3; ++m_sub) {
+                    double val = wp[u] * V0[idx][m_sub + 1];
+                    if (sub_idx >= 0) val += (double)cu * inv_2zeta * V0[sub_idx][m_sub + 1];
+                    V1[u][idx][m_sub] = val;
+                }
+            }
+        }
+        double V_D[6][84];
+        for (int kl = 0; kl < 6; ++kl) {
+            int u = D_K[kl], v = D_L[kl];
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                double val = wp[u] * V1[v][idx][2];
+                if (u == v) val += inv_2p * (V0[idx][1] - rho_over_p * V0[idx][2]);
+                int sub_idx = c.sub[u];
+                if (sub_idx >= 0) {
+                    int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                    val += (double)cu * inv_2zeta * V1[v][sub_idx][2];
+                }
+                V_D[kl][idx] = val;
+            }
+        }
+        for (int pf = 0; pf < 10; ++pf) {
+            const Comp3C& cp_f = COMPS_3C[10 + pf];
+            int u = cp_f.axis, d_idx = cp_f.idx1 - 4, p_idx_v1 = cp_f.idx2 - 1, n_k = cp_f.n_k;
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                double val = wp[u] * V_D[d_idx][idx];
+                if (n_k > 0) val += (double)n_k * inv_2p * (V1[p_idx_v1][idx][0] - rho_over_p * V1[p_idx_v1][idx][1]);
+                int sub_idx = c.sub[u];
+                if (sub_idx >= 0) {
+                    int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                    val += (double)cu * inv_2zeta * V_D[d_idx][sub_idx];
+                }
+                V_P[pf][idx] = val;
+            }
+        }
+    } else { // lp == 4
+        double V1[3][84][3]; // stores m = 1, 2, 3 at slot s = 0, 1, 2
+        for (int u = 0; u < 3; ++u) {
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                int sub_idx = c.sub[u];
+                int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                for (int s = 0; s < 3; ++s) {
+                    double val = wp[u] * V0[idx][s + 2];
+                    if (sub_idx >= 0) val += (double)cu * inv_2zeta * V0[sub_idx][s + 2];
+                    V1[u][idx][s] = val;
+                }
+            }
+        }
+        double V2[6][84][3]; // stores m = 0, 1, 2
+        for (int kl = 0; kl < 6; ++kl) {
+            int u = D_K[kl], v = D_L[kl];
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                int sub_idx = c.sub[u];
+                int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                for (int m = 0; m < 3; ++m) {
+                    double val = wp[u] * V1[v][idx][m];
+                    if (u == v) val += inv_2p * (V0[idx][m] - rho_over_p * V0[idx][m + 1]);
+                    if (sub_idx >= 0) val += (double)cu * inv_2zeta * V1[v][sub_idx][m];
+                    V2[kl][idx][m] = val;
+                }
+            }
+        }
+        double V3[10][84]; // stores m = 1
+        for (int pf = 0; pf < 10; ++pf) {
+            const Comp3C& cp_f = COMPS_3C[10 + pf];
+            int u = cp_f.axis, d_idx = cp_f.idx1 - 4, p_idx_v1 = cp_f.idx2 - 1, n_k = cp_f.n_k;
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                double val = wp[u] * V2[d_idx][idx][2];
+                if (n_k > 0) val += (double)n_k * inv_2p * (V1[p_idx_v1][idx][0] - rho_over_p * V1[p_idx_v1][idx][1]);
+                int sub_idx = c.sub[u];
+                if (sub_idx >= 0) {
+                    int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                    val += (double)cu * inv_2zeta * V2[d_idx][sub_idx][2];
+                }
+                V3[pf][idx] = val;
+            }
+        }
+        for (int pg = 0; pg < 15; ++pg) {
+            const Comp3C& cp_g = COMPS_3C[20 + pg];
+            int u = cp_g.axis, f_idx = cp_g.idx1 - 10, d_idx = cp_g.idx2 - 4, n_k = cp_g.n_k;
+            for (int idx = 0; idx < n_ket; ++idx) {
+                const Comp3C& c = COMPS_3C[idx];
+                double val = wp[u] * V3[f_idx][idx];
+                if (n_k > 0) val += (double)n_k * inv_2p * (V2[d_idx][idx][0] - rho_over_p * V2[d_idx][idx][1]);
+                int sub_idx = c.sub[u];
+                if (sub_idx >= 0) {
+                    int cu = (u == 0) ? c.x : ((u == 1) ? c.y : c.z);
+                    val += (double)cu * inv_2zeta * V3[f_idx][sub_idx];
+                }
+                V_P[pg][idx] = val;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void eri3c_build_packed_highl_kernel(
+    const AuxShellGpu* __restrict__ aux_shells,
+    const AuxPrimGpu* __restrict__ aux_prims,
+    const ShellPair3CGpu* __restrict__ shell_pairs,
+    const PrimPair3CGpu* __restrict__ prim_pairs,
+    double* __restrict__ b_out,
+    int n_aux_shells,
+    int n_shell_pairs,
+    int width,
+    int aux_ao_base,
+    int aux_ao_limit
+) {
+    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int p_idx = (int)blockIdx.y;
+    if (sp_idx >= n_shell_pairs || p_idx >= n_aux_shells) return;
+
+    const AuxShellGpu aux = aux_shells[p_idx];
+    const ShellPair3CGpu sp = shell_pairs[sp_idx];
+    const int lp = aux.lp;
+    const int li = sp.li;
+    const int lj = sp.lj;
+    if (lp < 0 || lp > 4 || li < 0 || li > 3 || lj < 0 || lj > 3) return;
+    if (lp <= 3 && li <= 2 && lj <= 2) return;
+
+    const int np = n_funcs_l_dev(lp);
+    const int ni = n_funcs_l_dev(li);
+    const int nj = n_funcs_l_dev(lj);
+    const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+    const int ao_rel = aux.ao_offset - aux_ao_base;
+    if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) return;
+    if (sp.col_offset < 0 || sp.col_offset > width - n_cols) return;
+
+    for (int pf = 0; pf < np; ++pf) {
+        size_t base = (size_t)(ao_rel + pf) * (size_t)width + (size_t)sp.col_offset;
+        for (int c = 0; c < n_cols; ++c) {
+            b_out[base + (size_t)c] = 0.0;
+        }
+    }
+    if (aux.bound * sp.q_ij < 1e-12) return;
+
+    const int l_ket = li + lj;
+    const int n_ket = (l_ket + 1) * (l_ket + 2) * (l_ket + 3) / 6;
+    const int comp_off_i = comp_off_l_dev(li);
+    const double rp[3] = {aux.center[0], aux.center[1], aux.center[2]};
+
+    for (int pp_i = 0; pp_i < aux.n_prims; ++pp_i) {
+        const AuxPrimGpu ap = aux_prims[aux.prim_start + pp_i];
+        for (int ij_i = 0; ij_i < sp.n_prims; ++ij_i) {
+            const PrimPair3CGpu pp = prim_pairs[sp.prim_start + ij_i];
+            const double rab[3] = {pp.qd[0] - pp.qc[0], pp.qd[1] - pp.qc[1], pp.qd[2] - pp.qc[2]};
+            double V_P[15][84];
+            eri3c_highl_eval_vp(lp, l_ket, n_ket, ap.gamma_p, rp, pp, V_P);
+            for (int pf = 0; pf < np; ++pf) {
+                double cp_pf = ap.cp_norm[pf];
+                size_t base = (size_t)(ao_rel + pf) * (size_t)width + (size_t)sp.col_offset;
+                if (sp.same_shell) {
+                    int pos = 0;
+                    for (int a = 0; a < ni; ++a) {
+                        int a_idx = comp_off_i + a;
+                        double cp_ci = cp_pf * pp.ci_norm[a];
+                        for (int b = 0; b <= a; ++b) {
+                            double val = eri3c_highl_hrr_val(V_P[pf], a_idx, lj, b, rab);
+                            b_out[base + (size_t)pos] += cp_ci * pp.cj_norm[b] * val;
+                            pos++;
+                        }
+                    }
+                } else {
+                    for (int a = 0; a < ni; ++a) {
+                        int a_idx = comp_off_i + a;
+                        double cp_ci = cp_pf * pp.ci_norm[a];
+                        for (int b = 0; b < nj; ++b) {
+                            double val = eri3c_highl_hrr_val(V_P[pf], a_idx, lj, b, rab);
+                            b_out[base + (size_t)(a * nj + b)] += cp_ci * pp.cj_norm[b] * val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void eri3c_build_packed_highl_f32_kernel(
+    const AuxShellGpu* __restrict__ aux_shells,
+    const AuxPrimGpu* __restrict__ aux_prims,
+    const ShellPair3CGpu* __restrict__ shell_pairs,
+    const PrimPair3CGpu* __restrict__ prim_pairs,
+    float* __restrict__ b_out,
+    int n_aux_shells,
+    int n_shell_pairs,
+    int width,
+    int aux_ao_base,
+    int aux_ao_limit
+) {
+    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int p_idx = (int)blockIdx.y;
+    if (sp_idx >= n_shell_pairs || p_idx >= n_aux_shells) return;
+
+    const AuxShellGpu aux = aux_shells[p_idx];
+    const ShellPair3CGpu sp = shell_pairs[sp_idx];
+    const int lp = aux.lp;
+    const int li = sp.li;
+    const int lj = sp.lj;
+    if (lp < 0 || lp > 4 || li < 0 || li > 3 || lj < 0 || lj > 3) return;
+    if (lp <= 3 && li <= 2 && lj <= 2) return;
+
+    const int np = n_funcs_l_dev(lp);
+    const int ni = n_funcs_l_dev(li);
+    const int nj = n_funcs_l_dev(lj);
+    const int n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+    const int ao_rel = aux.ao_offset - aux_ao_base;
+    if (aux.ao_offset < aux_ao_base || ao_rel < 0 || ao_rel > aux_ao_limit - np) return;
+    if (sp.col_offset < 0 || sp.col_offset > width - n_cols) return;
+
+    if (aux.bound * sp.q_ij < 1e-12) {
+        for (int pf = 0; pf < np; ++pf) {
+            size_t base = (size_t)(ao_rel + pf) * (size_t)width + (size_t)sp.col_offset;
+            for (int c = 0; c < n_cols; ++c) b_out[base + (size_t)c] = 0.0f;
+        }
+        return;
+    }
+
+    double acc[1500];
+    const int blk_len = np * n_cols;
+    for (int k = 0; k < blk_len; ++k) acc[k] = 0.0;
+
+    const int l_ket = li + lj;
+    const int n_ket = (l_ket + 1) * (l_ket + 2) * (l_ket + 3) / 6;
+    const int comp_off_i = comp_off_l_dev(li);
+    const double rp[3] = {aux.center[0], aux.center[1], aux.center[2]};
+
+    for (int pp_i = 0; pp_i < aux.n_prims; ++pp_i) {
+        const AuxPrimGpu ap = aux_prims[aux.prim_start + pp_i];
+        for (int ij_i = 0; ij_i < sp.n_prims; ++ij_i) {
+            const PrimPair3CGpu pp = prim_pairs[sp.prim_start + ij_i];
+            const double rab[3] = {pp.qd[0] - pp.qc[0], pp.qd[1] - pp.qc[1], pp.qd[2] - pp.qc[2]};
+            double V_P[15][84];
+            eri3c_highl_eval_vp(lp, l_ket, n_ket, ap.gamma_p, rp, pp, V_P);
+            for (int pf = 0; pf < np; ++pf) {
+                double cp_pf = ap.cp_norm[pf];
+                int p_blk = pf * n_cols;
+                if (sp.same_shell) {
+                    int pos = 0;
+                    for (int a = 0; a < ni; ++a) {
+                        int a_idx = comp_off_i + a;
+                        double cp_ci = cp_pf * pp.ci_norm[a];
+                        for (int b = 0; b <= a; ++b) {
+                            double val = eri3c_highl_hrr_val(V_P[pf], a_idx, lj, b, rab);
+                            acc[p_blk + pos] += cp_ci * pp.cj_norm[b] * val;
+                            pos++;
+                        }
+                    }
+                } else {
+                    for (int a = 0; a < ni; ++a) {
+                        int a_idx = comp_off_i + a;
+                        double cp_ci = cp_pf * pp.ci_norm[a];
+                        for (int b = 0; b < nj; ++b) {
+                            double val = eri3c_highl_hrr_val(V_P[pf], a_idx, lj, b, rab);
+                            acc[p_blk + a * nj + b] += cp_ci * pp.cj_norm[b] * val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (int pf = 0; pf < np; ++pf) {
+        size_t base = (size_t)(ao_rel + pf) * (size_t)width + (size_t)sp.col_offset;
+        int p_blk = pf * n_cols;
+        for (int c = 0; c < n_cols; ++c) {
+            b_out[base + (size_t)c] = (float)acc[p_blk + c];
+        }
+    }
+}
+
+extern "C" __global__ void eri3c_stream_pass1_f_f64_kernel(
+    const AuxShellGpu* __restrict__ aux_shells,
+    const AuxPrimGpu* __restrict__ aux_prims,
+    const ShellPair3CGpu* __restrict__ shell_pairs,
+    const PrimPair3CGpu* __restrict__ prim_pairs,
+    const double* __restrict__ p_packed,
+    double* __restrict__ v_out,
+    int n_aux_shells,
+    int n_shell_pairs,
+    int width,
+    int aux_ao_base,
+    int aux_ao_limit,
+    const double* __restrict__ sp_q_pmax
+) {
+    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    bool valid_sp = (sp_idx < n_shell_pairs);
+    ShellPair3CGpu sp;
+    int li = 0, lj = 0, ni = 0, nj = 0, n_cols = 0;
+    double q_pmax = 0.0;
+    double p_local[100];
+    if (valid_sp) {
+        sp = shell_pairs[sp_idx];
+        li = sp.li;
+        lj = sp.lj;
+        if (li < 0 || li > 3 || lj < 0 || lj > 3) {
+            valid_sp = false;
+        } else {
+            ni = n_funcs_l_dev(li);
+            nj = n_funcs_l_dev(lj);
+            n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+            if (sp.col_offset < 0 || sp.col_offset > width - n_cols) {
+                valid_sp = false;
+            } else {
+                q_pmax = sp_q_pmax[sp_idx];
+                if (q_pmax <= 0.0) {
+                    valid_sp = false;
+                } else {
+                    for (int c = 0; c < n_cols; ++c) p_local[c] = p_packed[sp.col_offset + c];
+                }
+            }
+        }
+    }
+    const bool sp_is_f = valid_sp && (li == 3 || lj == 3);
+    const int l_ket = li + lj;
+    const int n_ket = (l_ket + 1) * (l_ket + 2) * (l_ket + 3) / 6;
+    const int comp_off_i = comp_off_l_dev(li);
+    const int D_K[6] = {0, 0, 0, 1, 1, 2};
+    const int D_L[6] = {0, 1, 2, 1, 2, 2};
+    const int F_U[10] = {0, 0, 0, 0, 0, 0, 1, 1, 1, 2};
+    const int F_V[10] = {0, 0, 0, 1, 1, 2, 1, 1, 2, 2};
+    const int F_W[10] = {0, 1, 2, 1, 2, 2, 1, 2, 2, 2};
+
+    const int ny = (int)gridDim.y;
+    const int p_chunk = (n_aux_shells + ny - 1) / ny;
+    const int p_begin = (int)blockIdx.y * p_chunk;
+    const int p_end = min(n_aux_shells, p_begin + p_chunk);
+    __shared__ AuxShellGpu sh_aux[64];
+    __shared__ int sh_ao_rel[64];
+    __shared__ int sh_np[64];
+    __shared__ int sh_valid[64];
+    unsigned int mask = 0xffffffffu;
+    int lane = threadIdx.x & 31;
+    #pragma unroll 1
+    for (int p_base = p_begin; p_base < p_end; p_base += 64) {
+        const int tile_len = min(64, p_end - p_base);
+        if ((int)threadIdx.x < tile_len) {
+            const int t = (int)threadIdx.x;
+            const AuxShellGpu aux = aux_shells[p_base + t];
+            sh_aux[t] = aux;
+            const int lp = aux.lp;
+            const int np = (lp >= 0 && lp <= 4) ? n_funcs_l_dev(lp) : 0;
+            const int ao_rel = aux.ao_offset - aux_ao_base;
+            if (np > 0 && aux.ao_offset >= aux_ao_base && ao_rel >= 0 && ao_rel <= aux_ao_limit - np) {
+                sh_ao_rel[t] = ao_rel;
+                sh_np[t] = np;
+                sh_valid[t] = 1;
+            } else {
+                sh_valid[t] = 0;
+            }
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int t = 0; t < tile_len; ++t) {
+            if (!sh_valid[t]) continue;
+            const AuxShellGpu aux = sh_aux[t];
+            const int lp = aux.lp;
+            double est = valid_sp ? (aux.bound * q_pmax) : 0.0;
+            bool active = valid_sp && (sp_is_f || lp == 4) && (est >= 1e-13);
+            if (!__any_sync(mask, active)) continue;
+            const int np = sh_np[t];
+            double v_acc[15];
+            for (int pf = 0; pf < np; ++pf) v_acc[pf] = 0.0;
+            if (active) {
+                const double rp[3] = {aux.center[0], aux.center[1], aux.center[2]};
+                for (int ij_i = 0; ij_i < sp.n_prims; ++ij_i) {
+                    const PrimPair3CGpu pp = prim_pairs[sp.prim_start + ij_i];
+                    const double rab[3] = {pp.qd[0] - pp.qc[0], pp.qd[1] - pp.qc[1], pp.qd[2] - pp.qc[2]};
+                    double P_ket[84];
+                    for (int idx = 0; idx < n_ket; ++idx) P_ket[idx] = 0.0;
+                    for (int a = 0; a < ni; ++a) {
+                        int a_idx = comp_off_i + a;
+                        double ci = pp.ci_norm[a];
+                        int b_lim = sp.same_shell ? (a + 1) : nj;
+                        int col_base = sp.same_shell ? (a * (a + 1) / 2) : (a * nj);
+                        for (int b = 0; b < b_lim; ++b) {
+                            double w = ci * pp.cj_norm[b] * p_local[col_base + b];
+                            if (w == 0.0) continue;
+                            if (lj == 0) {
+                                P_ket[a_idx] += w;
+                            } else if (lj == 1) {
+                                int a_k = ADD_AXIS_3C[a_idx][b];
+                                P_ket[a_k] += w;
+                                P_ket[a_idx] += rab[b] * w;
+                            } else if (lj == 2) {
+                                int k = D_K[b], l = D_L[b];
+                                int a_k = ADD_AXIS_3C[a_idx][k];
+                                int a_kl = ADD_AXIS_3C[a_k][l];
+                                int a_l = ADD_AXIS_3C[a_idx][l];
+                                P_ket[a_kl] += w;
+                                P_ket[a_k] += rab[l] * w;
+                                P_ket[a_l] += rab[k] * w;
+                                P_ket[a_idx] += (rab[k] * rab[l]) * w;
+                            } else {
+                                int u = F_U[b], v = F_V[b], fw = F_W[b];
+                                int a_u = ADD_AXIS_3C[a_idx][u];
+                                int a_v = ADD_AXIS_3C[a_idx][v];
+                                int a_w = ADD_AXIS_3C[a_idx][fw];
+                                int a_uv = ADD_AXIS_3C[a_u][v];
+                                int a_uw = ADD_AXIS_3C[a_u][fw];
+                                int a_vw = ADD_AXIS_3C[a_v][fw];
+                                int a_uvw = ADD_AXIS_3C[a_uv][fw];
+                                P_ket[a_uvw] += w;
+                                P_ket[a_uv]  += rab[fw] * w;
+                                P_ket[a_uw]  += rab[v] * w;
+                                P_ket[a_vw]  += rab[u] * w;
+                                P_ket[a_u]   += (rab[v] * rab[fw]) * w;
+                                P_ket[a_v]   += (rab[u] * rab[fw]) * w;
+                                P_ket[a_w]   += (rab[u] * rab[v]) * w;
+                                P_ket[a_idx] += (rab[u] * rab[v] * rab[fw]) * w;
+                            }
+                        }
+                    }
+                    for (int pp_i = 0; pp_i < aux.n_prims; ++pp_i) {
+                        const AuxPrimGpu ap = aux_prims[aux.prim_start + pp_i];
+                        double V_P[15][84];
+                        eri3c_highl_eval_vp(lp, l_ket, n_ket, ap.gamma_p, rp, pp, V_P);
+                        for (int pf = 0; pf < np; ++pf) {
+                            double s = 0.0;
+                            for (int idx = 0; idx < n_ket; ++idx) s += V_P[pf][idx] * P_ket[idx];
+                            v_acc[pf] += ap.cp_norm[pf] * s;
+                        }
+                    }
+                }
+            }
+            const int ao_rel = sh_ao_rel[t];
+            for (int pf = 0; pf < np; ++pf) {
+                double v = v_acc[pf];
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+                if (lane == 0 && v != 0.0) atomicAdd(&v_out[ao_rel + pf], v);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void eri3c_stream_pass2_f_f64_kernel(
+    const AuxShellGpu* __restrict__ aux_shells,
+    const AuxPrimGpu* __restrict__ aux_prims,
+    const ShellPair3CGpu* __restrict__ shell_pairs,
+    const PrimPair3CGpu* __restrict__ prim_pairs,
+    const double* __restrict__ x_chunk,
+    double* __restrict__ j_packed,
+    int n_aux_shells,
+    int n_shell_pairs,
+    int width,
+    int aux_ao_base,
+    int aux_ao_limit
+) {
+    int sp_idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    bool valid_sp = (sp_idx < n_shell_pairs);
+    ShellPair3CGpu sp;
+    int li = 0, lj = 0, ni = 0, nj = 0, n_cols = 0;
+    if (valid_sp) {
+        sp = shell_pairs[sp_idx];
+        li = sp.li;
+        lj = sp.lj;
+        if (li < 0 || li > 3 || lj < 0 || lj > 3) {
+            valid_sp = false;
+        } else {
+            ni = n_funcs_l_dev(li);
+            nj = n_funcs_l_dev(lj);
+            n_cols = sp.same_shell ? (ni * (ni + 1) / 2) : (ni * nj);
+            if (sp.col_offset < 0 || sp.col_offset > width - n_cols) valid_sp = false;
+        }
+    }
+    const bool sp_is_f = valid_sp && (li == 3 || lj == 3);
+    const int l_ket = li + lj;
+    const int n_ket = (l_ket + 1) * (l_ket + 2) * (l_ket + 3) / 6;
+    const int comp_off_i = comp_off_l_dev(li);
+
+    double j_acc[100];
+    for (int c = 0; c < n_cols; ++c) j_acc[c] = 0.0;
+
+    const int ny = (int)gridDim.y;
+    const int p_chunk = (n_aux_shells + ny - 1) / ny;
+    const int p_begin = (int)blockIdx.y * p_chunk;
+    const int p_end = min(n_aux_shells, p_begin + p_chunk);
+    __shared__ AuxShellGpu sh_aux[64];
+    __shared__ double sh_x[64 * 15];
+    __shared__ double sh_xmax[64];
+    __shared__ int sh_valid[64];
+    #pragma unroll 1
+    for (int p_base = p_begin; p_base < p_end; p_base += 64) {
+        const int tile_len = min(64, p_end - p_base);
+        if ((int)threadIdx.x < tile_len) {
+            const int t = (int)threadIdx.x;
+            const AuxShellGpu aux = aux_shells[p_base + t];
+            sh_aux[t] = aux;
+            const int lp = aux.lp;
+            const int np = (lp >= 0 && lp <= 4) ? n_funcs_l_dev(lp) : 0;
+            const int ao_rel = aux.ao_offset - aux_ao_base;
+            if (np > 0 && aux.ao_offset >= aux_ao_base && ao_rel >= 0 && ao_rel <= aux_ao_limit - np) {
+                double xmax = 0.0;
+                for (int pf = 0; pf < np; ++pf) {
+                    double xv = x_chunk[ao_rel + pf];
+                    sh_x[t * 15 + pf] = xv;
+                    double axv = fabs(xv);
+                    if (axv > xmax) xmax = axv;
+                }
+                sh_xmax[t] = xmax;
+                sh_valid[t] = 1;
+            } else {
+                sh_xmax[t] = 0.0;
+                sh_valid[t] = 0;
+            }
+        }
+        __syncthreads();
+        if (valid_sp) {
+            #pragma unroll 1
+            for (int t = 0; t < tile_len; ++t) {
+                if (!sh_valid[t]) continue;
+                const AuxShellGpu aux = sh_aux[t];
+                const int lp = aux.lp;
+                if (!sp_is_f && lp != 4) continue;
+                double est = aux.bound * sp.q_ij * sh_xmax[t];
+                if (est < 1e-13) continue;
+                const int np = n_funcs_l_dev(lp);
+                const double rp[3] = {aux.center[0], aux.center[1], aux.center[2]};
+                const double* x_loc = &sh_x[t * 15];
+                for (int ij_i = 0; ij_i < sp.n_prims; ++ij_i) {
+                    const PrimPair3CGpu pp = prim_pairs[sp.prim_start + ij_i];
+                    const double rab[3] = {pp.qd[0] - pp.qc[0], pp.qd[1] - pp.qc[1], pp.qd[2] - pp.qc[2]};
+                    for (int pp_i = 0; pp_i < aux.n_prims; ++pp_i) {
+                        const AuxPrimGpu ap = aux_prims[aux.prim_start + pp_i];
+                        double V_P[15][84];
+                        eri3c_highl_eval_vp(lp, l_ket, n_ket, ap.gamma_p, rp, pp, V_P);
+                        double x_cp[15];
+                        for (int pf = 0; pf < np; ++pf) x_cp[pf] = x_loc[pf] * ap.cp_norm[pf];
+                        double V_x[84];
+                        for (int idx = 0; idx < n_ket; ++idx) {
+                            double s = 0.0;
+                            for (int pf = 0; pf < np; ++pf) s += x_cp[pf] * V_P[pf][idx];
+                            V_x[idx] = s;
+                        }
+                        for (int a = 0; a < ni; ++a) {
+                            int a_idx = comp_off_i + a;
+                            double ci = pp.ci_norm[a];
+                            int b_lim = sp.same_shell ? (a + 1) : nj;
+                            int col_base = sp.same_shell ? (a * (a + 1) / 2) : (a * nj);
+                            for (int b = 0; b < b_lim; ++b) {
+                                double val = eri3c_highl_hrr_val(V_x, a_idx, lj, b, rab);
+                                j_acc[col_base + b] += ci * pp.cj_norm[b] * val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (valid_sp) {
+        for (int c = 0; c < n_cols; ++c) {
+            if (j_acc[c] != 0.0) atomicAdd(&j_packed[sp.col_offset + c], j_acc[c]);
         }
     }
 }
@@ -16108,6 +16958,783 @@ extern "C" __global__ void grad4c_eval_f_f64_kernel(
         d_boys_f64, nullptr, comps7, blk_scratch, pt, pa, pb, grad_out
     );
 }
+
+// ============================================================================
+// GPU 4c GIAO 2e Skeleton (J^[B], K^[B]) & SOMF(1X) 2e Coulomb SO Screening
+// ============================================================================
+
+extern "C" __global__ void df_transpose_qnf_to_nqf_kernel(
+    const double* __restrict__ src,
+    double* __restrict__ dst,
+    int q_len,
+    int n,
+    int nf
+) {
+    const size_t total = (size_t)q_len * (size_t)n * (size_t)nf;
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    if (idx >= total) return;
+    const size_t n_nf = (size_t)n * (size_t)nf;
+    const size_t q = idx / n_nf;
+    const size_t rem = idx - q * n_nf;
+    const size_t mu = rem / (size_t)nf;
+    const size_t f = rem - mu * (size_t)nf;
+    const size_t dst_idx = (mu * (size_t)q_len + q) * (size_t)nf + f;
+    dst[dst_idx] = src[idx];
+}
+
+static constexpr int WL_GIAO_SP    = 0;
+static constexpr int WL_GIAO_SP_32 = 1;
+static constexpr int WL_GIAO_D     = 2;
+static constexpr int WL_GIAO_D_32  = 3;
+static constexpr int WL_GIAO_F     = 4;
+static constexpr int NUM_GIAO_WL_BUCKETS = 5;
+
+extern "C" __global__ void giao_2e_filter_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const double* __restrict__ pair_pmax,
+    WorkItem* __restrict__ wl,
+    uint32_t wl_stride,
+    int* __restrict__ wl_cnt,
+    int pi_start,
+    int n_act,
+    int qi_s,
+    int qi_e,
+    int n_shells,
+    double p_global_max,
+    double q_thresh,
+    double fp32_cut
+) {
+    const int pi = pi_start + (int)blockIdx.x;
+    if ((int)blockIdx.x >= n_act) return;
+    const Grad4cShellPairGpu bra = bra_pairs[pi];
+    const int sa = bra.shell_i;
+    const int sb = bra.shell_j;
+    const int lab1 = shells[sa].l + shells[sb].l + 1;
+    const double b_ab = bra.bound;
+
+    for (int qi = qi_s + (int)threadIdx.x; qi < qi_e; qi += (int)blockDim.x) {
+        const Grad4cShellPairGpu ket = ket_pairs[qi];
+        const double b_prod = b_ab * ket.bound;
+        if (b_prod * p_global_max < q_thresh) continue;
+
+        const int sc = ket.shell_i;
+        const int sd = ket.shell_j;
+        double p_eff = pair_pmax[(size_t)sc * (size_t)n_shells + (size_t)sd];
+        double t1 = pair_pmax[(size_t)sb * (size_t)n_shells + (size_t)sd];
+        double t2 = pair_pmax[(size_t)sa * (size_t)n_shells + (size_t)sd];
+        double t3 = pair_pmax[(size_t)sb * (size_t)n_shells + (size_t)sc];
+        double t4 = pair_pmax[(size_t)sa * (size_t)n_shells + (size_t)sc];
+        if (t1 > p_eff) p_eff = t1;
+        if (t2 > p_eff) p_eff = t2;
+        if (t3 > p_eff) p_eff = t3;
+        if (t4 > p_eff) p_eff = t4;
+        const double est = b_prod * p_eff;
+        if (est < q_thresh) continue;
+
+        const int lcd = shells[sc].l + shells[sd].l;
+        const bool use_f32 = (est < fp32_cut);
+        int bucket = WL_GIAO_F;
+        if (lab1 <= 3 && lcd <= 2) {
+            bucket = use_f32 ? WL_GIAO_SP_32 : WL_GIAO_SP;
+        } else if (lab1 <= 5 && lcd <= 4) {
+            bucket = use_f32 ? WL_GIAO_D_32 : WL_GIAO_D;
+        }
+        int pos = atomicAdd(&wl_cnt[bucket], 1);
+        if ((uint32_t)pos < wl_stride) {
+            wl[(size_t)bucket * (size_t)wl_stride + (size_t)pos] = WorkItem{(uint32_t)pi, (uint32_t)qi};
+        }
+    }
+}
+
+template <typename T>
+__device__ __noinline__ void giao_hrr_m_dev(
+    const Comp6* __restrict__ comps7,
+    const T* __restrict__ vrr_0,
+    int stride,
+    int ca_idx,
+    const Comp6& ca,
+    const Comp6& cb,
+    int cc_idx,
+    const Comp6& cd,
+    const T* __restrict__ ab_vec,
+    const T* __restrict__ cd_vec,
+    const double* __restrict__ center_a,
+    double* __restrict__ m_out
+) {
+    const double e0 = (double)hrr_bra_stride_dev<T>(
+        comps7, vrr_0, stride, ca_idx, cb.x, cb.y, cb.z, cc_idx, cd.x, cd.y, cd.z, ab_vec, cd_vec
+    );
+    for (int k = 0; k < 3; ++k) {
+        const double e_p = (double)hrr_bra_stride_dev<T>(
+            comps7, vrr_0, stride, ca.add[k], cb.x, cb.y, cb.z, cc_idx, cd.x, cd.y, cd.z, ab_vec, cd_vec
+        );
+        m_out[k] = e_p + center_a[k] * e0;
+    }
+}
+
+template <typename T, int STRIDE, int MAX_M1>
+__device__ __forceinline__ void giao_2e_eval_general_dev(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count,
+    int n,
+    double omega,
+    int has_omega,
+    const double* __restrict__ d_boys_f64,
+    const float* __restrict__ d_boys_f32,
+    const Comp6* __restrict__ comps7,
+    T* __restrict__ blk_scratch, // STRIDE * STRIDE * (1 + MAX_M1)
+    const double* __restrict__ p_tot,
+    double* __restrict__ j_out,
+    double* __restrict__ k_half_out
+) {
+    const int tid = (int)threadIdx.x;
+    const int ss = STRIDE * STRIDE;
+    T* vrr_0 = blk_scratch;
+    T* V     = vrr_0 + ss;
+    const int L_START[9] = {0, 1, 4, 10, 20, 35, 56, 84, 120};
+    const size_t nn = (size_t)n * (size_t)n;
+    const T two_pi25 = (T)34.986836655249725693;
+
+    for (int qid = (int)blockIdx.x; qid < count; qid += (int)gridDim.x) {
+        const WorkItem item = wl[qid];
+        const Grad4cShellPairGpu bra = bra_pairs[item.pi];
+        const Grad4cShellPairGpu ket = ket_pairs[item.qi];
+        const int sa = bra.shell_i, sb = bra.shell_j;
+        const int sc = ket.shell_i, sd = ket.shell_j;
+        const Grad4cShellGpu sh_a = shells[sa], sh_b = shells[sb];
+        const Grad4cShellGpu sh_c = shells[sc], sh_d = shells[sd];
+
+        const double ab_d[3] = {
+            sh_a.center[0] - sh_b.center[0],
+            sh_a.center[1] - sh_b.center[1],
+            sh_a.center[2] - sh_b.center[2]
+        };
+        if (ab_d[0] == 0.0 && ab_d[1] == 0.0 && ab_d[2] == 0.0) continue;
+
+        const T ab_vec[3] = {(T)ab_d[0], (T)ab_d[1], (T)ab_d[2]};
+        const T cd_vec[3] = {
+            (T)(sh_c.center[0] - sh_d.center[0]),
+            (T)(sh_c.center[1] - sh_d.center[1]),
+            (T)(sh_c.center[2] - sh_d.center[2])
+        };
+        const int la = sh_a.l, lb = sh_b.l, lc = sh_c.l, ld = sh_d.l;
+        const int na = sh_a.n_funcs, nb = sh_b.n_funcs, nc = sh_c.n_funcs, nd = sh_d.n_funcs;
+        const int max_ab = la + lb + 1;
+        const int max_cd = lc + ld;
+        const int max_m  = max_ab + max_cd;
+        const int n_a    = L_START[max_ab + 1];
+        const int n_c    = L_START[max_cd + 1];
+
+        for (int idx = tid; idx < n_a * STRIDE; idx += (int)blockDim.x) {
+            vrr_0[idx] = (T)0.0;
+        }
+        __syncthreads();
+
+        for (int pab_i = 0; pab_i < bra.n_prim_pairs; ++pab_i) {
+            const Grad4cPrimPairGpu pab = prims[bra.prim_pair_start + pab_i];
+            const T p = (T)pab.gamma;
+            const T inv_2p = (T)0.5 / p;
+            for (int pcd_i = 0; pcd_i < ket.n_prim_pairs; ++pcd_i) {
+                const Grad4cPrimPairGpu pcd = prims[ket.prim_pair_start + pcd_i];
+                const T q = (T)pcd.gamma;
+                const T inv_2q = (T)0.5 / q;
+                const T zeta = p + q;
+                const T inv_zeta = (T)1.0 / zeta;
+                const T inv_2zeta = (T)0.5 * inv_zeta;
+                const T rho = p * q * inv_zeta;
+                const T w0 = (p * (T)pab.p[0] + q * (T)pcd.p[0]) * inv_zeta;
+                const T w1 = (p * (T)pab.p[1] + q * (T)pcd.p[1]) * inv_zeta;
+                const T w2 = (p * (T)pab.p[2] + q * (T)pcd.p[2]) * inv_zeta;
+                const T wp[3] = {w0 - (T)pab.p[0], w1 - (T)pab.p[1], w2 - (T)pab.p[2]};
+                const T wq[3] = {w0 - (T)pcd.p[0], w1 - (T)pcd.p[1], w2 - (T)pcd.p[2]};
+                const T dx = (T)(pab.p[0] - pcd.p[0]);
+                const T dy = (T)(pab.p[1] - pcd.p[1]);
+                const T dz = (T)(pab.p[2] - pcd.p[2]);
+                const T pq2 = dx * dx + dy * dy + dz * dz;
+                const T rho_over_p = rho / p;
+                const T rho_over_q = rho / q;
+                const T scale = two_pi25 / (p * q * (T)sqrt((double)zeta)) * (T)(pab.kab_w * pcd.kab_w);
+
+                if (tid == 0) {
+                    if constexpr (sizeof(T) == 8) {
+                        double boys[16];
+                        boys_batch_table_f64(max_m, (double)rho, (double)pq2, omega, has_omega, d_boys_f64, boys);
+                        for (int m = 0; m <= max_m; ++m) V[m] = scale * (T)boys[m];
+                    } else {
+                        float boys[16];
+                        boys_batch_table_f32(max_m, (float)rho, (float)pq2, (float)omega, has_omega, d_boys_f32, boys);
+                        for (int m = 0; m <= max_m; ++m) V[m] = scale * (T)boys[m];
+                    }
+                }
+                __syncthreads();
+
+                for (int la_cur = 1; la_cur <= max_ab; ++la_cur) {
+                    int a_beg = L_START[la_cur], a_end = L_START[la_cur + 1];
+                    for (int a = a_beg + tid; a < a_end; a += (int)blockDim.x) {
+                        const Comp6 ca = comps7[a];
+                        int u = ca.axis, i1 = ca.idx1, i2 = ca.idx2, nk = ca.n_k;
+                        const T pa_u = (T)pab.pa[u];
+                        for (int m = 0; m <= max_m - la_cur; ++m) {
+                            T val = pa_u  * V[(size_t)i1 * STRIDE * MAX_M1 + m]
+                                  + wp[u] * V[(size_t)i1 * STRIDE * MAX_M1 + m + 1];
+                            if (nk > 0) {
+                                val += (T)nk * inv_2p * (V[(size_t)i2 * STRIDE * MAX_M1 + m]
+                                    - rho_over_p * V[(size_t)i2 * STRIDE * MAX_M1 + m + 1]);
+                            }
+                            V[(size_t)a * STRIDE * MAX_M1 + m] = val;
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                for (int lc_cur = 1; lc_cur <= max_cd; ++lc_cur) {
+                    int c_beg = L_START[lc_cur], c_end = L_START[lc_cur + 1];
+                    int n_c_lvl = c_end - c_beg;
+                    int total_ac = n_a * n_c_lvl;
+                    for (int ac_i = tid; ac_i < total_ac; ac_i += (int)blockDim.x) {
+                        int a = ac_i / n_c_lvl;
+                        int c = c_beg + (ac_i - a * n_c_lvl);
+                        const Comp6 ca = comps7[a];
+                        const Comp6 cc = comps7[c];
+                        int w = cc.axis, c1 = cc.idx1, c2 = cc.idx2, nk = cc.n_k;
+                        int sub_a = ca.sub[w];
+                        int aw = (w == 0) ? ca.x : ((w == 1) ? ca.y : ca.z);
+                        int m_top = max_m - ca.L - lc_cur;
+                        const T qc_w = (T)pcd.pa[w];
+                        for (int m = 0; m <= m_top; ++m) {
+                            T val = qc_w  * V[((size_t)a * STRIDE + c1) * MAX_M1 + m]
+                                  + wq[w] * V[((size_t)a * STRIDE + c1) * MAX_M1 + m + 1];
+                            if (nk > 0) {
+                                val += (T)nk * inv_2q * (V[((size_t)a * STRIDE + c2) * MAX_M1 + m]
+                                    - rho_over_q * V[((size_t)a * STRIDE + c2) * MAX_M1 + m + 1]);
+                            }
+                            if (sub_a >= 0) {
+                                val += (T)aw * inv_2zeta * V[((size_t)sub_a * STRIDE + c1) * MAX_M1 + m + 1];
+                            }
+                            V[((size_t)a * STRIDE + c) * MAX_M1 + m] = val;
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                for (int idx = tid; idx < n_a * n_c; idx += (int)blockDim.x) {
+                    int a = idx / n_c;
+                    int c = idx - a * n_c;
+                    vrr_0[a * STRIDE + c] += V[((size_t)a * STRIDE + c) * MAX_M1 + 0];
+                }
+                __syncthreads();
+            }
+        }
+
+        const int same_cd = (sc == sd) ? 1 : 0;
+        const double w_cd = same_cd ? 1.0 : 2.0;
+        const int n_cd = nc * nd;
+        const int n_bcd = nb * n_cd;
+        const int total_abcd = na * n_bcd;
+
+        for (int abcd = tid; abcd < total_abcd; abcd += (int)blockDim.x) {
+            int ia = abcd / n_bcd;
+            int rem = abcd - ia * n_bcd;
+            int ib = rem / n_cd;
+            rem -= ib * n_cd;
+            int ic = rem / nd;
+            int id = rem - ic * nd;
+
+            int mu  = sh_a.ao_offset + ia;
+            int nu  = sh_b.ao_offset + ib;
+            int lam = sh_c.ao_offset + ic;
+            int sig = sh_d.ao_offset + id;
+
+            double p_cd = p_tot[(size_t)lam * (size_t)n + (size_t)sig];
+            double p_bd = p_tot[(size_t)nu  * (size_t)n + (size_t)sig];
+            double p_ad = p_tot[(size_t)mu  * (size_t)n + (size_t)sig];
+            double p_bc = same_cd ? 0.0 : p_tot[(size_t)nu * (size_t)n + (size_t)lam];
+            double p_ac = same_cd ? 0.0 : p_tot[(size_t)mu * (size_t)n + (size_t)lam];
+            double p_elem_max = fmax(fmax(fabs(p_cd), fabs(p_bd)), fmax(fabs(p_ad), fmax(fabs(p_bc), fabs(p_ac))));
+            if (p_elem_max <= 1e-13) continue;
+
+            int ca_idx = L_START[la] + ia;
+            int cb_idx = L_START[lb] + ib;
+            int cc_idx = L_START[lc] + ic;
+            int cd_idx = L_START[ld] + id;
+            const Comp6 ca = comps7[ca_idx];
+            const Comp6 cb = comps7[cb_idx];
+            const Comp6 cd = comps7[cd_idx];
+
+            double m_vec[3];
+            giao_hrr_m_dev<T>(
+                comps7, vrr_0, STRIDE, ca_idx, ca, cb, cc_idx, cd, ab_vec, cd_vec, sh_a.center, m_vec
+            );
+            double w = 0.5 * sh_a.comp_scales[ia] * sh_b.comp_scales[ib]
+                     * sh_c.comp_scales[ic] * sh_d.comp_scales[id];
+            double gv[3] = {
+                w * (ab_d[1] * m_vec[2] - ab_d[2] * m_vec[1]),
+                w * (ab_d[2] * m_vec[0] - ab_d[0] * m_vec[2]),
+                w * (ab_d[0] * m_vec[1] - ab_d[1] * m_vec[0])
+            };
+            double j_fac = w_cd * p_cd;
+            for (int q = 0; q < 3; ++q) {
+                double g = gv[q];
+                if (g == 0.0) continue;
+                size_t off = (size_t)q * nn;
+                if (j_fac != 0.0) {
+                    atomicAdd(&j_out[off + (size_t)mu * (size_t)n + (size_t)nu], j_fac * g);
+                }
+                if (p_bd != 0.0) {
+                    atomicAdd(&k_half_out[off + (size_t)mu * (size_t)n + (size_t)lam], p_bd * g);
+                }
+                if (p_ad != 0.0) {
+                    atomicAdd(&k_half_out[off + (size_t)nu * (size_t)n + (size_t)lam], -p_ad * g);
+                }
+                if (!same_cd) {
+                    if (p_bc != 0.0) {
+                        atomicAdd(&k_half_out[off + (size_t)mu * (size_t)n + (size_t)sig], p_bc * g);
+                    }
+                    if (p_ac != 0.0) {
+                        atomicAdd(&k_half_out[off + (size_t)nu * (size_t)n + (size_t)sig], -p_ac * g);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void giao_2e_sp_f64_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count, int n, double omega, int has_omega,
+    const double* __restrict__ d_boys_f64, const Comp6* __restrict__ comps7,
+    const double* __restrict__ p_tot,
+    double* __restrict__ j_out, double* __restrict__ k_half_out
+) {
+    extern __shared__ double giao_sp_smem[];
+    giao_2e_eval_general_dev<double, 20, 6>(
+        shells, bra_pairs, ket_pairs, prims, wl, count, n, omega, has_omega,
+        d_boys_f64, nullptr, comps7, giao_sp_smem, p_tot, j_out, k_half_out
+    );
+}
+
+extern "C" __global__ void giao_2e_sp_f32_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count, int n, double omega, int has_omega,
+    const float* __restrict__ d_boys_f32, const Comp6* __restrict__ comps7,
+    const double* __restrict__ p_tot,
+    double* __restrict__ j_out, double* __restrict__ k_half_out
+) {
+    extern __shared__ float giao_sp_smem_f32[];
+    giao_2e_eval_general_dev<float, 20, 6>(
+        shells, bra_pairs, ket_pairs, prims, wl, count, n, omega, has_omega,
+        nullptr, d_boys_f32, comps7, giao_sp_smem_f32, p_tot, j_out, k_half_out
+    );
+}
+
+extern "C" __global__ void giao_2e_d_f64_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count, int n, double omega, int has_omega,
+    const double* __restrict__ d_boys_f64, const Comp6* __restrict__ comps7,
+    double* __restrict__ d_scratch,
+    const double* __restrict__ p_tot,
+    double* __restrict__ j_out, double* __restrict__ k_half_out
+) {
+    double* blk_scratch = d_scratch + (size_t)blockIdx.x * (size_t)(56 * 56 * 11);
+    giao_2e_eval_general_dev<double, 56, 10>(
+        shells, bra_pairs, ket_pairs, prims, wl, count, n, omega, has_omega,
+        d_boys_f64, nullptr, comps7, blk_scratch, p_tot, j_out, k_half_out
+    );
+}
+
+extern "C" __global__ void giao_2e_d_f32_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count, int n, double omega, int has_omega,
+    const float* __restrict__ d_boys_f32, const Comp6* __restrict__ comps7,
+    float* __restrict__ d_scratch,
+    const double* __restrict__ p_tot,
+    double* __restrict__ j_out, double* __restrict__ k_half_out
+) {
+    float* blk_scratch = d_scratch + (size_t)blockIdx.x * (size_t)(56 * 56 * 11);
+    giao_2e_eval_general_dev<float, 56, 10>(
+        shells, bra_pairs, ket_pairs, prims, wl, count, n, omega, has_omega,
+        nullptr, d_boys_f32, comps7, blk_scratch, p_tot, j_out, k_half_out
+    );
+}
+
+extern "C" __global__ void giao_2e_f_f64_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count, int n, double omega, int has_omega,
+    const double* __restrict__ d_boys_f64, const Comp6* __restrict__ comps7,
+    double* __restrict__ d_scratch,
+    const double* __restrict__ p_tot,
+    double* __restrict__ j_out, double* __restrict__ k_half_out
+) {
+    double* blk_scratch = d_scratch + (size_t)blockIdx.x * (size_t)(120 * 120 * 15);
+    giao_2e_eval_general_dev<double, 120, 14>(
+        shells, bra_pairs, ket_pairs, prims, wl, count, n, omega, has_omega,
+        d_boys_f64, nullptr, comps7, blk_scratch, p_tot, j_out, k_half_out
+    );
+}
+
+static constexpr int WL_SOMF_SP = 0;
+static constexpr int WL_SOMF_D  = 1;
+static constexpr int NUM_SOMF_WL_BUCKETS = 2;
+
+extern "C" __global__ void somf_2e_filter_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    WorkItem* __restrict__ wl,
+    uint32_t wl_stride,
+    int* __restrict__ wl_cnt,
+    int pi_start,
+    int n_act,
+    int qi_s,
+    int qi_e,
+    double thresh
+) {
+    const int pi = pi_start + (int)blockIdx.x;
+    if ((int)blockIdx.x >= n_act) return;
+    const Grad4cShellPairGpu bra = bra_pairs[pi];
+    const int lab2 = shells[bra.shell_i].l + shells[bra.shell_j].l + 2;
+    const double bra_est = bra.bound;
+
+    for (int qi = qi_s + (int)threadIdx.x; qi < qi_e; qi += (int)blockDim.x) {
+        const Grad4cShellPairGpu ket = ket_pairs[qi];
+        if (bra_est * ket.bound < thresh) continue;
+        const int lcd = shells[ket.shell_i].l + shells[ket.shell_j].l;
+        int bucket = (lab2 <= 4 && lcd <= 2) ? WL_SOMF_SP : WL_SOMF_D;
+        int pos = atomicAdd(&wl_cnt[bucket], 1);
+        if ((uint32_t)pos < wl_stride) {
+            wl[(size_t)bucket * (size_t)wl_stride + (size_t)pos] = WorkItem{(uint32_t)pi, (uint32_t)qi};
+        }
+    }
+}
+
+__device__ __noinline__ double somf_grad_eri_grad_dev(
+    const Comp6* __restrict__ comps7,
+    const double* __restrict__ vrr_0,
+    const double* __restrict__ vrr_2a,
+    const double* __restrict__ vrr_2b,
+    const double* __restrict__ vrr_4ab,
+    int stride,
+    const Comp6& ca,
+    const Comp6& cb,
+    int cc_idx,
+    const Comp6& cd,
+    const double* __restrict__ ab_vec,
+    const double* __restrict__ cd_vec,
+    int u,
+    int v
+) {
+    int ca_p = ca.add[u];
+    int bxp = cb.x + (v == 0 ? 1 : 0);
+    int byp = cb.y + (v == 1 ? 1 : 0);
+    int bzp = cb.z + (v == 2 ? 1 : 0);
+    double sum = hrr_bra_stride_dev<double>(
+        comps7, vrr_4ab, stride, ca_p, bxp, byp, bzp, cc_idx, cd.x, cd.y, cd.z, ab_vec, cd_vec
+    );
+    int ca_u = (u == 0) ? ca.x : ((u == 1) ? ca.y : ca.z);
+    int cb_v = (v == 0) ? cb.x : ((v == 1) ? cb.y : cb.z);
+    if (ca_u > 0) {
+        int ca_m = ca.sub[u];
+        sum += (double)ca_u * hrr_bra_stride_dev<double>(
+            comps7, vrr_2b, stride, ca_m, bxp, byp, bzp, cc_idx, cd.x, cd.y, cd.z, ab_vec, cd_vec
+        );
+        if (cb_v > 0) {
+            int bxm = cb.x - (v == 0 ? 1 : 0);
+            int bym = cb.y - (v == 1 ? 1 : 0);
+            int bzm = cb.z - (v == 2 ? 1 : 0);
+            sum += (double)(ca_u * cb_v) * hrr_bra_stride_dev<double>(
+                comps7, vrr_0, stride, ca_m, bxm, bym, bzm, cc_idx, cd.x, cd.y, cd.z, ab_vec, cd_vec
+            );
+        }
+    }
+    if (cb_v > 0) {
+        int bxm = cb.x - (v == 0 ? 1 : 0);
+        int bym = cb.y - (v == 1 ? 1 : 0);
+        int bzm = cb.z - (v == 2 ? 1 : 0);
+        sum += (double)cb_v * hrr_bra_stride_dev<double>(
+            comps7, vrr_2a, stride, ca_p, bxm, bym, bzm, cc_idx, cd.x, cd.y, cd.z, ab_vec, cd_vec
+        );
+    }
+    return sum;
+}
+
+template <int STRIDE, int MAX_M1>
+__device__ __forceinline__ void somf_2e_eval_general_dev(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count,
+    int n,
+    const double* __restrict__ d_boys_f64,
+    const Comp6* __restrict__ comps7,
+    double* __restrict__ blk_scratch, // STRIDE * STRIDE * (4 + MAX_M1)
+    const double* __restrict__ p_tot,
+    double* __restrict__ f_so_out
+) {
+    const int tid = (int)threadIdx.x;
+    const int ss = STRIDE * STRIDE;
+    double* vrr_0   = blk_scratch;
+    double* vrr_2a  = vrr_0 + ss;
+    double* vrr_2b  = vrr_2a + ss;
+    double* vrr_4ab = vrr_2b + ss;
+    double* V       = vrr_4ab + ss;
+    const int L_START[9] = {0, 1, 4, 10, 20, 35, 56, 84, 120};
+    const size_t nn = (size_t)n * (size_t)n;
+    const double two_pi25 = 34.986836655249725693;
+    const double neg_alpha_sq_half = -0.5 / (137.035999084 * 137.035999084);
+
+    for (int qid = (int)blockIdx.x; qid < count; qid += (int)gridDim.x) {
+        const WorkItem item = wl[qid];
+        const Grad4cShellPairGpu bra = bra_pairs[item.pi];
+        const Grad4cShellPairGpu ket = ket_pairs[item.qi];
+        const int sa = bra.shell_i, sb = bra.shell_j;
+        const int sc = ket.shell_i, sd = ket.shell_j;
+        const Grad4cShellGpu sh_a = shells[sa], sh_b = shells[sb];
+        const Grad4cShellGpu sh_c = shells[sc], sh_d = shells[sd];
+
+        const int la = sh_a.l, lb = sh_b.l, lc = sh_c.l, ld = sh_d.l;
+        const int na = sh_a.n_funcs, nb = sh_b.n_funcs, nc = sh_c.n_funcs, nd = sh_d.n_funcs;
+        const int max_ab = la + lb + 2;
+        const int max_cd = lc + ld;
+        const int max_m  = max_ab + max_cd;
+        const int n_a    = L_START[max_ab + 1];
+        const int n_c    = L_START[max_cd + 1];
+
+        for (int idx = tid; idx < n_a * STRIDE; idx += (int)blockDim.x) {
+            vrr_0[idx]   = 0.0;
+            vrr_2a[idx]  = 0.0;
+            vrr_2b[idx]  = 0.0;
+            vrr_4ab[idx] = 0.0;
+        }
+        __syncthreads();
+
+        for (int pab_i = 0; pab_i < bra.n_prim_pairs; ++pab_i) {
+            const Grad4cPrimPairGpu pab = prims[bra.prim_pair_start + pab_i];
+            const double p = pab.gamma;
+            const double inv_2p = 0.5 / p;
+            const double m2a = -2.0 * pab.alpha;
+            const double m2b = -2.0 * pab.beta;
+            const double p4ab = m2a * m2b;
+            for (int pcd_i = 0; pcd_i < ket.n_prim_pairs; ++pcd_i) {
+                const Grad4cPrimPairGpu pcd = prims[ket.prim_pair_start + pcd_i];
+                const double q = pcd.gamma;
+                const double inv_2q = 0.5 / q;
+                const double zeta = p + q;
+                const double inv_zeta = 1.0 / zeta;
+                const double inv_2zeta = 0.5 * inv_zeta;
+                const double rho = p * q * inv_zeta;
+                const double w0 = (p * pab.p[0] + q * pcd.p[0]) * inv_zeta;
+                const double w1 = (p * pab.p[1] + q * pcd.p[1]) * inv_zeta;
+                const double w2 = (p * pab.p[2] + q * pcd.p[2]) * inv_zeta;
+                const double wp[3] = {w0 - pab.p[0], w1 - pab.p[1], w2 - pab.p[2]};
+                const double wq[3] = {w0 - pcd.p[0], w1 - pcd.p[1], w2 - pcd.p[2]};
+                const double dx = pab.p[0] - pcd.p[0];
+                const double dy = pab.p[1] - pcd.p[1];
+                const double dz = pab.p[2] - pcd.p[2];
+                const double pq2 = dx * dx + dy * dy + dz * dz;
+                const double rho_over_p = rho / p;
+                const double rho_over_q = rho / q;
+                const double scale = two_pi25 / (p * q * sqrt(zeta)) * (pab.kab_w * pcd.kab_w);
+
+                if (tid == 0) {
+                    double boys[16];
+                    boys_batch_table_f64(max_m, rho, pq2, 0.0, 0, d_boys_f64, boys);
+                    for (int m = 0; m <= max_m; ++m) V[m] = scale * boys[m];
+                }
+                __syncthreads();
+
+                for (int la_cur = 1; la_cur <= max_ab; ++la_cur) {
+                    int a_beg = L_START[la_cur], a_end = L_START[la_cur + 1];
+                    for (int a = a_beg + tid; a < a_end; a += (int)blockDim.x) {
+                        const Comp6 ca = comps7[a];
+                        int u = ca.axis, i1 = ca.idx1, i2 = ca.idx2, nk = ca.n_k;
+                        const double pa_u = pab.pa[u];
+                        for (int m = 0; m <= max_m - la_cur; ++m) {
+                            double val = pa_u  * V[(size_t)i1 * STRIDE * MAX_M1 + m]
+                                       + wp[u] * V[(size_t)i1 * STRIDE * MAX_M1 + m + 1];
+                            if (nk > 0) {
+                                val += (double)nk * inv_2p * (V[(size_t)i2 * STRIDE * MAX_M1 + m]
+                                    - rho_over_p * V[(size_t)i2 * STRIDE * MAX_M1 + m + 1]);
+                            }
+                            V[(size_t)a * STRIDE * MAX_M1 + m] = val;
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                for (int lc_cur = 1; lc_cur <= max_cd; ++lc_cur) {
+                    int c_beg = L_START[lc_cur], c_end = L_START[lc_cur + 1];
+                    int n_c_lvl = c_end - c_beg;
+                    int total_ac = n_a * n_c_lvl;
+                    for (int ac_i = tid; ac_i < total_ac; ac_i += (int)blockDim.x) {
+                        int a = ac_i / n_c_lvl;
+                        int c = c_beg + (ac_i - a * n_c_lvl);
+                        const Comp6 ca = comps7[a];
+                        const Comp6 cc = comps7[c];
+                        int w = cc.axis, c1 = cc.idx1, c2 = cc.idx2, nk = cc.n_k;
+                        int sub_a = ca.sub[w];
+                        int aw = (w == 0) ? ca.x : ((w == 1) ? ca.y : ca.z);
+                        int m_top = max_m - ca.L - lc_cur;
+                        const double qc_w = pcd.pa[w];
+                        for (int m = 0; m <= m_top; ++m) {
+                            double val = qc_w  * V[((size_t)a * STRIDE + c1) * MAX_M1 + m]
+                                       + wq[w] * V[((size_t)a * STRIDE + c1) * MAX_M1 + m + 1];
+                            if (nk > 0) {
+                                val += (double)nk * inv_2q * (V[((size_t)a * STRIDE + c2) * MAX_M1 + m]
+                                    - rho_over_q * V[((size_t)a * STRIDE + c2) * MAX_M1 + m + 1]);
+                            }
+                            if (sub_a >= 0) {
+                                val += (double)aw * inv_2zeta * V[((size_t)sub_a * STRIDE + c1) * MAX_M1 + m + 1];
+                            }
+                            V[((size_t)a * STRIDE + c) * MAX_M1 + m] = val;
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                for (int idx = tid; idx < n_a * n_c; idx += (int)blockDim.x) {
+                    int a = idx / n_c;
+                    int c = idx - a * n_c;
+                    double val = V[((size_t)a * STRIDE + c) * MAX_M1 + 0];
+                    int dst = a * STRIDE + c;
+                    vrr_0[dst]   += val;
+                    vrr_2a[dst]  += m2a * val;
+                    vrr_2b[dst]  += m2b * val;
+                    vrr_4ab[dst] += p4ab * val;
+                }
+                __syncthreads();
+            }
+        }
+
+        const double ab_vec[3] = {
+            sh_a.center[0] - sh_b.center[0],
+            sh_a.center[1] - sh_b.center[1],
+            sh_a.center[2] - sh_b.center[2]
+        };
+        const double cd_vec[3] = {
+            sh_c.center[0] - sh_d.center[0],
+            sh_c.center[1] - sh_d.center[1],
+            sh_c.center[2] - sh_d.center[2]
+        };
+        const double mult_kl = (sc == sd) ? 1.0 : 2.0;
+        const int n_cd = nc * nd;
+        const int n_bcd = nb * n_cd;
+        const int total_abcd = na * n_bcd;
+
+        for (int abcd = tid; abcd < total_abcd; abcd += (int)blockDim.x) {
+            int ia = abcd / n_bcd;
+            int rem = abcd - ia * n_bcd;
+            int ib = rem / n_cd;
+            rem -= ib * n_cd;
+            int ic = rem / nd;
+            int id = rem - ic * nd;
+
+            if (sa == sb && ib <= ia) continue;
+
+            int mu  = sh_a.ao_offset + ia;
+            int nu  = sh_b.ao_offset + ib;
+            int lam = sh_c.ao_offset + ic;
+            int sig = sh_d.ao_offset + id;
+
+            double p_val = mult_kl * p_tot[(size_t)lam * (size_t)n + (size_t)sig];
+            if (fabs(p_val) <= 1e-16) continue;
+            double w = neg_alpha_sq_half * p_val
+                     * sh_a.comp_scales[ia] * sh_b.comp_scales[ib]
+                     * sh_c.comp_scales[ic] * sh_d.comp_scales[id];
+            if (fabs(w) <= 1e-30) continue;
+
+            int ca_idx = L_START[la] + ia;
+            int cb_idx = L_START[lb] + ib;
+            int cc_idx = L_START[lc] + ic;
+            int cd_idx = L_START[ld] + id;
+            const Comp6 ca = comps7[ca_idx];
+            const Comp6 cb = comps7[cb_idx];
+            const Comp6 cd = comps7[cd_idx];
+
+            double yz = somf_grad_eri_grad_dev(comps7, vrr_0, vrr_2a, vrr_2b, vrr_4ab, STRIDE, ca, cb, cc_idx, cd, ab_vec, cd_vec, 1, 2);
+            double zy = somf_grad_eri_grad_dev(comps7, vrr_0, vrr_2a, vrr_2b, vrr_4ab, STRIDE, ca, cb, cc_idx, cd, ab_vec, cd_vec, 2, 1);
+            double zx = somf_grad_eri_grad_dev(comps7, vrr_0, vrr_2a, vrr_2b, vrr_4ab, STRIDE, ca, cb, cc_idx, cd, ab_vec, cd_vec, 2, 0);
+            double xz = somf_grad_eri_grad_dev(comps7, vrr_0, vrr_2a, vrr_2b, vrr_4ab, STRIDE, ca, cb, cc_idx, cd, ab_vec, cd_vec, 0, 2);
+            double xy = somf_grad_eri_grad_dev(comps7, vrr_0, vrr_2a, vrr_2b, vrr_4ab, STRIDE, ca, cb, cc_idx, cd, ab_vec, cd_vec, 0, 1);
+            double yx = somf_grad_eri_grad_dev(comps7, vrr_0, vrr_2a, vrr_2b, vrr_4ab, STRIDE, ca, cb, cc_idx, cd, ab_vec, cd_vec, 1, 0);
+
+            size_t mn = (size_t)mu * (size_t)n + (size_t)nu;
+            double sx = w * (yz - zy);
+            double sy = w * (zx - xz);
+            double sz = w * (xy - yx);
+            if (sx != 0.0) atomicAdd(&f_so_out[0 * nn + mn], sx);
+            if (sy != 0.0) atomicAdd(&f_so_out[1 * nn + mn], sy);
+            if (sz != 0.0) atomicAdd(&f_so_out[2 * nn + mn], sz);
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void somf_2e_sp_f64_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count, int n,
+    const double* __restrict__ d_boys_f64, const Comp6* __restrict__ comps7,
+    double* __restrict__ d_scratch, // gridDim.x * 35 * 35 * 11
+    const double* __restrict__ p_tot,
+    double* __restrict__ f_so_out
+) {
+    double* blk_scratch = d_scratch + (size_t)blockIdx.x * (size_t)(35 * 35 * 11);
+    somf_2e_eval_general_dev<35, 7>(
+        shells, bra_pairs, ket_pairs, prims, wl, count, n,
+        d_boys_f64, comps7, blk_scratch, p_tot, f_so_out
+    );
+}
+
+extern "C" __global__ void somf_2e_d_f64_kernel(
+    const Grad4cShellGpu* __restrict__ shells,
+    const Grad4cShellPairGpu* __restrict__ bra_pairs,
+    const Grad4cShellPairGpu* __restrict__ ket_pairs,
+    const Grad4cPrimPairGpu* __restrict__ prims,
+    const WorkItem* __restrict__ wl,
+    int count, int n,
+    const double* __restrict__ d_boys_f64, const Comp6* __restrict__ comps7,
+    double* __restrict__ d_scratch, // gridDim.x * 84 * 84 * 15
+    const double* __restrict__ p_tot,
+    double* __restrict__ f_so_out
+) {
+    double* blk_scratch = d_scratch + (size_t)blockIdx.x * (size_t)(84 * 84 * 15);
+    somf_2e_eval_general_dev<84, 11>(
+        shells, bra_pairs, ket_pairs, prims, wl, count, n,
+        d_boys_f64, comps7, blk_scratch, p_tot, f_so_out
+    );
+}
 #endif // !CALCHEM_HOST_ONLY (device kernels block 1)
 
 #ifdef CALCHEM_USE_RUST_FATBIN
@@ -16581,6 +18208,7 @@ struct RijStreamEntry {
     int sp_small_end = 0;
     int n_aux_shells = 0;
     bool p_uploaded = false;
+    bool has_high_l = false;
     std::vector<AuxShellGpu> aux_shells;
 
     void free_all(PFN_cuMemFree_v2 cuMemFree) {
@@ -16821,6 +18449,7 @@ struct CudaDriverApi {
     void* fn_rij_accum = nullptr;
     void* fn_rij_v = nullptr;
     void* fn_eri3c = nullptr;
+    void* fn_eri3c_highl = nullptr;
     void* fn_eri3c_pass1_fused = nullptr;
     void* fn_eri3c_pass2_fused = nullptr;
     void* fn_eri3c_sp_q_pmax = nullptr;
@@ -16828,11 +18457,14 @@ struct CudaDriverApi {
     void* fn_eri3c_pass1_highl_f32 = nullptr;
     void* fn_eri3c_pass1_small_f64 = nullptr;
     void* fn_eri3c_pass1_exact_f64 = nullptr;
+    void* fn_eri3c_pass1_f_f64 = nullptr;
     void* fn_eri3c_pass2_small_f32 = nullptr;
     void* fn_eri3c_pass2_highl_f32 = nullptr;
     void* fn_eri3c_pass2_small_f64 = nullptr;
     void* fn_eri3c_pass2_exact_f64 = nullptr;
+    void* fn_eri3c_pass2_f_f64 = nullptr;
     void* fn_eri3c_f32 = nullptr;
+    void* fn_eri3c_highl_f32 = nullptr;
     void* fn_rij_accum_f32 = nullptr;
     void* fn_rij_v_f32 = nullptr;
     void* fn_rij_accum_batch = nullptr;
@@ -16904,6 +18536,16 @@ struct CudaDriverApi {
     void* fn_grad4c_d = nullptr;
     void* fn_grad4c_d_f32 = nullptr;
     void* fn_grad4c_f = nullptr;
+    void* fn_df_transpose_qnf = nullptr;
+    void* fn_giao_2e_filter = nullptr;
+    void* fn_giao_2e_sp = nullptr;
+    void* fn_giao_2e_sp_f32 = nullptr;
+    void* fn_giao_2e_d = nullptr;
+    void* fn_giao_2e_d_f32 = nullptr;
+    void* fn_giao_2e_f = nullptr;
+    void* fn_somf_2e_filter = nullptr;
+    void* fn_somf_2e_sp = nullptr;
+    void* fn_somf_2e_d = nullptr;
     void* fn_cosx_contract_sp = nullptr;
     void* fn_cosx_contract_d = nullptr;
     void* fn_cosx_contract_f = nullptr;
@@ -17041,7 +18683,7 @@ struct CudaDriverApi {
             cuModuleUnload(rij_mod);
         }
         rij_mod = nullptr;
-        fn_rij_accum = fn_rij_v = fn_eri3c = fn_eri3c_pass1_fused = fn_eri3c_pass2_fused = fn_eri3c_sp_q_pmax = fn_eri3c_pass1_small_f32 = fn_eri3c_pass1_highl_f32 = fn_eri3c_pass1_small_f64 = fn_eri3c_pass1_exact_f64 = fn_eri3c_pass2_small_f32 = fn_eri3c_pass2_small_f64 = fn_eri3c_pass2_highl_f32 = fn_eri3c_pass2_exact_f64 = fn_eri3c_f32 = fn_rij_accum_f32 = fn_rij_v_f32 = fn_rij_accum_batch = fn_rij_v_batch = fn_rij_accum_batch_f32 = fn_rij_v_batch_f32 = fn_zero_doubles = nullptr;
+        fn_rij_accum = fn_rij_v = fn_eri3c = fn_eri3c_highl = fn_eri3c_pass1_fused = fn_eri3c_pass2_fused = fn_eri3c_sp_q_pmax = fn_eri3c_pass1_small_f32 = fn_eri3c_pass1_highl_f32 = fn_eri3c_pass1_small_f64 = fn_eri3c_pass1_exact_f64 = fn_eri3c_pass1_f_f64 = fn_eri3c_pass2_small_f32 = fn_eri3c_pass2_small_f64 = fn_eri3c_pass2_highl_f32 = fn_eri3c_pass2_exact_f64 = fn_eri3c_pass2_f_f64 = fn_eri3c_f32 = fn_eri3c_highl_f32 = fn_rij_accum_f32 = fn_rij_v_f32 = fn_rij_accum_batch = fn_rij_v_batch = fn_rij_accum_batch_f32 = fn_rij_v_batch_f32 = fn_zero_doubles = nullptr;
         fn_vxc_rho = fn_vxc_accum = fn_vxc_eval_batch = fn_vxc_accum_batch = nullptr;
         fn_vxc_eval_rho_batch = fn_vxc_contract_rho_batch = fn_fxc_build_z = nullptr;
         fn_fxc_build_z_f32 = fn_fxc_build_z_mgga = fn_fxc_build_z_mgga_f32 = nullptr;
@@ -17061,6 +18703,9 @@ struct CudaDriverApi {
         fn_direct_d_td_64 = fn_direct_d_td_32 = fn_direct_f_td_64 = fn_direct_f_low_td_64 = fn_direct_f_low_td_32 = nullptr;
         fn_vxc_grad_force = fn_vxc_grad_force_mgga = fn_rij_grad_v = fn_rij_grad_3c = nullptr;
         fn_grad4c_filter = fn_grad4c_ssss = fn_grad4c_sp = fn_grad4c_sp_f32 = fn_grad4c_d = fn_grad4c_d_f32 = fn_grad4c_f = nullptr;
+        fn_df_transpose_qnf = nullptr;
+        fn_giao_2e_filter = fn_giao_2e_sp = fn_giao_2e_sp_f32 = fn_giao_2e_d = fn_giao_2e_d_f32 = fn_giao_2e_f = nullptr;
+        fn_somf_2e_filter = fn_somf_2e_sp = fn_somf_2e_d = nullptr;
         fn_cosx_contract_sp = fn_cosx_contract_d = fn_cosx_contract_f = nullptr;
         fn_cosx_contract_sp_pair = fn_cosx_contract_d_pair = nullptr;
         fn_cosx_contract_batch_sp = fn_cosx_contract_batch_d = nullptr;
@@ -17230,6 +18875,7 @@ struct CudaDriverApi {
             return false;
         }
         cuModuleGetFunction(&fn_eri3c, rij_mod, "eri3c_build_packed_kernel");
+        cuModuleGetFunction(&fn_eri3c_highl, rij_mod, "eri3c_build_packed_highl_kernel");
         cuModuleGetFunction(&fn_eri3c_pass1_fused, rij_mod, "eri3c_stream_pass1_fused_kernel");
         cuModuleGetFunction(&fn_eri3c_pass2_fused, rij_mod, "eri3c_stream_pass2_fused_kernel");
         cuModuleGetFunction(&fn_eri3c_sp_q_pmax, rij_mod, "eri3c_stream_sp_q_pmax_kernel");
@@ -17237,11 +18883,14 @@ struct CudaDriverApi {
         cuModuleGetFunction(&fn_eri3c_pass1_highl_f32, rij_mod, "eri3c_stream_pass1_highl_f32_kernel");
         cuModuleGetFunction(&fn_eri3c_pass1_small_f64, rij_mod, "eri3c_stream_pass1_small_f64_kernel");
         cuModuleGetFunction(&fn_eri3c_pass1_exact_f64, rij_mod, "eri3c_stream_pass1_exact_f64_kernel");
+        cuModuleGetFunction(&fn_eri3c_pass1_f_f64, rij_mod, "eri3c_stream_pass1_f_f64_kernel");
         cuModuleGetFunction(&fn_eri3c_pass2_small_f32, rij_mod, "eri3c_stream_pass2_small_f32_kernel");
         cuModuleGetFunction(&fn_eri3c_pass2_highl_f32, rij_mod, "eri3c_stream_pass2_highl_f32_kernel");
         cuModuleGetFunction(&fn_eri3c_pass2_small_f64, rij_mod, "eri3c_stream_pass2_small_f64_kernel");
         cuModuleGetFunction(&fn_eri3c_pass2_exact_f64, rij_mod, "eri3c_stream_pass2_exact_f64_kernel");
+        cuModuleGetFunction(&fn_eri3c_pass2_f_f64, rij_mod, "eri3c_stream_pass2_f_f64_kernel");
         cuModuleGetFunction(&fn_eri3c_f32, rij_mod, "eri3c_build_packed_f32_kernel");
+        cuModuleGetFunction(&fn_eri3c_highl_f32, rij_mod, "eri3c_build_packed_highl_f32_kernel");
         cuModuleGetFunction(&fn_rij_accum_f32, rij_mod, "rij_accumulate_f32_kernel");
         cuModuleGetFunction(&fn_rij_v_f32, rij_mod, "rij_contract_v_f32_kernel");
         cuModuleGetFunction(&fn_rij_accum_batch, rij_mod, "rij_accumulate_batch_kernel");
@@ -17308,6 +18957,16 @@ struct CudaDriverApi {
         cuModuleGetFunction(&fn_grad4c_d, rij_mod, "grad4c_eval_d_f64_kernel");
         cuModuleGetFunction(&fn_grad4c_d_f32, rij_mod, "grad4c_eval_d_f32_kernel");
         cuModuleGetFunction(&fn_grad4c_f, rij_mod, "grad4c_eval_f_f64_kernel");
+        cuModuleGetFunction(&fn_df_transpose_qnf, rij_mod, "df_transpose_qnf_to_nqf_kernel");
+        cuModuleGetFunction(&fn_giao_2e_filter, rij_mod, "giao_2e_filter_kernel");
+        cuModuleGetFunction(&fn_giao_2e_sp, rij_mod, "giao_2e_sp_f64_kernel");
+        cuModuleGetFunction(&fn_giao_2e_sp_f32, rij_mod, "giao_2e_sp_f32_kernel");
+        cuModuleGetFunction(&fn_giao_2e_d, rij_mod, "giao_2e_d_f64_kernel");
+        cuModuleGetFunction(&fn_giao_2e_d_f32, rij_mod, "giao_2e_d_f32_kernel");
+        cuModuleGetFunction(&fn_giao_2e_f, rij_mod, "giao_2e_f_f64_kernel");
+        cuModuleGetFunction(&fn_somf_2e_filter, rij_mod, "somf_2e_filter_kernel");
+        cuModuleGetFunction(&fn_somf_2e_sp, rij_mod, "somf_2e_sp_f64_kernel");
+        cuModuleGetFunction(&fn_somf_2e_d, rij_mod, "somf_2e_d_f64_kernel");
         cuModuleGetFunction(&fn_cosx_contract_sp, rij_mod, "cosx_contract_sp_kernel");
         cuModuleGetFunction(&fn_cosx_contract_d, rij_mod, "cosx_contract_d_kernel");
         cuModuleGetFunction(&fn_cosx_contract_f, rij_mod, "cosx_contract_f_kernel");
@@ -18097,6 +19756,7 @@ static int aux_n_funcs_host(int lp) {
         case 1: return 3;
         case 2: return 6;
         case 3: return 10;
+        case 4: return 15;
         default: return 0;
     }
 }
@@ -18122,6 +19782,7 @@ int calchem_cuda_build_eri3c_packed(
         || n_aux <= 0 || width <= 0) {
         return -1;
     }
+    bool has_high_l = false;
     for (int i = 0; i < n_aux_shells; ++i) {
         int np = aux_n_funcs_host(h_aux_shells[i].lp);
         if (np <= 0 || h_aux_shells[i].ao_offset < 0
@@ -18130,6 +19791,14 @@ int calchem_cuda_build_eri3c_packed(
             || (size_t)h_aux_shells[i].prim_start + (size_t)h_aux_shells[i].n_prims > (size_t)n_aux_prims) {
             return -1;
         }
+        if (h_aux_shells[i].lp == 4) has_high_l = true;
+    }
+    for (int i = 0; i < n_shell_pairs; ++i) {
+        if (h_shell_pairs[i].li < 0 || h_shell_pairs[i].li > 3
+            || h_shell_pairs[i].lj < 0 || h_shell_pairs[i].lj > 3) {
+            return -1;
+        }
+        if (h_shell_pairs[i].li == 3 || h_shell_pairs[i].lj == 3) has_high_l = true;
     }
     size_t b_cnt = 0, b_bytes_f64 = 0, b_bytes_f32 = 0;
     size_t aux_sh_bytes = 0, aux_pr_bytes = 0, sp_bytes = 0, pp_bytes = 0;
@@ -18235,6 +19904,17 @@ int calchem_cuda_build_eri3c_packed(
     void* fn_build = use_f32 ? g_drv.fn_eri3c_f32 : g_drv.fn_eri3c;
     int rc = g_drv.cuLaunchKernel(
         fn_build, grid_x, grid_y, 1, block_x, 1, 1, 0, nullptr, params, nullptr);
+    if (rc == 0 && has_high_l) {
+        void* fn_build_hi = use_f32 ? g_drv.fn_eri3c_highl_f32 : g_drv.fn_eri3c_highl;
+        if (!fn_build_hi) {
+            rc = -5;
+        } else {
+            const unsigned int block_x_hi = 64;
+            unsigned int grid_x_hi = ((unsigned int)n_shell_pairs + block_x_hi - 1) / block_x_hi;
+            rc = g_drv.cuLaunchKernel(
+                fn_build_hi, grid_x_hi, grid_y, 1, block_x_hi, 1, 1, 0, nullptr, params, nullptr);
+        }
+    }
     if (rc == 0) rc = g_drv.cuCtxSynchronize();
     cleanup_meta();
     if (rc != 0) {
@@ -18403,6 +20083,18 @@ int calchem_cuda_rij_stream_upload(
     }
     entry.n_aux_shells = n_aux_shells;
     entry.p_uploaded = false;
+    entry.has_high_l = false;
+    for (int i = 0; i < n_aux_shells; ++i) {
+        if (h_aux_shells[i].lp == 4) entry.has_high_l = true;
+    }
+    for (int i = 0; i < n_shell_pairs; ++i) {
+        if (h_shell_pairs[i].li < 0 || h_shell_pairs[i].li > 3
+            || h_shell_pairs[i].lj < 0 || h_shell_pairs[i].lj > 3) {
+            entry.free_all(g_drv.cuMemFree);
+            return -1;
+        }
+        if (h_shell_pairs[i].li == 3 || h_shell_pairs[i].lj == 3) entry.has_high_l = true;
+    }
     entry.aux_shells.assign(h_aux_shells, h_aux_shells + n_aux_shells);
     g_drv.rij_streams.emplace(stream_id, std::move(entry));
     return 0;
@@ -18503,8 +20195,18 @@ int calchem_cuda_rij_stream_pass1_v(
             if ((gx_sm > 0 && g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_small_f32, gx_sm, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_sm, nullptr) != 0)
                 || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_highl_f32, grid_x, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_all, nullptr) != 0
                 || (gx_sm > 0 && g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_small_f64, gx_sm, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_sm, nullptr) != 0)
-                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_exact_f64, grid_x, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_all, nullptr) != 0
-                || g_drv.cuCtxSynchronize() != 0) {
+                || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_exact_f64, grid_x, grid_y1, 1, block_x, 1, 1, 0, nullptr, p_f1_all, nullptr) != 0) {
+                return -5;
+            }
+            if (entry.has_high_l) {
+                if (!g_drv.fn_eri3c_pass1_f_f64) return -5;
+                const unsigned int bx_hi = 64;
+                unsigned int gx_hi = ((unsigned int)entry.n_shell_pairs + bx_hi - 1) / bx_hi;
+                if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_f_f64, gx_hi, grid_y1, 1, bx_hi, 1, 1, 0, nullptr, p_f1_all, nullptr) != 0) {
+                    return -5;
+                }
+            }
+            if (g_drv.cuCtxSynchronize() != 0) {
                 return -5;
             }
         } else if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass1_fused, grid_x, grid_y, 1, block_x, 1, 1, 0, nullptr, p_f1, nullptr) != 0
@@ -18590,6 +20292,14 @@ int calchem_cuda_rij_stream_pass2_accum(
                 || (gx_sm > 0 && g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_small_f64, gx_sm, grid_y2, 1, block_x, 1, 1, 0, nullptr, p_f2_sm, nullptr) != 0)
                 || g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_exact_f64, grid_x, grid_y2, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0) {
                 return -5;
+            }
+            if (entry.has_high_l) {
+                if (!g_drv.fn_eri3c_pass2_f_f64) return -5;
+                const unsigned int bx_hi = 64;
+                unsigned int gx_hi = ((unsigned int)entry.n_shell_pairs + bx_hi - 1) / bx_hi;
+                if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_f_f64, gx_hi, grid_y2, 1, bx_hi, 1, 1, 0, nullptr, p_f2, nullptr) != 0) {
+                    return -5;
+                }
             }
         } else if (g_drv.cuLaunchKernel(g_drv.fn_eri3c_pass2_fused, grid_x, 1, 1, block_x, 1, 1, 0, nullptr, p_f2, nullptr) != 0
             || g_drv.cuCtxSynchronize() != 0) {
@@ -24573,4 +26283,547 @@ extern "C" int calchem_cuda_cosx_hess_term3c_run_f32ga(
             std::chrono::duration<double, std::milli>(t3c3 - t3c2).count());
     }
     return 0;
+}
+
+extern "C" int calchem_cuda_transpose_qnf_to_nqf(
+    uint64_t d_in,
+    uint64_t d_out,
+    int q_len,
+    int n,
+    int nf
+) {
+    if (!d_in || !d_out || q_len <= 0 || n <= 0 || nf <= 0) return -1;
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_df_transpose_qnf) return -5;
+    size_t qn = 0, total = 0;
+    if (!safe_mul_sz((size_t)q_len, (size_t)n, &qn) || !safe_mul_sz(qn, (size_t)nf, &total)) {
+        return -2;
+    }
+    const unsigned int block = 256;
+    unsigned int grid = (unsigned int)((total + block - 1) / block);
+    void* params[5] = { &d_in, &d_out, &q_len, &n, &nf };
+    if (g_drv.cuLaunchKernel(g_drv.fn_df_transpose_qnf, grid, 1, 1, block, 1, 1, 0, nullptr, params, nullptr) != 0) {
+        return -5;
+    }
+    return 0;
+}
+
+extern "C" int calchem_cuda_giao_2e_jk(
+    const Grad4cShellGpu* h_shells,
+    int n_shells,
+    const Grad4cShellPairGpu* h_bra_pairs,
+    int n_bra,
+    const Grad4cShellPairGpu* h_ket_pairs,
+    int n_ket,
+    const Grad4cPrimPairGpu* h_prims,
+    int n_prims,
+    const double* h_p_tot,
+    const double* h_pair_pmax,
+    int n_ao,
+    double omega,
+    int has_omega,
+    double p_global_max,
+    double q_thresh,
+    double* h_j_out,
+    double* h_k_half_out,
+    size_t memory_limit_bytes
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!h_shells || !h_bra_pairs || !h_ket_pairs || !h_prims || !h_p_tot || !h_pair_pmax
+        || !h_j_out || !h_k_half_out
+        || n_shells <= 0 || n_bra <= 0 || n_ket <= 0 || n_prims <= 0 || n_ao <= 0) {
+        return -1;
+    }
+    for (int s = 0; s < n_shells; ++s) {
+        if (h_shells[s].l < 0 || h_shells[s].l > 3 || h_shells[s].n_funcs <= 0
+            || h_shells[s].ao_offset < 0 || h_shells[s].ao_offset + h_shells[s].n_funcs > n_ao) {
+            return -6;
+        }
+    }
+    for (int i = 0; i < n_bra; ++i) {
+        if (h_bra_pairs[i].shell_i < 0 || h_bra_pairs[i].shell_i >= n_shells
+            || h_bra_pairs[i].shell_j < 0 || h_bra_pairs[i].shell_j >= n_shells
+            || h_bra_pairs[i].prim_pair_start < 0 || h_bra_pairs[i].n_prim_pairs < 0
+            || h_bra_pairs[i].prim_pair_start + h_bra_pairs[i].n_prim_pairs > n_prims) {
+            return -1;
+        }
+    }
+    for (int i = 0; i < n_ket; ++i) {
+        if (h_ket_pairs[i].shell_i < 0 || h_ket_pairs[i].shell_i >= n_shells
+            || h_ket_pairs[i].shell_j < 0 || h_ket_pairs[i].shell_j >= n_shells
+            || h_ket_pairs[i].prim_pair_start < 0 || h_ket_pairs[i].n_prim_pairs < 0
+            || h_ket_pairs[i].prim_pair_start + h_ket_pairs[i].n_prim_pairs > n_prims) {
+            return -1;
+        }
+    }
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_giao_2e_filter || !g_drv.fn_giao_2e_sp
+        || !g_drv.fn_giao_2e_sp_f32 || !g_drv.fn_giao_2e_d || !g_drv.fn_giao_2e_d_f32
+        || !g_drv.fn_giao_2e_f || !g_drv.fn_zero_doubles) {
+        return -5;
+    }
+
+    size_t sh_b = 0, bra_b = 0, ket_b = 0, pp_b = 0, nn = 0, mat_b = 0, out3_elems = 0, out3_b = 0;
+    size_t ss = 0, pmax_b = 0, cnt_b = 0;
+    if (!safe_mul_sz((size_t)n_shells, sizeof(Grad4cShellGpu), &sh_b)
+        || !safe_mul_sz((size_t)n_bra, sizeof(Grad4cShellPairGpu), &bra_b)
+        || !safe_mul_sz((size_t)n_ket, sizeof(Grad4cShellPairGpu), &ket_b)
+        || !safe_mul_sz((size_t)n_prims, sizeof(Grad4cPrimPairGpu), &pp_b)
+        || !safe_mul_sz((size_t)n_ao, (size_t)n_ao, &nn)
+        || !safe_mul_sz(nn, sizeof(double), &mat_b)
+        || !safe_mul_sz(3, nn, &out3_elems)
+        || !safe_mul_sz(out3_elems, sizeof(double), &out3_b)
+        || !safe_mul_sz((size_t)n_shells, (size_t)n_shells, &ss)
+        || !safe_mul_sz(ss, sizeof(double), &pmax_b)
+        || !safe_mul_sz(5, sizeof(int), &cnt_b)) {
+        return -2;
+    }
+
+    uint32_t wl_stride = 1000000u;
+    size_t max_cand = (size_t)n_bra * (size_t)n_ket;
+    if (max_cand < (size_t)wl_stride) {
+        wl_stride = (uint32_t)(max_cand > 1024 ? max_cand : 1024);
+    }
+
+    size_t base_req = 0;
+    if (!safe_add_sz(sh_b, bra_b, &base_req)
+        || !safe_add_sz(base_req, ket_b, &base_req)
+        || !safe_add_sz(base_req, pp_b, &base_req)
+        || !safe_add_sz(base_req, mat_b, &base_req)
+        || !safe_add_sz(base_req, pmax_b, &base_req)
+        || !safe_add_sz(base_req, out3_b, &base_req)
+        || !safe_add_sz(base_req, out3_b, &base_req)
+        || !safe_add_sz(base_req, cnt_b, &base_req)) {
+        return -2;
+    }
+    size_t wl_cnt = 0, wl_b = 0, total_req = 0;
+    if (!safe_mul_sz(5, (size_t)wl_stride, &wl_cnt)
+        || !safe_mul_sz(wl_cnt, sizeof(WorkItem), &wl_b)
+        || !safe_add_sz(base_req, wl_b, &total_req)) {
+        return -2;
+    }
+
+    int budget_err = -3;
+    if (!g_drv.check_budget_and_free(total_req, memory_limit_bytes, &budget_err)) {
+        if (wl_stride > 65536u) {
+            wl_stride = 65536u;
+            if (!safe_mul_sz(5, (size_t)wl_stride, &wl_cnt)
+                || !safe_mul_sz(wl_cnt, sizeof(WorkItem), &wl_b)
+                || !safe_add_sz(base_req, wl_b, &total_req)) {
+                return -2;
+            }
+            if (!g_drv.check_budget_and_free(total_req, memory_limit_bytes, &budget_err)) {
+                return budget_err;
+            }
+        } else {
+            return budget_err;
+        }
+    }
+
+    struct Guard {
+        uint64_t d_sh = 0, d_bra = 0, d_ket = 0, d_pp = 0;
+        uint64_t d_pt = 0, d_pmax = 0, d_j = 0, d_kh = 0;
+        uint64_t d_wl = 0, d_wl_cnt = 0, d_scr = 0;
+        size_t base_b = 0, scr_b = 0;
+        ~Guard() {
+            if (g_drv.cuMemFree) {
+                if (d_sh)     g_drv.cuMemFree(d_sh);
+                if (d_bra)    g_drv.cuMemFree(d_bra);
+                if (d_ket)    g_drv.cuMemFree(d_ket);
+                if (d_pp)     g_drv.cuMemFree(d_pp);
+                if (d_pt)     g_drv.cuMemFree(d_pt);
+                if (d_pmax)   g_drv.cuMemFree(d_pmax);
+                if (d_j)      g_drv.cuMemFree(d_j);
+                if (d_kh)     g_drv.cuMemFree(d_kh);
+                if (d_wl)     g_drv.cuMemFree(d_wl);
+                if (d_wl_cnt) g_drv.cuMemFree(d_wl_cnt);
+                if (d_scr)    g_drv.cuMemFree(d_scr);
+            }
+            g_drv.transient_grad_bytes = 0;
+        }
+    } g;
+    g.base_b = total_req;
+
+    if (g_drv.cuMemAlloc(&g.d_sh, sh_b) != 0
+        || g_drv.cuMemAlloc(&g.d_bra, bra_b) != 0
+        || g_drv.cuMemAlloc(&g.d_ket, ket_b) != 0
+        || g_drv.cuMemAlloc(&g.d_pp, pp_b) != 0
+        || g_drv.cuMemAlloc(&g.d_pt, mat_b) != 0
+        || g_drv.cuMemAlloc(&g.d_pmax, pmax_b) != 0
+        || g_drv.cuMemAlloc(&g.d_j, out3_b) != 0
+        || g_drv.cuMemAlloc(&g.d_kh, out3_b) != 0
+        || g_drv.cuMemAlloc(&g.d_wl, wl_b) != 0
+        || g_drv.cuMemAlloc(&g.d_wl_cnt, cnt_b) != 0) {
+        return -4;
+    }
+    g_drv.transient_grad_bytes = total_req;
+
+    if (g_drv.cuMemcpyHtoD(g.d_sh, h_shells, sh_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_bra, h_bra_pairs, bra_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_ket, h_ket_pairs, ket_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_pp, h_prims, pp_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_pt, h_p_tot, mat_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_pmax, h_pair_pmax, pmax_b) != 0) {
+        return -5;
+    }
+
+    const unsigned int z_block = 256;
+    unsigned int z_grid = (unsigned int)((out3_elems + z_block - 1) / z_block);
+    void* z_pj[2] = { &g.d_j, &out3_elems };
+    void* z_pk[2] = { &g.d_kh, &out3_elems };
+    if (g_drv.cuLaunchKernel(g_drv.fn_zero_doubles, z_grid, 1, 1, z_block, 1, 1, 0, nullptr, z_pj, nullptr) != 0
+        || g_drv.cuLaunchKernel(g_drv.fn_zero_doubles, z_grid, 1, 1, z_block, 1, 1, 0, nullptr, z_pk, nullptr) != 0) {
+        return -5;
+    }
+
+    auto ensure_scr = [&](size_t per_block_b, int cnt, unsigned int max_blocks, unsigned int& out_grid) -> int {
+        unsigned int grd = (unsigned int)cnt < max_blocks ? (unsigned int)cnt : max_blocks;
+        if (grd == 0) { out_grid = 0; return 0; }
+        size_t need = 0;
+        bool fit = false;
+        while (grd >= 1) {
+            if (!safe_mul_sz((size_t)grd, per_block_b, &need)) return -2;
+            if (need <= g.scr_b) { fit = true; break; }
+            int b_err = -3;
+            if (g_drv.check_budget_for_replace(need, g.scr_b, memory_limit_bytes, &b_err)) { fit = true; break; }
+            if (grd == 1) break;
+            grd /= 2;
+        }
+        if (!fit) return -4;
+        if (need > g.scr_b) {
+            if (g.d_scr) {
+                g_drv.cuMemFree(g.d_scr);
+                g.d_scr = 0;
+                g.scr_b = 0;
+                g_drv.transient_grad_bytes = g.base_b;
+            }
+            if (g_drv.cuMemAlloc(&g.d_scr, need) != 0) return -4;
+            g.scr_b = need;
+            g_drv.transient_grad_bytes = g.base_b + need;
+        }
+        out_grid = grd;
+        return 0;
+    };
+
+    double fp32_cut = 1e-4;
+    int bra_chunk = (n_ket > 0) ? (int)((size_t)wl_stride / (size_t)n_ket) : 1;
+    if (bra_chunk < 1) bra_chunk = 1;
+    for (int pi_start = 0; pi_start < n_bra; pi_start += bra_chunk) {
+        int n_act = (pi_start + bra_chunk <= n_bra) ? bra_chunk : (n_bra - pi_start);
+        int ket_chunk = ((size_t)n_act * (size_t)n_ket <= (size_t)wl_stride) ? n_ket : (int)wl_stride;
+        for (int qi_s = 0; qi_s < n_ket; qi_s += ket_chunk) {
+            int qi_e = (qi_s + ket_chunk <= n_ket) ? (qi_s + ket_chunk) : n_ket;
+            if (g_drv.cuMemsetD8(g.d_wl_cnt, 0, cnt_b) != 0) return -5;
+            void* fp[15] = {
+                &g.d_sh, &g.d_bra, &g.d_ket, &g.d_pmax,
+                &g.d_wl, &wl_stride, &g.d_wl_cnt,
+                &pi_start, &n_act, &qi_s, &qi_e, &n_shells, &p_global_max, &q_thresh, &fp32_cut
+            };
+            if (g_drv.cuLaunchKernel(g_drv.fn_giao_2e_filter, (unsigned int)n_act, 1, 1, 128, 1, 1, 0, nullptr, fp, nullptr) != 0
+                || g_drv.cuCtxSynchronize() != 0) {
+                return -5;
+            }
+            int counts[5] = {0, 0, 0, 0, 0};
+            if (g_drv.cuMemcpyDtoH(counts, g.d_wl_cnt, sizeof(counts)) != 0) return -5;
+
+            if (counts[0] > 0) {
+                int cnt = counts[0];
+                uint64_t wl_ptr = g.d_wl + (size_t)0 * (size_t)wl_stride * sizeof(WorkItem);
+                unsigned int smem_b = 20 * 20 * (1 + 6) * (unsigned int)sizeof(double);
+                void* p_sp[14] = {
+                    &g.d_sh, &g.d_bra, &g.d_ket, &g.d_pp, &wl_ptr,
+                    &cnt, &n_ao, &omega, &has_omega, &g_drv.d_boys_f64, &g_drv.d_comps6,
+                    &g.d_pt, &g.d_j, &g.d_kh
+                };
+                if (g_drv.cuLaunchKernel(g_drv.fn_giao_2e_sp, (unsigned int)cnt, 1, 1, 32, 1, 1, smem_b, nullptr, p_sp, nullptr) != 0) return -5;
+            }
+            if (counts[1] > 0) {
+                int cnt = counts[1];
+                uint64_t wl_ptr = g.d_wl + (size_t)1 * (size_t)wl_stride * sizeof(WorkItem);
+                unsigned int smem_b = 20 * 20 * (1 + 6) * (unsigned int)sizeof(float);
+                void* p_sp[14] = {
+                    &g.d_sh, &g.d_bra, &g.d_ket, &g.d_pp, &wl_ptr,
+                    &cnt, &n_ao, &omega, &has_omega, &g_drv.d_boys_f32, &g_drv.d_comps6,
+                    &g.d_pt, &g.d_j, &g.d_kh
+                };
+                if (g_drv.cuLaunchKernel(g_drv.fn_giao_2e_sp_f32, (unsigned int)cnt, 1, 1, 32, 1, 1, smem_b, nullptr, p_sp, nullptr) != 0) return -5;
+            }
+            if (counts[2] > 0) {
+                int cnt = counts[2];
+                unsigned int d_grid = 0;
+                int scr_rc = ensure_scr((size_t)(56 * 56 * 11) * sizeof(double), cnt, 256, d_grid);
+                if (scr_rc != 0) return scr_rc;
+                uint64_t wl_ptr = g.d_wl + (size_t)2 * (size_t)wl_stride * sizeof(WorkItem);
+                void* p_d[15] = {
+                    &g.d_sh, &g.d_bra, &g.d_ket, &g.d_pp, &wl_ptr,
+                    &cnt, &n_ao, &omega, &has_omega, &g_drv.d_boys_f64, &g_drv.d_comps6,
+                    &g.d_scr, &g.d_pt, &g.d_j, &g.d_kh
+                };
+                if (g_drv.cuLaunchKernel(g_drv.fn_giao_2e_d, d_grid, 1, 1, 64, 1, 1, 0, nullptr, p_d, nullptr) != 0) return -5;
+            }
+            if (counts[3] > 0) {
+                int cnt = counts[3];
+                unsigned int d_grid = 0;
+                int scr_rc = ensure_scr((size_t)(56 * 56 * 11) * sizeof(float), cnt, 512, d_grid);
+                if (scr_rc != 0) return scr_rc;
+                uint64_t wl_ptr = g.d_wl + (size_t)3 * (size_t)wl_stride * sizeof(WorkItem);
+                void* p_d[15] = {
+                    &g.d_sh, &g.d_bra, &g.d_ket, &g.d_pp, &wl_ptr,
+                    &cnt, &n_ao, &omega, &has_omega, &g_drv.d_boys_f32, &g_drv.d_comps6,
+                    &g.d_scr, &g.d_pt, &g.d_j, &g.d_kh
+                };
+                if (g_drv.cuLaunchKernel(g_drv.fn_giao_2e_d_f32, d_grid, 1, 1, 64, 1, 1, 0, nullptr, p_d, nullptr) != 0) return -5;
+            }
+            if (counts[4] > 0) {
+                int cnt = counts[4];
+                unsigned int f_grid = 0;
+                int scr_rc = ensure_scr((size_t)(120 * 120 * 15) * sizeof(double), cnt, 32, f_grid);
+                if (scr_rc != 0) return scr_rc;
+                uint64_t wl_ptr = g.d_wl + (size_t)4 * (size_t)wl_stride * sizeof(WorkItem);
+                void* p_f[15] = {
+                    &g.d_sh, &g.d_bra, &g.d_ket, &g.d_pp, &wl_ptr,
+                    &cnt, &n_ao, &omega, &has_omega, &g_drv.d_boys_f64, &g_drv.d_comps6,
+                    &g.d_scr, &g.d_pt, &g.d_j, &g.d_kh
+                };
+                if (g_drv.cuLaunchKernel(g_drv.fn_giao_2e_f, f_grid, 1, 1, 64, 1, 1, 0, nullptr, p_f, nullptr) != 0) return -5;
+            }
+            if (g_drv.cuCtxSynchronize() != 0) return -5;
+        }
+    }
+
+    if (g_drv.cuMemcpyDtoH(h_j_out, g.d_j, out3_b) != 0
+        || g_drv.cuMemcpyDtoH(h_k_half_out, g.d_kh, out3_b) != 0) {
+        return -5;
+    }
+    return 0;
+}
+
+extern "C" int calchem_cuda_somf_2e_coulomb(
+    const Grad4cShellGpu* h_shells,
+    int n_shells,
+    const Grad4cShellPairGpu* h_bra_pairs,
+    int n_bra,
+    const Grad4cShellPairGpu* h_ket_pairs,
+    int n_ket,
+    const Grad4cPrimPairGpu* h_prims,
+    int n_prims,
+    const double* h_p_tot,
+    int n_ao,
+    double thresh,
+    double* h_f_so_out,
+    size_t memory_limit_bytes
+) {
+    std::lock_guard<std::mutex> lock(rij_mutex);
+    if (!h_shells || !h_bra_pairs || !h_ket_pairs || !h_prims || !h_p_tot || !h_f_so_out
+        || n_shells <= 0 || n_bra <= 0 || n_ket <= 0 || n_prims <= 0 || n_ao <= 0) {
+        return -1;
+    }
+    for (int s = 0; s < n_shells; ++s) {
+        if (h_shells[s].l < 0 || h_shells[s].l > 2 || h_shells[s].n_funcs <= 0
+            || h_shells[s].ao_offset < 0 || h_shells[s].ao_offset + h_shells[s].n_funcs > n_ao) {
+            return -6;
+        }
+    }
+    for (int i = 0; i < n_bra; ++i) {
+        if (h_bra_pairs[i].shell_i < 0 || h_bra_pairs[i].shell_i >= n_shells
+            || h_bra_pairs[i].shell_j < 0 || h_bra_pairs[i].shell_j >= n_shells
+            || h_bra_pairs[i].prim_pair_start < 0 || h_bra_pairs[i].n_prim_pairs < 0
+            || h_bra_pairs[i].prim_pair_start + h_bra_pairs[i].n_prim_pairs > n_prims) {
+            return -1;
+        }
+    }
+    for (int i = 0; i < n_ket; ++i) {
+        if (h_ket_pairs[i].shell_i < 0 || h_ket_pairs[i].shell_i >= n_shells
+            || h_ket_pairs[i].shell_j < 0 || h_ket_pairs[i].shell_j >= n_shells
+            || h_ket_pairs[i].prim_pair_start < 0 || h_ket_pairs[i].n_prim_pairs < 0
+            || h_ket_pairs[i].prim_pair_start + h_ket_pairs[i].n_prim_pairs > n_prims) {
+            return -1;
+        }
+    }
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_somf_2e_filter || !g_drv.fn_somf_2e_sp
+        || !g_drv.fn_somf_2e_d || !g_drv.fn_zero_doubles) {
+        return -5;
+    }
+
+    size_t sh_b = 0, bra_b = 0, ket_b = 0, pp_b = 0, nn = 0, mat_b = 0, out3_elems = 0, out3_b = 0, cnt_b = 0;
+    if (!safe_mul_sz((size_t)n_shells, sizeof(Grad4cShellGpu), &sh_b)
+        || !safe_mul_sz((size_t)n_bra, sizeof(Grad4cShellPairGpu), &bra_b)
+        || !safe_mul_sz((size_t)n_ket, sizeof(Grad4cShellPairGpu), &ket_b)
+        || !safe_mul_sz((size_t)n_prims, sizeof(Grad4cPrimPairGpu), &pp_b)
+        || !safe_mul_sz((size_t)n_ao, (size_t)n_ao, &nn)
+        || !safe_mul_sz(nn, sizeof(double), &mat_b)
+        || !safe_mul_sz(3, nn, &out3_elems)
+        || !safe_mul_sz(out3_elems, sizeof(double), &out3_b)
+        || !safe_mul_sz(2, sizeof(int), &cnt_b)) {
+        return -2;
+    }
+
+    uint32_t wl_stride = 1000000u;
+    size_t max_cand = (size_t)n_bra * (size_t)n_ket;
+    if (max_cand < (size_t)wl_stride) {
+        wl_stride = (uint32_t)(max_cand > 1024 ? max_cand : 1024);
+    }
+
+    size_t base_req = 0;
+    if (!safe_add_sz(sh_b, bra_b, &base_req)
+        || !safe_add_sz(base_req, ket_b, &base_req)
+        || !safe_add_sz(base_req, pp_b, &base_req)
+        || !safe_add_sz(base_req, mat_b, &base_req)
+        || !safe_add_sz(base_req, out3_b, &base_req)
+        || !safe_add_sz(base_req, cnt_b, &base_req)) {
+        return -2;
+    }
+    size_t wl_cnt = 0, wl_b = 0, total_req = 0;
+    if (!safe_mul_sz(2, (size_t)wl_stride, &wl_cnt)
+        || !safe_mul_sz(wl_cnt, sizeof(WorkItem), &wl_b)
+        || !safe_add_sz(base_req, wl_b, &total_req)) {
+        return -2;
+    }
+
+    int budget_err = -3;
+    if (!g_drv.check_budget_and_free(total_req, memory_limit_bytes, &budget_err)) {
+        if (wl_stride > 65536u) {
+            wl_stride = 65536u;
+            if (!safe_mul_sz(2, (size_t)wl_stride, &wl_cnt)
+                || !safe_mul_sz(wl_cnt, sizeof(WorkItem), &wl_b)
+                || !safe_add_sz(base_req, wl_b, &total_req)) {
+                return -2;
+            }
+            if (!g_drv.check_budget_and_free(total_req, memory_limit_bytes, &budget_err)) {
+                return budget_err;
+            }
+        } else {
+            return budget_err;
+        }
+    }
+
+    struct Guard {
+        uint64_t d_sh = 0, d_bra = 0, d_ket = 0, d_pp = 0;
+        uint64_t d_pt = 0, d_out = 0, d_wl = 0, d_wl_cnt = 0, d_scr = 0;
+        size_t base_b = 0, scr_b = 0;
+        ~Guard() {
+            if (g_drv.cuMemFree) {
+                if (d_sh)     g_drv.cuMemFree(d_sh);
+                if (d_bra)    g_drv.cuMemFree(d_bra);
+                if (d_ket)    g_drv.cuMemFree(d_ket);
+                if (d_pp)     g_drv.cuMemFree(d_pp);
+                if (d_pt)     g_drv.cuMemFree(d_pt);
+                if (d_out)    g_drv.cuMemFree(d_out);
+                if (d_wl)     g_drv.cuMemFree(d_wl);
+                if (d_wl_cnt) g_drv.cuMemFree(d_wl_cnt);
+                if (d_scr)    g_drv.cuMemFree(d_scr);
+            }
+            g_drv.transient_grad_bytes = 0;
+        }
+    } g;
+    g.base_b = total_req;
+
+    if (g_drv.cuMemAlloc(&g.d_sh, sh_b) != 0
+        || g_drv.cuMemAlloc(&g.d_bra, bra_b) != 0
+        || g_drv.cuMemAlloc(&g.d_ket, ket_b) != 0
+        || g_drv.cuMemAlloc(&g.d_pp, pp_b) != 0
+        || g_drv.cuMemAlloc(&g.d_pt, mat_b) != 0
+        || g_drv.cuMemAlloc(&g.d_out, out3_b) != 0
+        || g_drv.cuMemAlloc(&g.d_wl, wl_b) != 0
+        || g_drv.cuMemAlloc(&g.d_wl_cnt, cnt_b) != 0) {
+        return -4;
+    }
+    g_drv.transient_grad_bytes = total_req;
+
+    if (g_drv.cuMemcpyHtoD(g.d_sh, h_shells, sh_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_bra, h_bra_pairs, bra_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_ket, h_ket_pairs, ket_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_pp, h_prims, pp_b) != 0
+        || g_drv.cuMemcpyHtoD(g.d_pt, h_p_tot, mat_b) != 0) {
+        return -5;
+    }
+
+    const unsigned int z_block = 256;
+    unsigned int z_grid = (unsigned int)((out3_elems + z_block - 1) / z_block);
+    void* z_p[2] = { &g.d_out, &out3_elems };
+    if (g_drv.cuLaunchKernel(g_drv.fn_zero_doubles, z_grid, 1, 1, z_block, 1, 1, 0, nullptr, z_p, nullptr) != 0) {
+        return -5;
+    }
+
+    auto ensure_scr = [&](size_t per_block_b, int cnt, unsigned int max_blocks, unsigned int& out_grid) -> int {
+        unsigned int grd = (unsigned int)cnt < max_blocks ? (unsigned int)cnt : max_blocks;
+        if (grd == 0) { out_grid = 0; return 0; }
+        size_t need = 0;
+        bool fit = false;
+        while (grd >= 1) {
+            if (!safe_mul_sz((size_t)grd, per_block_b, &need)) return -2;
+            if (need <= g.scr_b) { fit = true; break; }
+            int b_err = -3;
+            if (g_drv.check_budget_for_replace(need, g.scr_b, memory_limit_bytes, &b_err)) { fit = true; break; }
+            if (grd == 1) break;
+            grd /= 2;
+        }
+        if (!fit) return -4;
+        if (need > g.scr_b) {
+            if (g.d_scr) {
+                g_drv.cuMemFree(g.d_scr);
+                g.d_scr = 0;
+                g.scr_b = 0;
+                g_drv.transient_grad_bytes = g.base_b;
+            }
+            if (g_drv.cuMemAlloc(&g.d_scr, need) != 0) return -4;
+            g.scr_b = need;
+            g_drv.transient_grad_bytes = g.base_b + need;
+        }
+        out_grid = grd;
+        return 0;
+    };
+
+    int bra_chunk = (n_ket > 0) ? (int)((size_t)wl_stride / (size_t)n_ket) : 1;
+    if (bra_chunk < 1) bra_chunk = 1;
+    for (int pi_start = 0; pi_start < n_bra; pi_start += bra_chunk) {
+        int n_act = (pi_start + bra_chunk <= n_bra) ? bra_chunk : (n_bra - pi_start);
+        int ket_chunk = ((size_t)n_act * (size_t)n_ket <= (size_t)wl_stride) ? n_ket : (int)wl_stride;
+        for (int qi_s = 0; qi_s < n_ket; qi_s += ket_chunk) {
+            int qi_e = (qi_s + ket_chunk <= n_ket) ? (qi_s + ket_chunk) : n_ket;
+            if (g_drv.cuMemsetD8(g.d_wl_cnt, 0, cnt_b) != 0) return -5;
+            void* fp[11] = {
+                &g.d_sh, &g.d_bra, &g.d_ket,
+                &g.d_wl, &wl_stride, &g.d_wl_cnt,
+                &pi_start, &n_act, &qi_s, &qi_e, &thresh
+            };
+            if (g_drv.cuLaunchKernel(g_drv.fn_somf_2e_filter, (unsigned int)n_act, 1, 1, 128, 1, 1, 0, nullptr, fp, nullptr) != 0
+                || g_drv.cuCtxSynchronize() != 0) {
+                return -5;
+            }
+            int counts[2] = {0, 0};
+            if (g_drv.cuMemcpyDtoH(counts, g.d_wl_cnt, sizeof(counts)) != 0) return -5;
+
+            if (counts[0] > 0) {
+                int cnt = counts[0];
+                unsigned int sp_grid = 0;
+                int scr_rc = ensure_scr((size_t)(35 * 35 * 11) * sizeof(double), cnt, 128, sp_grid);
+                if (scr_rc != 0) return scr_rc;
+                uint64_t wl_ptr = g.d_wl + (size_t)0 * (size_t)wl_stride * sizeof(WorkItem);
+                void* p_sp[12] = {
+                    &g.d_sh, &g.d_bra, &g.d_ket, &g.d_pp, &wl_ptr,
+                    &cnt, &n_ao, &g_drv.d_boys_f64, &g_drv.d_comps6,
+                    &g.d_scr, &g.d_pt, &g.d_out
+                };
+                if (g_drv.cuLaunchKernel(g_drv.fn_somf_2e_sp, sp_grid, 1, 1, 64, 1, 1, 0, nullptr, p_sp, nullptr) != 0) return -5;
+            }
+            if (counts[1] > 0) {
+                int cnt = counts[1];
+                unsigned int d_grid = 0;
+                int scr_rc = ensure_scr((size_t)(84 * 84 * 15) * sizeof(double), cnt, 64, d_grid);
+                if (scr_rc != 0) return scr_rc;
+                uint64_t wl_ptr = g.d_wl + (size_t)1 * (size_t)wl_stride * sizeof(WorkItem);
+                void* p_d[12] = {
+                    &g.d_sh, &g.d_bra, &g.d_ket, &g.d_pp, &wl_ptr,
+                    &cnt, &n_ao, &g_drv.d_boys_f64, &g_drv.d_comps6,
+                    &g.d_scr, &g.d_pt, &g.d_out
+                };
+                if (g_drv.cuLaunchKernel(g_drv.fn_somf_2e_d, d_grid, 1, 1, 64, 1, 1, 0, nullptr, p_d, nullptr) != 0) return -5;
+            }
+            if (g_drv.cuCtxSynchronize() != 0) return -5;
+        }
+    }
+
+    return (g_drv.cuMemcpyDtoH(h_f_so_out, g.d_out, out3_b) == 0) ? 0 : -5;
 }

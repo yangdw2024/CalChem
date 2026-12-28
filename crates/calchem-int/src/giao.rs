@@ -1165,6 +1165,177 @@ pub fn compute_giao_2e_jk_ao(
     (j_mats, k_mats)
 }
 
+/// GPU-accelerated 2e GIAO skeleton Coulomb ($\tilde{J}^{(q)}$) and exact-exchange
+/// ($\tilde{K}^{(q)}$) derivative builder with clean CPU fallback.
+/// Returns `(j_mats, k_mats, gpu_kernel_invocations, gpu_fallback_invocations)`.
+pub fn compute_giao_2e_jk_ao_with_gpu(
+    basis: &BasisSet,
+    p_tot: &Matrix2D,
+    omega: Option<f64>,
+    screen_threshold: f64,
+    use_gpu: bool,
+) -> ([Matrix2D; 3], [Matrix2D; 3], usize, usize) {
+    if !use_gpu || !calchem_cuda::is_cuda_available() {
+        let (j, k) = compute_giao_2e_jk_ao(basis, p_tot, omega, screen_threshold);
+        return (j, k, 0, 0);
+    }
+
+    let n = basis.n_ao;
+    let n_shells = basis.shells.len();
+    if n == 0 || n_shells == 0 {
+        let z = || [Matrix2D::zeros(n, n), Matrix2D::zeros(n, n), Matrix2D::zeros(n, n)];
+        return (z(), z(), 0, 0);
+    }
+
+    let sc = SchwarzScreening::new(basis, screen_threshold);
+    let mut pair_pmax = vec![0.0f64; n_shells * n_shells];
+    for sa in 0..n_shells {
+        let sha = &basis.shells[sa];
+        for sb in sa..n_shells {
+            let shb = &basis.shells[sb];
+            let mut m = 0.0f64;
+            for ia in 0..sha.n_functions() {
+                let mu = sha.ao_offset + ia;
+                let row = &p_tot.data[mu * n..(mu + 1) * n];
+                for ib in 0..shb.n_functions() {
+                    let v = row[shb.ao_offset + ib].abs();
+                    if v > m {
+                        m = v;
+                    }
+                }
+            }
+            pair_pmax[sa * n_shells + sb] = m;
+            pair_pmax[sb * n_shells + sa] = m;
+        }
+    }
+    let p_global_max = pair_pmax.iter().copied().fold(0.0f64, f64::max).max(1.0);
+    let q_thresh = screen_threshold * 1e-2;
+    let b_max = sc.bounds.iter().copied().fold(0.0f64, f64::max);
+
+    let mut gpu_shells = Vec::with_capacity(n_shells);
+    for shell in &basis.shells {
+        let l = shell.shell_type.angular_momentum();
+        if l > 3 {
+            let (j, k) = compute_giao_2e_jk_ao(basis, p_tot, omega, screen_threshold);
+            return (j, k, 0, 1);
+        }
+        let lead_norm_1 = calchem_basis::primitive_norm(1.0, [l, 0, 0]);
+        let mut comp_scales = [0.0f64; 10];
+        for (idx, &lmn) in shell.shell_type.components().iter().enumerate() {
+            comp_scales[idx] = calchem_basis::primitive_norm(1.0, lmn) / lead_norm_1;
+        }
+        gpu_shells.push(calchem_cuda::Grad4cShellGpu {
+            center: shell.center,
+            comp_scales,
+            l: l as i32,
+            ao_offset: shell.ao_offset as i32,
+            n_funcs: shell.n_functions() as i32,
+            atom_index: shell.atom_index as i32,
+        });
+    }
+
+    let mut gpu_bra = Vec::new();
+    let mut gpu_ket = Vec::new();
+    let mut gpu_prims = Vec::new();
+
+    let mut push_pair = |sa_idx: usize, sb_idx: usize, bound: f64, dst: &mut Vec<calchem_cuda::Grad4cShellPairGpu>| {
+        let sa = &basis.shells[sa_idx];
+        let sb = &basis.shells[sb_idx];
+        let la = sa.shell_type.angular_momentum();
+        let lb = sb.shell_type.angular_momentum();
+        let prim_start = gpu_prims.len() as i32;
+        for (pa_idx, pa_prim) in sa.primitives.iter().enumerate() {
+            let ca_lead = pa_prim.coeff * sa.primitive_norm_for(pa_idx, [la, 0, 0]);
+            for (pb_idx, pb_prim) in sb.primitives.iter().enumerate() {
+                let gp = GaussianPair::new(pa_prim.exponent, sa.center, pb_prim.exponent, sb.center);
+                if gp.kab < 1e-18 {
+                    continue;
+                }
+                let cb_lead = pb_prim.coeff * sb.primitive_norm_for(pb_idx, [lb, 0, 0]);
+                gpu_prims.push(calchem_cuda::Grad4cPrimPairGpu {
+                    gamma: gp.gamma,
+                    kab_w: gp.kab * ca_lead * cb_lead,
+                    alpha: pa_prim.exponent,
+                    beta: pb_prim.exponent,
+                    p: gp.p,
+                    pa: gp.pa,
+                });
+            }
+        }
+        let n_pp = (gpu_prims.len() as i32) - prim_start;
+        if n_pp > 0 {
+            dst.push(calchem_cuda::Grad4cShellPairGpu {
+                shell_i: sa_idx as i32,
+                shell_j: sb_idx as i32,
+                bound,
+                prim_pair_start: prim_start,
+                n_prim_pairs: n_pp,
+            });
+        }
+    };
+
+    for sa in 0..n_shells {
+        for sb in (sa + 1)..n_shells {
+            let ca = basis.shells[sa].center;
+            let cb = basis.shells[sb].center;
+            if ca[0] == cb[0] && ca[1] == cb[1] && ca[2] == cb[2] {
+                continue;
+            }
+            let b = sc.bound(sa, sb);
+            if b > 0.0 {
+                push_pair(sa, sb, b, &mut gpu_bra);
+            }
+        }
+    }
+    for sc_idx in 0..n_shells {
+        for sd_idx in sc_idx..n_shells {
+            let b = sc.bound(sc_idx, sd_idx);
+            if b * b_max * p_global_max >= q_thresh {
+                push_pair(sc_idx, sd_idx, b, &mut gpu_ket);
+            }
+        }
+    }
+
+    if gpu_bra.is_empty() || gpu_ket.is_empty() || gpu_prims.is_empty() {
+        let z = || [Matrix2D::zeros(n, n), Matrix2D::zeros(n, n), Matrix2D::zeros(n, n)];
+        return (z(), z(), 0, 0);
+    }
+
+    let nn = n * n;
+    let mut j_raw = vec![0.0f64; 3 * nn];
+    let mut k_half = vec![0.0f64; 3 * nn];
+    if calchem_cuda::cuda_giao_2e_jk(
+        &gpu_shells,
+        &gpu_bra,
+        &gpu_ket,
+        &gpu_prims,
+        &p_tot.data,
+        &pair_pmax,
+        n,
+        omega,
+        p_global_max,
+        q_thresh,
+        &mut j_raw,
+        &mut k_half,
+    ) {
+        let mut j_mats = [Matrix2D::zeros(n, n), Matrix2D::zeros(n, n), Matrix2D::zeros(n, n)];
+        let mut k_mats = [Matrix2D::zeros(n, n), Matrix2D::zeros(n, n), Matrix2D::zeros(n, n)];
+        for q in 0..3 {
+            let off = q * nn;
+            for i in 0..n {
+                for j in 0..n {
+                    j_mats[q].set(i, j, j_raw[off + i * n + j] - j_raw[off + j * n + i]);
+                    k_mats[q].set(i, j, k_half[off + i * n + j] - k_half[off + j * n + i]);
+                }
+            }
+        }
+        (j_mats, k_mats, 1, 0)
+    } else {
+        let (j, k) = compute_giao_2e_jk_ao(basis, p_tot, omega, screen_threshold);
+        (j, k, 0, 1)
+    }
+}
+
 /// Computes the exact antisymmetric exchange contraction for a real antisymmetric density
 /// perturbation $P^{\text{asym}}$ ($P^{\text{asym}}_{\lambda\sigma} = -P^{\text{asym}}_{\sigma\lambda}$):
 /// $$K^{\text{asym}}(P)_{\mu\nu} = \sum_{\lambda\sigma} P_{\lambda\sigma} (\mu\lambda | \sigma\nu).$$
@@ -1517,5 +1688,45 @@ mod tests {
         assert!(max_j < 1e-11, "GIAO J_b not antisymmetric: {max_j:.3e}");
         assert!(max_k < 1e-11, "GIAO K_b not antisymmetric: {max_k:.3e}");
         assert!(max_ka < 1e-11, "K_asym not antisymmetric: {max_ka:.3e}");
+    }
+
+    #[test]
+    fn test_giao_2e_jk_gpu_cpu_parity_dp_and_tzvp() {
+        let mol = water_mol();
+        for &(bname, omega) in &[
+            ("6-31G(d,p)", None),
+            ("6-31G(d,p)", Some(0.33)),
+            ("def2-TZVP", None),
+        ] {
+            let basis = BasisSet::from_name(bname, &mol).unwrap();
+            let n = basis.n_ao;
+            let mut p_sym = Matrix2D::zeros(n, n);
+            for i in 0..n {
+                p_sym.set(i, i, 0.8 / ((i % 5 + 1) as f64));
+                for j in (i + 1)..n {
+                    let v = 0.04 / ((i + j + 1) as f64);
+                    p_sym.set(i, j, v);
+                    p_sym.set(j, i, v);
+                }
+            }
+            let (j_cpu, k_cpu, _, _) = compute_giao_2e_jk_ao_with_gpu(&basis, &p_sym, omega, 1e-12, false);
+            let (j_gpu, k_gpu, gk, gfb) = compute_giao_2e_jk_ao_with_gpu(&basis, &p_sym, omega, 1e-12, true);
+            assert_eq!(gfb, 0, "unexpected GPU fallback on {bname} (omega={omega:?})");
+            if calchem_cuda::is_cuda_available() {
+                assert!(gk > 0, "expected GPU kernel invocation on {bname}");
+            }
+            let mut max_j = 0.0f64;
+            let mut max_k = 0.0f64;
+            for q in 0..3 {
+                for idx in 0..n * n {
+                    max_j = max_j.max((j_gpu[q].data[idx] - j_cpu[q].data[idx]).abs());
+                    max_k = max_k.max((k_gpu[q].data[idx] - k_cpu[q].data[idx]).abs());
+                }
+            }
+            assert!(
+                max_j < 1e-8 && max_k < 1e-8,
+                "GIAO 2e GPU vs CPU mismatch on {bname} (omega={omega:?}): max_j={max_j:.3e}, max_k={max_k:.3e}"
+            );
+        }
     }
 }

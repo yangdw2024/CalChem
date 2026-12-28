@@ -13,7 +13,7 @@ use calchem_basis::spherical::shell_cart_to_sph;
 use calchem_basis::{BasisSet, ShellType};
 use calchem_int::density_fitting::{
     compute_2center_coulomb_metric, project_aux_metric_to_spherical, shell_3center_block_into,
-    AuxiliaryBasisSet,
+    AuxiliaryBasisSet, DfJkEngine,
 };
 use calchem_int::screening::shell_pair_bounds;
 use calchem_model::{CalcError, Molecule};
@@ -389,6 +389,22 @@ pub fn ri_rmp2(
     frozen_core: bool,
     use_gpu: bool,
 ) -> Result<RiMp2Result, CalcError> {
+    ri_rmp2_with_df_jk(mol, primary, mo_coeffs, mo_energies, n_occ, frozen_core, use_gpu, None)
+}
+
+/// Evaluates closed-shell `RI-MP2` and Grimme `SCS-MP2`, optionally reusing a precomputed
+/// [`DfJkEngine`] decomposed 3-center tensor (`B_{Q, mu nu}`) from `--df-scf` / `--rijk`.
+#[allow(clippy::too_many_arguments)]
+pub fn ri_rmp2_with_df_jk(
+    mol: &Molecule,
+    primary: &BasisSet,
+    mo_coeffs: &Matrix2D,
+    mo_energies: &[f64],
+    n_occ: usize,
+    frozen_core: bool,
+    use_gpu: bool,
+    shared_df_jk: Option<&DfJkEngine>,
+) -> Result<RiMp2Result, CalcError> {
     let n_ao = primary.n_ao;
     let n_mo = mo_coeffs.cols;
     let n_core = if frozen_core {
@@ -415,10 +431,6 @@ pub fn ri_rmp2(
         });
     }
 
-    let aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
-    let (m_inv_sqrt, n_aux_eff) = build_spherical_metric_inv_sqrt(&aux, 1e-12)?;
-    let pairs = active_shell_pairs(primary);
-
     let mut c_vir = vec![0.0f64; n_ao * n_vir];
     for mu in 0..n_ao {
         for a in 0..n_vir {
@@ -431,66 +443,116 @@ pub fn ri_rmp2(
     let gpu_k = AtomicUsize::new(0);
     let gpu_fb = AtomicUsize::new(0);
 
-    // Choose occupied block size keeping each B_blk <= ~64 MiB
-    let bytes_per_occ = (n_vir * n_aux_eff * 8).max(1);
-    let max_blk = ((64usize << 20) / bytes_per_occ).clamp(1, 32);
-    let occ_blk_size = max_blk.min(n_act);
-
-    let mut blocks: Vec<(usize, usize, Vec<f64>)> = Vec::new();
-    let mut i0 = 0usize;
-    while i0 < n_act {
-        let len = occ_blk_size.min(n_act - i0);
-        let mut c_occ_blk = vec![0.0f64; n_ao * len];
-        for mu in 0..n_ao {
-            for il in 0..len {
-                c_occ_blk[mu * len + il] = mo_coeffs.get(mu, n_core + i0 + il);
+    let (n_aux_cart, n_aux_eff, aux_basis_name, blocks): (
+        usize,
+        usize,
+        String,
+        Vec<(usize, usize, Vec<f64>)>,
+    ) = if let Some(df) = shared_df_jk {
+        let n_aux_eff = df.n_aux_eff;
+        let bytes_per_occ = (n_vir * n_aux_eff * 8).max(1);
+        let max_blk = ((64usize << 20) / bytes_per_occ).clamp(1, 32);
+        let occ_blk_size = max_blk.min(n_act);
+        let mut blks = Vec::new();
+        let mut i0 = 0usize;
+        while i0 < n_act {
+            let len = occ_blk_size.min(n_act - i0);
+            let mut c_occ_blk = vec![0.0f64; n_ao * len];
+            for mu in 0..n_ao {
+                for il in 0..len {
+                    c_occ_blk[mu * len + il] = mo_coeffs.get(mu, n_core + i0 + il);
+                }
             }
+            let b_blk = df.transform_mo_block(&c_occ_blk, len, &c_vir, n_vir, &gpu_k, &gpu_fb)?;
+            blks.push((i0, len, b_blk));
+            i0 += len;
         }
-        let b_blk = build_b_occ_block(
-            primary,
-            &aux,
-            &m_inv_sqrt,
-            n_aux_eff,
-            &c_occ_blk,
-            len,
-            &c_vir,
-            n_vir,
-            &pairs,
-            use_gpu,
-            &gpu_k,
-            &gpu_fb,
-        )?;
-        blocks.push((i0, len, b_blk));
-        i0 += len;
-    }
+        (df.aux_basis.n_aux, n_aux_eff, df.aux_basis.name.clone(), blks)
+    } else {
+        let aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
+        let (m_inv_sqrt, n_aux_eff) = build_spherical_metric_inv_sqrt(&aux, 1e-12)?;
+        let pairs = active_shell_pairs(primary);
+
+        let bytes_per_occ = (n_vir * n_aux_eff * 8).max(1);
+        let max_blk = ((64usize << 20) / bytes_per_occ).clamp(1, 32);
+        let occ_blk_size = max_blk.min(n_act);
+
+        let mut blks = Vec::new();
+        let mut i0 = 0usize;
+        while i0 < n_act {
+            let len = occ_blk_size.min(n_act - i0);
+            let mut c_occ_blk = vec![0.0f64; n_ao * len];
+            for mu in 0..n_ao {
+                for il in 0..len {
+                    c_occ_blk[mu * len + il] = mo_coeffs.get(mu, n_core + i0 + il);
+                }
+            }
+            let b_blk = build_b_occ_block(
+                primary,
+                &aux,
+                &m_inv_sqrt,
+                n_aux_eff,
+                &c_occ_blk,
+                len,
+                &c_vir,
+                n_vir,
+                &pairs,
+                use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )?;
+            blks.push((i0, len, b_blk));
+            i0 += len;
+        }
+        (aux.n_aux, n_aux_eff, aux.name, blks)
+    };
 
     let mut e_os = 0.0f64;
     let mut e_ss = 0.0f64;
     let mut k_mat = vec![0.0f64; n_vir * n_vir];
     let stride_i = n_vir * n_aux_eff;
 
-    for bi in 0..blocks.len() {
-        let (i_start, i_len, ref b_i_blk) = blocks[bi];
-        for bj in bi..blocks.len() {
-            let (j_start, j_len, ref b_j_blk) = blocks[bj];
-            for il in 0..i_len {
-                let i_abs = i_start + il;
-                let b_i = &b_i_blk[il * stride_i..(il + 1) * stride_i];
-                let jl_start = if bi == bj { il } else { 0 };
-                for jl in jl_start..j_len {
-                    let j_abs = j_start + jl;
-                    let b_j = &b_j_blk[jl * stride_i..(jl + 1) * stride_i];
-                    matmul_nt_maybe_gpu(
+    // GPU-resident `(ia|jb)` contraction path: upload all `B_ia^Q` blocks once if they fit in VRAM,
+    // avoiding hundreds of per-pair `cuMemAlloc` + HtoD cycles.
+    let total_b_elems = n_act * stride_i;
+    let need_gpu_bytes = (total_b_elems + n_vir * n_vir).saturating_mul(8);
+    let mut done_gpu_pairs = false;
+    if use_gpu
+        && (n_vir * n_vir).saturating_mul(n_aux_eff) >= 64 * 64 * 64
+        && calchem_cuda::is_cuda_available()
+        && need_gpu_bytes <= calchem_cuda::resolve_gpu_memory_limit().saturating_sub(64usize << 20)
+    {
+        let mut flat_b = Vec::with_capacity(total_b_elems);
+        for (_, _, ref blk) in &blocks {
+            flat_b.extend_from_slice(blk);
+        }
+        if let (Some(d_b), Some(d_k)) = (
+            calchem_cuda::linalg::GpuBuf::upload_f64(&flat_b),
+            calchem_cuda::linalg::GpuBuf::alloc_f64(n_vir * n_vir),
+        ) {
+            let mut ok = true;
+            for i_abs in 0..n_act {
+                for j_abs in i_abs..n_act {
+                    let rc = calchem_cuda::linalg::cublas_dgemm_dev(
                         n_vir,
                         n_vir,
                         n_aux_eff,
-                        b_i,
-                        b_j,
-                        &mut k_mat,
-                        use_gpu,
-                        &gpu_k,
-                        &gpu_fb,
-                    )?;
+                        1.0,
+                        &d_b,
+                        i_abs * stride_i,
+                        false,
+                        &d_b,
+                        j_abs * stride_i,
+                        true,
+                        0.0,
+                        &d_k,
+                        0,
+                    );
+                    if !matches!(rc, Ok(true)) || !d_k.download_f64(&mut k_mat) {
+                        ok = false;
+                        break;
+                    }
+                    gpu_k.fetch_add(1, Ordering::Relaxed);
                     let e_ij = eps_occ[i_abs] + eps_occ[j_abs];
                     let fac = if i_abs == j_abs { 1.0 } else { 2.0 };
                     let mut pair_os = 0.0f64;
@@ -509,6 +571,62 @@ pub fn ri_rmp2(
                     e_os += fac * pair_os;
                     e_ss += fac * pair_ss;
                 }
+                if !ok {
+                    break;
+                }
+            }
+            if ok {
+                done_gpu_pairs = true;
+            } else {
+                e_os = 0.0;
+                e_ss = 0.0;
+                gpu_fb.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    if !done_gpu_pairs {
+        for bi in 0..blocks.len() {
+            let (i_start, i_len, ref b_i_blk) = blocks[bi];
+            for bj in bi..blocks.len() {
+                let (j_start, j_len, ref b_j_blk) = blocks[bj];
+                for il in 0..i_len {
+                    let i_abs = i_start + il;
+                    let b_i = &b_i_blk[il * stride_i..(il + 1) * stride_i];
+                    let jl_start = if bi == bj { il } else { 0 };
+                    for jl in jl_start..j_len {
+                        let j_abs = j_start + jl;
+                        let b_j = &b_j_blk[jl * stride_i..(jl + 1) * stride_i];
+                        matmul_nt_maybe_gpu(
+                            n_vir,
+                            n_vir,
+                            n_aux_eff,
+                            b_i,
+                            b_j,
+                            &mut k_mat,
+                            use_gpu,
+                            &gpu_k,
+                            &gpu_fb,
+                        )?;
+                        let e_ij = eps_occ[i_abs] + eps_occ[j_abs];
+                        let fac = if i_abs == j_abs { 1.0 } else { 2.0 };
+                        let mut pair_os = 0.0f64;
+                        let mut pair_ss = 0.0f64;
+                        for a in 0..n_vir {
+                            let e_ija = e_ij - eps_vir[a];
+                            let row_a = a * n_vir;
+                            for b in 0..n_vir {
+                                let denom = e_ija - eps_vir[b];
+                                let iajb = k_mat[row_a + b];
+                                let ibja = k_mat[b * n_vir + a];
+                                pair_os += (iajb * iajb) / denom;
+                                pair_ss += (iajb * (iajb - ibja)) / denom;
+                            }
+                        }
+                        e_os += fac * pair_os;
+                        e_ss += fac * pair_ss;
+                    }
+                }
             }
         }
     }
@@ -524,9 +642,9 @@ pub fn ri_rmp2(
         e_bb: 0.5 * e_ss,
         e_scs_mp2,
         n_core,
-        n_aux_cart: aux.n_aux,
+        n_aux_cart,
         n_aux_eff,
-        aux_basis_name: aux.name,
+        aux_basis_name,
         gpu_kernel_invocations: gpu_k.load(Ordering::Relaxed),
         gpu_fallback_invocations: gpu_fb.load(Ordering::Relaxed),
     })
@@ -546,6 +664,37 @@ pub fn ri_ump2(
     frozen_core: bool,
     use_gpu: bool,
 ) -> Result<RiMp2Result, CalcError> {
+    ri_ump2_with_df_jk(
+        mol,
+        primary,
+        mo_coeffs_a,
+        mo_energies_a,
+        n_occ_a,
+        mo_coeffs_b,
+        mo_energies_b,
+        n_occ_b,
+        frozen_core,
+        use_gpu,
+        None,
+    )
+}
+
+/// Evaluates open-shell `RI-UMP2` and Grimme `SCS-UMP2`, optionally reusing a precomputed
+/// [`DfJkEngine`] decomposed 3-center tensor from `--df-scf` / `--rijk`.
+#[allow(clippy::too_many_arguments)]
+pub fn ri_ump2_with_df_jk(
+    mol: &Molecule,
+    primary: &BasisSet,
+    mo_coeffs_a: &Matrix2D,
+    mo_energies_a: &[f64],
+    n_occ_a: usize,
+    mo_coeffs_b: &Matrix2D,
+    mo_energies_b: &[f64],
+    n_occ_b: usize,
+    frozen_core: bool,
+    use_gpu: bool,
+    shared_df_jk: Option<&DfJkEngine>,
+) -> Result<RiMp2Result, CalcError> {
     let n_ao = primary.n_ao;
     let n_mo = mo_coeffs_a.cols;
     let n_core = if frozen_core {
@@ -560,44 +709,67 @@ pub fn ri_ump2(
     let n_vir_a = n_mo - n_occ_a;
     let n_vir_b = n_mo - n_occ_b;
 
-    let aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
-    let (m_inv_sqrt, n_aux_eff) = build_spherical_metric_inv_sqrt(&aux, 1e-12)?;
-    let pairs = active_shell_pairs(primary);
     let gpu_k = AtomicUsize::new(0);
     let gpu_fb = AtomicUsize::new(0);
 
-    let build_spin_b = |coeffs: &Matrix2D, n_occ: usize, n_act: usize, n_vir: usize| -> Result<Vec<f64>, CalcError> {
-        if n_act == 0 || n_vir == 0 {
-            return Ok(Vec::new());
-        }
-        let mut c_occ = vec![0.0f64; n_ao * n_act];
-        let mut c_vir = vec![0.0f64; n_ao * n_vir];
-        for mu in 0..n_ao {
-            for i in 0..n_act {
-                c_occ[mu * n_act + i] = coeffs.get(mu, n_core + i);
+    let (n_aux_cart, n_aux_eff, aux_basis_name, b_a, b_b) = if let Some(df) = shared_df_jk {
+        let build_spin_df = |coeffs: &Matrix2D, n_occ: usize, n_act: usize, n_vir: usize| -> Result<Vec<f64>, CalcError> {
+            if n_act == 0 || n_vir == 0 {
+                return Ok(Vec::new());
             }
-            for a in 0..n_vir {
-                c_vir[mu * n_vir + a] = coeffs.get(mu, n_occ + a);
+            let mut c_occ = vec![0.0f64; n_ao * n_act];
+            let mut c_vir = vec![0.0f64; n_ao * n_vir];
+            for mu in 0..n_ao {
+                for i in 0..n_act {
+                    c_occ[mu * n_act + i] = coeffs.get(mu, n_core + i);
+                }
+                for a in 0..n_vir {
+                    c_vir[mu * n_vir + a] = coeffs.get(mu, n_occ + a);
+                }
             }
-        }
-        build_b_occ_block(
-            primary,
-            &aux,
-            &m_inv_sqrt,
-            n_aux_eff,
-            &c_occ,
-            n_act,
-            &c_vir,
-            n_vir,
-            &pairs,
-            use_gpu,
-            &gpu_k,
-            &gpu_fb,
-        )
-    };
+            df.transform_mo_block(&c_occ, n_act, &c_vir, n_vir, &gpu_k, &gpu_fb)
+        };
+        let ba = build_spin_df(mo_coeffs_a, n_occ_a, n_act_a, n_vir_a)?;
+        let bb = build_spin_df(mo_coeffs_b, n_occ_b, n_act_b, n_vir_b)?;
+        (df.aux_basis.n_aux, df.n_aux_eff, df.aux_basis.name.clone(), ba, bb)
+    } else {
+        let aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
+        let (m_inv_sqrt, n_aux_eff) = build_spherical_metric_inv_sqrt(&aux, 1e-12)?;
+        let pairs = active_shell_pairs(primary);
 
-    let b_a = build_spin_b(mo_coeffs_a, n_occ_a, n_act_a, n_vir_a)?;
-    let b_b = build_spin_b(mo_coeffs_b, n_occ_b, n_act_b, n_vir_b)?;
+        let build_spin_b = |coeffs: &Matrix2D, n_occ: usize, n_act: usize, n_vir: usize| -> Result<Vec<f64>, CalcError> {
+            if n_act == 0 || n_vir == 0 {
+                return Ok(Vec::new());
+            }
+            let mut c_occ = vec![0.0f64; n_ao * n_act];
+            let mut c_vir = vec![0.0f64; n_ao * n_vir];
+            for mu in 0..n_ao {
+                for i in 0..n_act {
+                    c_occ[mu * n_act + i] = coeffs.get(mu, n_core + i);
+                }
+                for a in 0..n_vir {
+                    c_vir[mu * n_vir + a] = coeffs.get(mu, n_occ + a);
+                }
+            }
+            build_b_occ_block(
+                primary,
+                &aux,
+                &m_inv_sqrt,
+                n_aux_eff,
+                &c_occ,
+                n_act,
+                &c_vir,
+                n_vir,
+                &pairs,
+                use_gpu,
+                &gpu_k,
+                &gpu_fb,
+            )
+        };
+        let ba = build_spin_b(mo_coeffs_a, n_occ_a, n_act_a, n_vir_a)?;
+        let bb = build_spin_b(mo_coeffs_b, n_occ_b, n_act_b, n_vir_b)?;
+        (aux.n_aux, n_aux_eff, aux.name, ba, bb)
+    };
 
     let eps_oa = &mo_energies_a[n_core..n_occ_a];
     let eps_va = &mo_energies_a[n_occ_a..n_mo];
@@ -693,9 +865,9 @@ pub fn ri_ump2(
         e_bb,
         e_scs_mp2,
         n_core,
-        n_aux_cart: aux.n_aux,
+        n_aux_cart,
         n_aux_eff,
-        aux_basis_name: aux.name,
+        aux_basis_name,
         gpu_kernel_invocations: gpu_k.load(Ordering::Relaxed),
         gpu_fallback_invocations: gpu_fb.load(Ordering::Relaxed),
     })

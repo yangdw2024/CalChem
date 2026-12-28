@@ -34,7 +34,7 @@ pub struct AuxShellGpu {
 #[derive(Debug, Clone, Copy)]
 pub struct AuxPrimGpu {
     pub gamma_p: f64,
-    pub cp_norm: [f64; 10],
+    pub cp_norm: [f64; 15],
 }
 
 #[repr(C)]
@@ -57,8 +57,8 @@ pub struct PrimPair3CGpu {
     pub qc: [f64; 3],
     pub qd: [f64; 3],
     pub two_pi25_kab_over_q: f64,
-    pub ci_norm: [f64; 6],
-    pub cj_norm: [f64; 6],
+    pub ci_norm: [f64; 10],
+    pub cj_norm: [f64; 10],
 }
 
 #[repr(C)]
@@ -776,6 +776,41 @@ extern "C" {
         h_grad_out: *mut f64,
         memory_limit_bytes: usize,
     ) -> i32;
+    fn calchem_cuda_giao_2e_jk(
+        h_shells: *const Grad4cShellGpu,
+        n_shells: i32,
+        h_bra_pairs: *const Grad4cShellPairGpu,
+        n_bra: i32,
+        h_ket_pairs: *const Grad4cShellPairGpu,
+        n_ket: i32,
+        h_prims: *const Grad4cPrimPairGpu,
+        n_prims: i32,
+        h_p_tot: *const f64,
+        h_pair_pmax: *const f64,
+        n_ao: i32,
+        omega: f64,
+        has_omega: i32,
+        p_global_max: f64,
+        q_thresh: f64,
+        h_j_out: *mut f64,
+        h_k_half_out: *mut f64,
+        memory_limit_bytes: usize,
+    ) -> i32;
+    fn calchem_cuda_somf_2e_coulomb(
+        h_shells: *const Grad4cShellGpu,
+        n_shells: i32,
+        h_bra_pairs: *const Grad4cShellPairGpu,
+        n_bra: i32,
+        h_ket_pairs: *const Grad4cShellPairGpu,
+        n_ket: i32,
+        h_prims: *const Grad4cPrimPairGpu,
+        n_prims: i32,
+        h_p_tot: *const f64,
+        n_ao: i32,
+        thresh: f64,
+        h_f_so_out: *mut f64,
+        memory_limit_bytes: usize,
+    ) -> i32;
     fn calchem_cuda_cosx_upload(
         h_pairs: *const CosxShellPairGpu,
         n_pairs: i32,
@@ -1066,6 +1101,7 @@ fn aux_shell_n_funcs(lp: i32) -> Option<usize> {
         1 => Some(3),
         2 => Some(6),
         3 => Some(10),
+        4 => Some(15),
         _ => None,
     }
 }
@@ -3490,6 +3526,141 @@ pub fn cuda_grad4c_contract(
     #[cfg(no_cuda)]
     {
         let _ = (do_coul, exx, omega_val, has_omega, thresh, n_atoms);
+        false
+    }
+}
+
+/// Evaluates 2e GIAO skeleton Coulomb (upper bra) and half-exchange matrices on GPU
+/// (supports primary L <= 3 and optional range-separation omega).
+#[allow(clippy::too_many_arguments)]
+pub fn cuda_giao_2e_jk(
+    shells: &[Grad4cShellGpu],
+    bra_pairs: &[Grad4cShellPairGpu],
+    ket_pairs: &[Grad4cShellPairGpu],
+    prims: &[Grad4cPrimPairGpu],
+    p_tot: &[f64],
+    pair_pmax: &[f64],
+    n_ao: usize,
+    omega: Option<f64>,
+    p_global_max: f64,
+    q_thresh: f64,
+    j_out: &mut [f64],
+    k_half_out: &mut [f64],
+) -> bool {
+    let (Some(nn), Some(ss)) = (n_ao.checked_mul(n_ao), shells.len().checked_mul(shells.len())) else {
+        return false;
+    };
+    let Some(out3) = nn.checked_mul(3) else {
+        return false;
+    };
+    if !is_cuda_available()
+        || shells.is_empty()
+        || bra_pairs.is_empty()
+        || ket_pairs.is_empty()
+        || prims.is_empty()
+        || n_ao == 0
+        || shells.len() > i32::MAX as usize
+        || bra_pairs.len() > i32::MAX as usize
+        || ket_pairs.len() > i32::MAX as usize
+        || prims.len() > i32::MAX as usize
+        || n_ao > i32::MAX as usize
+        || p_tot.len() != nn
+        || pair_pmax.len() != ss
+        || j_out.len() != out3
+        || k_half_out.len() != out3
+    {
+        return false;
+    }
+    let (has_omega, omega_val) = match omega {
+        Some(w) => (1, w),
+        None => (0, 0.0),
+    };
+    #[cfg(not(no_cuda))]
+    unsafe {
+        calchem_cuda_giao_2e_jk(
+            shells.as_ptr(),
+            shells.len() as i32,
+            bra_pairs.as_ptr(),
+            bra_pairs.len() as i32,
+            ket_pairs.as_ptr(),
+            ket_pairs.len() as i32,
+            prims.as_ptr(),
+            prims.len() as i32,
+            p_tot.as_ptr(),
+            pair_pmax.as_ptr(),
+            n_ao as i32,
+            omega_val,
+            has_omega,
+            p_global_max,
+            q_thresh,
+            j_out.as_mut_ptr(),
+            k_half_out.as_mut_ptr(),
+            resolve_gpu_memory_limit(),
+        ) == 0
+    }
+    #[cfg(no_cuda)]
+    {
+        let _ = (omega_val, has_omega, p_global_max, q_thresh);
+        false
+    }
+}
+
+/// Evaluates SOMF(1X) Part 2 multi-center 2e Coulomb spin-orbit screening on GPU
+/// (supports primary L <= 2; returns false for L >= 3 so caller falls back cleanly).
+#[allow(clippy::too_many_arguments)]
+pub fn cuda_somf_2e_coulomb(
+    shells: &[Grad4cShellGpu],
+    bra_pairs: &[Grad4cShellPairGpu],
+    ket_pairs: &[Grad4cShellPairGpu],
+    prims: &[Grad4cPrimPairGpu],
+    p_tot: &[f64],
+    n_ao: usize,
+    thresh: f64,
+    f_so_out: &mut [f64],
+) -> bool {
+    let Some(nn) = n_ao.checked_mul(n_ao) else {
+        return false;
+    };
+    let Some(out3) = nn.checked_mul(3) else {
+        return false;
+    };
+    if !is_cuda_available()
+        || shells.is_empty()
+        || bra_pairs.is_empty()
+        || ket_pairs.is_empty()
+        || prims.is_empty()
+        || n_ao == 0
+        || shells.len() > i32::MAX as usize
+        || bra_pairs.len() > i32::MAX as usize
+        || ket_pairs.len() > i32::MAX as usize
+        || prims.len() > i32::MAX as usize
+        || n_ao > i32::MAX as usize
+        || p_tot.len() != nn
+        || f_so_out.len() != out3
+    {
+        return false;
+    }
+    #[cfg(not(no_cuda))]
+    unsafe {
+        calchem_cuda_somf_2e_coulomb(
+            shells.as_ptr(),
+            shells.len() as i32,
+            bra_pairs.as_ptr(),
+            bra_pairs.len() as i32,
+            ket_pairs.as_ptr(),
+            ket_pairs.len() as i32,
+            prims.as_ptr(),
+            prims.len() as i32,
+            p_tot.as_ptr(),
+            n_ao as i32,
+            thresh,
+            f_so_out.as_mut_ptr(),
+            resolve_gpu_memory_limit(),
+        ) == 0
+    }
+    #[cfg(no_cuda)]
+    {
+        let _ = thresh;
         false
     }
 }

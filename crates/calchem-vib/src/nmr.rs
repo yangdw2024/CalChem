@@ -15,7 +15,7 @@ use calchem_basis::BasisSet;
 use calchem_dft::{eval_xc_spin_mgga, GridLevel, MolecularGrid, XcFunctional};
 use calchem_cuda::{AoCompGpu, AoPrimGpu, AoShellGpu};
 use calchem_int::{
-    compute_giao_2e_jk_ao, compute_giao_diamagnetic_ao, compute_giao_hcore_ao,
+    compute_giao_2e_jk_ao_with_gpu, compute_giao_diamagnetic_ao, compute_giao_hcore_ao,
     compute_giao_overlap_ao, compute_giao_pso_ao, compute_giao_pso_phase_ao, compute_k_antisym_ao,
     CosxEngine, DirectFockEngine,
 };
@@ -634,7 +634,7 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
     let t_nmr_1e = t_nmr_p0.elapsed().as_secs_f64();
 
     // 2) Two-electron GIAO skeleton Coulomb + exact exchange derivatives
-    //    Use GPU RIJCOSX when engines.cosx + engines.rij + GPU are active; else exact 4c.
+    //    Use GPU RIJCOSX when engines.cosx + engines.rij + GPU are active; else GPU/CPU exact 4c.
     let cosx_gpu = if use_gpu { engines.cosx.as_deref() } else { None };
     let (j_b, k_b_full) = if let Some(cx) = cosx_gpu {
         if let Some(res) = cx.build_giao_2e_jk_rijcosx(
@@ -646,10 +646,16 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
         ) {
             res
         } else {
-            compute_giao_2e_jk_ao(basis, &p_tot, None, screen_tol)
+            let (j, k, gk, gfb) = compute_giao_2e_jk_ao_with_gpu(basis, &p_tot, None, screen_tol, use_gpu);
+            op_gpu_k += gk;
+            op_gpu_fb += gfb;
+            (j, k)
         }
     } else {
-        compute_giao_2e_jk_ao(basis, &p_tot, None, screen_tol)
+        let (j, k, gk, gfb) = compute_giao_2e_jk_ao_with_gpu(basis, &p_tot, None, screen_tol, use_gpu);
+        op_gpu_k += gk;
+        op_gpu_fb += gfb;
+        (j, k)
     };
     let k_b_lr = lr_exx.map(|(_, omega)| {
         if let Some(cx) = cosx_gpu {
@@ -663,7 +669,10 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
                 return klr;
             }
         }
-        compute_giao_2e_jk_ao(basis, &p_tot, Some(omega), screen_tol).1
+        let (_, klr, gk, gfb) = compute_giao_2e_jk_ao_with_gpu(basis, &p_tot, Some(omega), screen_tol, use_gpu);
+        op_gpu_k += gk;
+        op_gpu_fb += gfb;
+        klr
     });
     let t_nmr_2e = t_nmr_p0.elapsed().as_secs_f64();
 
@@ -728,13 +737,75 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
         for i in 0..p_oo_data.len() {
             p_oo[q].data[i] = -2.0 * p_oo_data[i];
         }
+    }
 
+    // Batch-evaluate G_asym(P_oo[0..3]) in ONE GPU call instead of 3 separate launches!
+    let g_oo_all: Option<Vec<Matrix2D>> = if n_vo > 0 && has_exx {
+        if let Some(cx) = cosx_gpu {
+            let p_refs: Vec<&[f64]> = p_oo.iter().map(|p| p.data.as_slice()).collect();
+            let anti_flags = [true; 3];
+            let mut g_acc: Vec<Matrix2D> = (0..3).map(|_| Matrix2D::zeros(n_ao, n_ao)).collect();
+            if c_hf != 0.0 {
+                let ks = cx.build_k_batch_general(&p_refs, &anti_flags, None, screen_tol.max(1e-10));
+                let scale = -0.5 * c_hf;
+                for (g, k) in g_acc.iter_mut().zip(ks.iter()) {
+                    for (dst, &kv) in g.data.iter_mut().zip(k.iter()) {
+                        *dst += scale * kv;
+                    }
+                }
+            }
+            if let Some((c_lr, omega)) = lr_exx {
+                if c_lr != 0.0 {
+                    let ks = cx.build_k_batch_general(&p_refs, &anti_flags, Some(omega), screen_tol.max(1e-10));
+                    let scale = -0.5 * c_lr;
+                    for (g, k) in g_acc.iter_mut().zip(ks.iter()) {
+                        for (dst, &kv) in g.data.iter_mut().zip(k.iter()) {
+                            *dst += scale * kv;
+                        }
+                    }
+                }
+            }
+            Some(g_acc)
+        } else if let Some(ref df) = direct_gpu {
+            let mut g_acc: Vec<Matrix2D> = (0..3).map(|_| Matrix2D::zeros(n_ao, n_ao)).collect();
+            if c_hf != 0.0 {
+                let (_, _, ks) = df.build_tddft_response_batch(basis, &[], &p_oo, false, true, None, screen_tol);
+                let scale = -0.5 * c_hf;
+                for (g, k) in g_acc.iter_mut().zip(ks.iter()) {
+                    for (dst, &kv) in g.data.iter_mut().zip(k.data.iter()) {
+                        *dst += scale * kv;
+                    }
+                }
+            }
+            if let Some((c_lr, omega)) = lr_exx {
+                if c_lr != 0.0 {
+                    let (_, _, ks) = df.build_tddft_response_batch(basis, &[], &p_oo, false, true, Some(omega), screen_tol);
+                    let scale = -0.5 * c_lr;
+                    for (g, k) in g_acc.iter_mut().zip(ks.iter()) {
+                        for (dst, &kv) in g.data.iter_mut().zip(k.data.iter()) {
+                            *dst += scale * kv;
+                        }
+                    }
+                }
+            }
+            Some(g_acc)
+        } else {
+            Some(
+                p_oo.iter()
+                    .map(|p| eval_g_asym_with_gpu(basis, p, c_hf, lr_exx, screen_tol, None, None))
+                    .collect(),
+            )
+        }
+    } else {
+        None
+    };
+
+    for q in 0..3 {
         if n_vo > 0 {
             let mut f_vo = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &f_skel[q].data, &c_occ);
             let s_vo = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &s_b[q].data, &c_occ);
-            if has_exx {
-                let g_oo = eval_g_asym_with_gpu(basis, &p_oo[q], c_hf, lr_exx, screen_tol, cosx_gpu, direct_gpu.as_ref());
-                let g_oo_vo = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &g_oo.data, &c_occ);
+            if let Some(ref g_oos) = g_oo_all {
+                let g_oo_vo = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &g_oos[q].data, &c_occ);
                 for idx in 0..n_vo {
                     f_vo[idx] += g_oo_vo[idx];
                 }
@@ -835,11 +906,52 @@ pub fn compute_giao_nmr_from_wfn_with_cpks_hooks(
                     }
                 }
                 g_acc
+            } else if let Some(ref df) = direct_gpu {
+                let mut g_acc: Vec<Matrix2D> = (0..active_qs.len())
+                    .map(|_| Matrix2D::zeros(n_ao, n_ao))
+                    .collect();
+                if c_hf != 0.0 {
+                    let (_, _, ks) = df.build_tddft_response_batch(
+                        basis,
+                        &[],
+                        &p_vos,
+                        false,
+                        true,
+                        None,
+                        screen_tol,
+                    );
+                    let scale = -0.5 * c_hf;
+                    for (g, k) in g_acc.iter_mut().zip(ks.iter()) {
+                        for (dst, &kv) in g.data.iter_mut().zip(k.data.iter()) {
+                            *dst += scale * kv;
+                        }
+                    }
+                }
+                if let Some((c_lr, omega)) = lr_exx {
+                    if c_lr != 0.0 {
+                        let (_, _, ks) = df.build_tddft_response_batch(
+                            basis,
+                            &[],
+                            &p_vos,
+                            false,
+                            true,
+                            Some(omega),
+                            screen_tol,
+                        );
+                        let scale = -0.5 * c_lr;
+                        for (g, k) in g_acc.iter_mut().zip(ks.iter()) {
+                            for (dst, &kv) in g.data.iter_mut().zip(k.data.iter()) {
+                                *dst += scale * kv;
+                            }
+                        }
+                    }
+                }
+                g_acc
             } else {
                 p_vos
                     .iter()
                     .map(|p_vo| {
-                        eval_g_asym_with_gpu(basis, p_vo, c_hf, lr_exx, screen_tol, None, direct_gpu.as_ref())
+                        eval_g_asym_with_gpu(basis, p_vo, c_hf, lr_exx, screen_tol, None, None)
                     })
                     .collect()
             };

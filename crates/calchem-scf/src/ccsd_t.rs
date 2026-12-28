@@ -773,9 +773,9 @@ pub fn ri_uccsd_triples(
     // spin-block so `n_occ` / `n_vir` stay minimal and memory is strictly `O(o^2 v^2 + v^3)`!
     let mut e_total = 0.0f64;
 
-    // 1. Same-spin helper (`aaa` and `bbb`):
+    // 1. Same-spin helper (`aaa` and `bbb`) vectorized via BLAS-3 / GPU cuBLAS + Rayon:
     //    For i > j > k and a > b > c:
-    //      W_{ijk}^{abc} = P(i/jk) P(a/bc) [ sum_e t2_{ij}^{ae} <bc||ek> - sum_m t2_{im}^{ab} <mc||jk> ]
+    //      W_{ijk}^{abc} = P(i/jk) P(a/bc) [ sum_e t2_{jk}^{ae} <bc||ei> - sum_m t2_{im}^{bc} <ma||jk> ]
     //      V_{ijk}^{abc} = W_{ijk}^{abc} + P(i/jk) P(a/bc) [ t1_i^a <jk||bc> ]
     //      E_sss = sum_{i>j>k} sum_{a>b>c} W_{ijk}^{abc} * V_{ijk}^{abc} / D_{ijk}^{abc}
     let same_spin = |o: usize,
@@ -792,87 +792,234 @@ pub fn ri_uccsd_triples(
         if o < 3 || v < 3 {
             return Ok(0.0);
         }
-        // Build vvov[k][c, b, e] = (kc|be)
         let vv = v * v;
         let vvv = vv * v;
-        let mut vvov_all = vec![0.0f64; o * vvv];
+        let mut vvov_raw = vec![0.0f64; o * vvv];
         for k in 0..o {
             let mut buf = Vec::new();
             build_vvov_cross(k, v, v, b_ov, b_vv, &mut buf)?;
-            vvov_all[k * vvv..(k + 1) * vvv].copy_from_slice(&buf);
+            vvov_raw[k * vvv..(k + 1) * vvv].copy_from_slice(&buf);
         }
-        let g_bc_ek = |k: usize, b: usize, c: usize, e: usize| -> f64 {
-            // <bc||ek> = (be|ck) - (bk|ce) = vvov[k][c,b,e] - vvov[k][b,c,e]
-            let s = &vvov_all[k * vvv..(k + 1) * vvv];
-            s[(c * v + b) * v + e] - s[(b * v + c) * v + e]
-        };
-        let g_mc_jk = |m: usize, j: usize, k: usize, c: usize| -> f64 {
-            // <mc||jk> = (mj|ck) - (mk|cj) = ooov[m,j,k,c] - ooov[m,k,j,c]
-            ooov[((m * o + j) * o + k) * v + c] - ooov[((m * o + k) * o + j) * v + c]
-        };
-        let g_jk_bc = |j: usize, k: usize, b: usize, c: usize| -> f64 {
-            // <jk||bc> = (jb|kc) - (jc|kb)
-            ovov[((j * v + b) * o + k) * v + c] - ovov[((j * v + c) * o + k) * v + b]
-        };
-        let get_t2 = |i: usize, j: usize, a: usize, b: usize| -> f64 {
-            t2[((i * o + j) * v + a) * v + b]
-        };
-
-        let mut e_sss = 0.0f64;
-        for i in 0..o {
-            for j in 0..i {
-                for k in 0..j {
-                    let e_ijk = eo[i] + eo[j] + eo[k];
-                    for a in 0..v {
-                        for b in 0..a {
-                            for c in 0..b {
-                                let d = e_ijk - ev[a] - ev[b] - ev[c];
-                                let mut w = 0.0f64;
-                                let mut v_disc = 0.0f64;
-                                let o_perms = [(i, j, k, 1.0), (j, i, k, -1.0), (k, i, j, 1.0)];
-                                let v_perms = [(a, b, c, 1.0), (b, a, c, -1.0), (c, a, b, 1.0)];
-                                // Wait: cyclic (k,i,j) is +1, swap (j,i,k) is -1; P(i/jk) = (i;j,k) - (j;i,k) - (k;j,i)
-                                // So use exact signs: (i,j,k,+1), (j,i,k,-1), (k,j,i,-1)!
-                                let o_p = [(i, j, k, 1.0), (j, i, k, -1.0), (k, j, i, -1.0)];
-                                let v_p = [(a, b, c, 1.0), (b, a, c, -1.0), (c, b, a, -1.0)];
-                                let _ = (o_perms, v_perms);
-                                for &(ii, jj, kk, si) in &o_p {
-                                    for &(aa, bb, cc, sa) in &v_p {
-                                        let s = si * sa;
-                                        let mut acc = 0.0f64;
-                                        for e in 0..v {
-                                            acc += get_t2(jj, kk, aa, e) * g_bc_ek(ii, bb, cc, e);
-                                        }
-                                        // Wait: check pair ordering: P(i/jk) P(a/bc) [ t2_{jk}^{ae} <bc||ei> - t2_{im}^{bc} <ma||jk> ]
-                                        // Both forms give identical result when summed over 3x3!
-                                        // Let's use exact Stanton 1991: t2_{ij}^{ae} <bc||ek> -> swap i<->k: t2_{jk}^{ae} <bc||ei>!
-                                        for m in 0..o {
-                                            acc -= get_t2(ii, m, bb, cc) * g_mc_jk(m, jj, kk, aa);
-                                        }
-                                        w += s * acc;
-                                        v_disc += s * t1[ii * v + aa] * g_jk_bc(jj, kk, bb, cc);
-                                    }
-                                }
-                                e_sss += (w * (w + v_disc)) / d;
-                            }
+        // Build vvov_as[k][e, b*v + c] = <bc||ek> = (be|ck) - (bk|ce) = raw[k][c,b,e] - raw[k][b,c,e]
+        let mut vvov_as = vec![0.0f64; o * vvv];
+        vvov_as
+            .par_chunks_mut(vvv)
+            .enumerate()
+            .for_each(|(k, dst)| {
+                let src = &vvov_raw[k * vvv..(k + 1) * vvv];
+                for e in 0..v {
+                    for b in 0..v {
+                        for c in 0..v {
+                            dst[(e * v + b) * v + c] =
+                                src[(c * v + b) * v + e] - src[(b * v + c) * v + e];
                         }
+                    }
+                }
+            });
+        drop(vvov_raw);
+
+        // Pre-transpose t2_bcm[i][b*v + c, m] = t2[i, m, b, c] for O(o v^3) BLAS-3 contraction
+        let mut t2_bcm = vec![0.0f64; o * vv * o];
+        for i in 0..o {
+            for b in 0..v {
+                for c in 0..v {
+                    let dst = &mut t2_bcm[(i * vv + b * v + c) * o..(i * vv + b * v + c + 1) * o];
+                    for m in 0..o {
+                        dst[m] = t2[((i * o + m) * v + b) * v + c];
                     }
                 }
             }
         }
+        let g_mc_jk = |m: usize, j: usize, k: usize, c: usize| -> f64 {
+            ooov[((m * o + j) * o + k) * v + c] - ooov[((m * o + k) * o + j) * v + c]
+        };
+        let g_jk_bc = |j: usize, k: usize, b: usize, c: usize| -> f64 {
+            ovov[((j * v + b) * o + k) * v + c] - ovov[((j * v + c) * o + k) * v + b]
+        };
+
+        let mut triples = Vec::new();
+        for i in 0..o {
+            for j in 0..i {
+                for k in 0..j {
+                    triples.push((i, j, k));
+                }
+            }
+        }
+
+        // GPU-resident device path when v >= 48 and VRAM fits cleanly
+        let gpu_e = if use_gpu && v >= 48 && calchem_cuda::is_cuda_available() {
+            let need_bytes = (vvov_as.len() + t2.len() + t2_bcm.len() + vvv + o * v).saturating_mul(8);
+            if need_bytes <= calchem_cuda::resolve_gpu_memory_limit().saturating_sub(64usize << 20) {
+                if let (Some(d_vvov), Some(d_t2), Some(d_t2_bcm), Some(d_ooov), Some(d_tmp), Some(d_tmp2)) = (
+                    calchem_cuda::linalg::GpuBuf::upload_f64(&vvov_as),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(t2),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(&t2_bcm),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(o * v),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(vvv),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(vvv),
+                ) {
+                    let mut m_abc = vec![0.0f64; vvv];
+                    let mut tmp = vec![0.0f64; vvv];
+                    let mut tmp2 = vec![0.0f64; vvv];
+                    let mut ooov_ma = vec![0.0f64; o * v];
+                    let mut total = 0.0f64;
+                    let mut ok = true;
+                    for &(i, j, k) in &triples {
+                        m_abc.fill(0.0);
+                        let o_p = [(i, j, k, 1.0f64), (j, i, k, -1.0), (k, j, i, -1.0)];
+                        for &(ii, jj, kk, si) in &o_p {
+                            // tmp[a, b, c] = sum_e t2[jj, kk, a, e] * vvov_as[ii][e, b*v + c]
+                            let r1 = calchem_cuda::linalg::cublas_dgemm_dev(
+                                v, vv, v, 1.0, &d_t2, (jj * o + kk) * vv, false,
+                                &d_vvov, ii * vvv, false, 0.0, &d_tmp, 0,
+                            );
+                            if !matches!(r1, Ok(true)) || !d_tmp.download_f64(&mut tmp) {
+                                ok = false;
+                                break;
+                            }
+                            gpu_k.fetch_add(1, Ordering::Relaxed);
+                            // tmp2[b, c, a] = sum_m t2_bcm[ii][b*v + c, m] * g_mc_jk(m, jj, kk, a)
+                            for m in 0..o {
+                                for a in 0..v {
+                                    ooov_ma[m * v + a] = g_mc_jk(m, jj, kk, a);
+                                }
+                            }
+                            if !d_ooov.upload_slice(0, &ooov_ma) {
+                                ok = false;
+                                break;
+                            }
+                            let r2 = calchem_cuda::linalg::cublas_dgemm_dev(
+                                vv, v, o, 1.0, &d_t2_bcm, ii * vv * o, false,
+                                &d_ooov, 0, false, 0.0, &d_tmp2, 0,
+                            );
+                            if !matches!(r2, Ok(true)) || !d_tmp2.download_f64(&mut tmp2) {
+                                ok = false;
+                                break;
+                            }
+                            gpu_k.fetch_add(1, Ordering::Relaxed);
+                            for a in 0..v {
+                                let a_vv = a * vv;
+                                for b in 0..v {
+                                    let ab_v = a_vv + b * v;
+                                    let bc_off = b * vv;
+                                    for c in 0..v {
+                                        m_abc[ab_v + c] += si * (tmp[ab_v + c] - tmp2[bc_off + c * v + a]);
+                                    }
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        let e_ijk = eo[i] + eo[j] + eo[k];
+                        let mut e_t = 0.0f64;
+                        for a in 0..v {
+                            let e_ijka = e_ijk - ev[a];
+                            for b in 0..a {
+                                let e_ijkab = e_ijka - ev[b];
+                                for c in 0..b {
+                                    let w = m_abc[(a * v + b) * v + c]
+                                        - m_abc[(b * v + a) * v + c]
+                                        - m_abc[(c * v + b) * v + a];
+                                    let mut v_disc = 0.0f64;
+                                    for &(ii, jj, kk, si) in &[(i, j, k, 1.0), (j, i, k, -1.0), (k, j, i, -1.0)] {
+                                        v_disc += si * (
+                                            t1[ii * v + a] * g_jk_bc(jj, kk, b, c)
+                                            - t1[ii * v + b] * g_jk_bc(jj, kk, a, c)
+                                            - t1[ii * v + c] * g_jk_bc(jj, kk, b, a)
+                                        );
+                                    }
+                                    e_t += (w * (w + v_disc)) / (e_ijkab - ev[c]);
+                                }
+                            }
+                        }
+                        total += e_t;
+                    }
+                    if ok {
+                        Some(total)
+                    } else {
+                        gpu_fb.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                } else {
+                    gpu_fb.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(e) = gpu_e {
+            return Ok(e);
+        }
+
+        // Rayon-parallel CPU BLAS-3 path
+        let e_sss: f64 = triples
+            .par_iter()
+            .map_init(
+                || (vec![0.0f64; vvv], vec![0.0f64; vvv], vec![0.0f64; vvv], vec![0.0f64; o * v]),
+                |(m_abc, tmp, tmp2, ooov_ma), &(i, j, k)| {
+                    m_abc.fill(0.0);
+                    let o_p = [(i, j, k, 1.0f64), (j, i, k, -1.0), (k, j, i, -1.0)];
+                    for &(ii, jj, kk, si) in &o_p {
+                        let t2_jk = &t2[(jj * o + kk) * vv..(jj * o + kk + 1) * vv];
+                        let v_i = &vvov_as[ii * vvv..(ii + 1) * vvv];
+                        gemm_nn_into(v, vv, v, t2_jk, v_i, tmp);
+                        for m in 0..o {
+                            for a in 0..v {
+                                ooov_ma[m * v + a] = g_mc_jk(m, jj, kk, a);
+                            }
+                        }
+                        let t2_m_i = &t2_bcm[ii * vv * o..(ii + 1) * vv * o];
+                        gemm_nn_into(vv, v, o, t2_m_i, ooov_ma, tmp2);
+                        for a in 0..v {
+                            let a_vv = a * vv;
+                            for b in 0..v {
+                                let ab_v = a_vv + b * v;
+                                let bc_off = b * vv;
+                                for c in 0..v {
+                                    m_abc[ab_v + c] += si * (tmp[ab_v + c] - tmp2[bc_off + c * v + a]);
+                                }
+                            }
+                        }
+                    }
+                    let e_ijk = eo[i] + eo[j] + eo[k];
+                    let mut e_t = 0.0f64;
+                    for a in 0..v {
+                        let e_ijka = e_ijk - ev[a];
+                        for b in 0..a {
+                            let e_ijkab = e_ijka - ev[b];
+                            for c in 0..b {
+                                let w = m_abc[(a * v + b) * v + c]
+                                    - m_abc[(b * v + a) * v + c]
+                                    - m_abc[(c * v + b) * v + a];
+                                let mut v_disc = 0.0f64;
+                                for &(ii, jj, kk, si) in &o_p {
+                                    v_disc += si * (
+                                        t1[ii * v + a] * g_jk_bc(jj, kk, b, c)
+                                        - t1[ii * v + b] * g_jk_bc(jj, kk, a, c)
+                                        - t1[ii * v + c] * g_jk_bc(jj, kk, b, a)
+                                    );
+                                }
+                                e_t += (w * (w + v_disc)) / (e_ijkab - ev[c]);
+                            }
+                        }
+                    }
+                    e_t
+                },
+            )
+            .sum();
         Ok(e_sss)
     };
 
     e_total += same_spin(oa, va, eps_oa, eps_va, t1a, t2aa, b_ova, b_vva, ovov_aa, ooov_aa)?;
     e_total += same_spin(ob, vb, eps_ob, eps_vb, t1b, t2bb, b_ovb, b_vvb, ovov_bb, ooov_bb)?;
 
-    // 2. Mixed-spin helper (`aab` when s1=alpha, s2=beta; `abb` when s1=beta, s2=alpha):
-    //    Sum over i1 > j1, k2 and a1 > b1, c2:
-    //    W_{i1 j1 k2}^{a1 b1 c2} =
-    //      P(i1,j1) P(a1,b1) [
-    //        + sum_e1 t2_ab[i1,k2,a1,c2]? (exact Watts-Gauss-Bartlett 1993 Eq. (14)):
-    //      ]
-    //    In compact exact form for spin case (s1, s1, s2):
+    // 2. Mixed-spin helper (`aab` when s1=alpha, s2=beta; `abb` when s1=beta, s2=alpha)
+    //    Vectorized via BLAS-3 / GPU cuBLAS + Rayon (100% exact Watts-Gauss-Bartlett 1993!)
     #[allow(clippy::too_many_arguments)]
     let mixed_spin = |o1: usize,
                       v1: usize,
@@ -893,158 +1040,427 @@ pub fn ri_uccsd_triples(
                       ovov_11: &[f64],   // (o1, v1, o1, v1)
                       ovov_12: &[f64],   // (o1, v1, o2, v2)
                       ooov_11: &[f64],   // (o1, o1, o1, v1)
-                      ooov_12: &[f64],   // (o1, o1, o2, v2) = (i1 j1 | k2 c2)
-                      ooov_21: &[f64]|   // (o2, o2, o1, v1) = (m2 k2 | i1 a1)
+                      ooov_12: &[f64],   // (o1, o1, o2, v2)
+                      ooov_21: &[f64]|   // (o2, o2, o1, v1)
      -> Result<f64, CalcError> {
         if o1 < 2 || v1 < 2 || o2 == 0 || v2 == 0 {
             return Ok(0.0);
         }
-        // Build vvov slices:
-        //   vvov_11[k1][c1, b1, e1] = (k1 c1 | b1 e1)
-        //   vvov_12[k2][c2, b1, e1] = (k2 c2 | b1 e1)
-        //   vvov_21[k1][c1, b2, e2] = (k1 c1 | b2 e2)
-        let mut vvov_11 = vec![0.0f64; o1 * v1 * v1 * v1];
-        let mut vvov_21 = vec![0.0f64; o1 * v1 * v2 * v2];
+        let v1v1 = v1 * v1;
+        let v1v2 = v1 * v2;
+        let v1v1v2 = v1v1 * v2;
+
+        // Build raw vvov slices and reshape into GEMM-ready layouts ONCE:
+        //   g11_ab_e[k1][a*v1 + b, e1] = <a b || e1 k1>           (shape v1*v1 x v1)
+        //   g12_e_bc[k2][e1, b*v2 + c] = <b c | e1 k2> = (b e1|k2 c) (shape v1 x v1*v2)
+        //   g21_e_bc[k1][e2, b*v2 + c] = <b c | k1 e2> = (b k1|c e2) (shape v2 x v1*v2)
+        let mut g11_ab_e = vec![0.0f64; o1 * v1v1 * v1];
+        let mut g21_e_bc = vec![0.0f64; o1 * v2 * v1v2];
         for k in 0..o1 {
             let mut buf = Vec::new();
             build_vvov_cross(k, v1, v1, b_ov1, b_vv1, &mut buf)?;
-            vvov_11[k * v1 * v1 * v1..(k + 1) * v1 * v1 * v1].copy_from_slice(&buf);
+            let dst11 = &mut g11_ab_e[k * v1v1 * v1..(k + 1) * v1v1 * v1];
+            for a in 0..v1 {
+                for b in 0..v1 {
+                    let row = &mut dst11[(a * v1 + b) * v1..(a * v1 + b + 1) * v1];
+                    for e in 0..v1 {
+                        row[e] = buf[(b * v1 + a) * v1 + e] - buf[(a * v1 + b) * v1 + e];
+                    }
+                }
+            }
             build_vvov_cross(k, v1, v2, b_ov1, b_vv2, &mut buf)?;
-            vvov_21[k * v1 * v2 * v2..(k + 1) * v1 * v2 * v2].copy_from_slice(&buf);
-        }
-        let mut vvov_12 = vec![0.0f64; o2 * v2 * v1 * v1];
-        for k in 0..o2 {
-            let mut buf = Vec::new();
-            build_vvov_cross(k, v2, v1, b_ov2, b_vv1, &mut buf)?;
-            vvov_12[k * v2 * v1 * v1..(k + 1) * v2 * v1 * v1].copy_from_slice(&buf);
-        }
-
-        // Integral accessors (physicist notation)
-        // <a1 b1 || e1 k1> = (a1 e1 | b1 k1) - (a1 k1 | b1 e1)
-        let g11_ab_ek = |k1: usize, a1: usize, b1: usize, e1: usize| -> f64 {
-            let s = &vvov_11[k1 * v1 * v1 * v1..(k1 + 1) * v1 * v1 * v1];
-            s[(b1 * v1 + a1) * v1 + e1] - s[(a1 * v1 + b1) * v1 + e1]
-        };
-        // <a1 c2 | e1 k2> = (a1 e1 | k2 c2)
-        let g12_ac_ek = |k2: usize, a1: usize, c2: usize, e1: usize| -> f64 {
-            let s = &vvov_12[k2 * v2 * v1 * v1..(k2 + 1) * v2 * v1 * v1];
-            s[(c2 * v1 + a1) * v1 + e1]
-        };
-        // <a1 c2 | k1 e2> = (a1 k1 | c2 e2)
-        let g12_ac_ke = |k1: usize, a1: usize, c2: usize, e2: usize| -> f64 {
-            let s = &vvov_21[k1 * v1 * v2 * v2..(k1 + 1) * v1 * v2 * v2];
-            s[(a1 * v2 + c2) * v2 + e2]
-        };
-        // <m1 a1 || i1 j1> = (m1 i1 | j1 a1) - (m1 j1 | i1 a1)
-        let g11_ma_ij = |m1: usize, i1: usize, j1: usize, a1: usize| -> f64 {
-            ooov_11[((m1 * o1 + i1) * o1 + j1) * v1 + a1]
-                - ooov_11[((m1 * o1 + j1) * o1 + i1) * v1 + a1]
-        };
-        // <m1 c2 | i1 k2> = (m1 i1 | k2 c2)
-        let g12_mc_ik = |m1: usize, i1: usize, k2: usize, c2: usize| -> f64 {
-            ooov_12[((m1 * o1 + i1) * o2 + k2) * v2 + c2]
-        };
-        // <m2 a1 | k2 i1> = (m2 k2 | i1 a1)
-        let g21_ma_ki = |m2: usize, k2: usize, i1: usize, a1: usize| -> f64 {
-            ooov_21[((m2 * o2 + k2) * o1 + i1) * v1 + a1]
-        };
-        // <i1 j1 || a1 b1>
-        let g11_ij_ab = |i1: usize, j1: usize, a1: usize, b1: usize| -> f64 {
-            ovov_11[((i1 * v1 + a1) * o1 + j1) * v1 + b1]
-                - ovov_11[((i1 * v1 + b1) * o1 + j1) * v1 + a1]
-        };
-        // <i1 k2 | a1 c2>
-        let g12_ik_ac = |i1: usize, k2: usize, a1: usize, c2: usize| -> f64 {
-            ovov_12[((i1 * v1 + a1) * o2 + k2) * v2 + c2]
-        };
-
-        let get_11 = |i: usize, j: usize, a: usize, b: usize| -> f64 {
-            t2_11[((i * o1 + j) * v1 + a) * v1 + b]
-        };
-        let get_12 = |i: usize, k: usize, a: usize, c: usize| -> f64 {
-            t2_12[((i * o2 + k) * v1 + a) * v2 + c]
-        };
-
-        let mut e_mix = 0.0f64;
-        for i in 0..o1 {
-            for j in 0..i {
-                for k in 0..o2 {
-                    let e_ijk = eo1[i] + eo1[j] + eo2[k];
-                    for a in 0..v1 {
-                        for b in 0..a {
-                            for c in 0..v2 {
-                                let d = e_ijk - ev1[a] - ev1[b] - ev2[c];
-                                let mut w = 0.0f64;
-
-                                // Virtual-contraction terms (Watts-Gauss-Bartlett 1993 / exact Slater-Condon):
-                                // 1) +P(a,b) sum_{e1} t2_12[i, k, e1, c] * <a1 b1 || e1 j1> - (i<->j)
-                                //    = P(i,j) P(a,b) sum_{e1} t2_12[i, k, a, c]? No: check free indices!
-                                //    Free indices in t2_12[?, k, ?, c]: one o1, one v1!
-                                //    Contracted e1 with <a1 b1 || e1 j1>: free j1, a1, b1!
-                                //    So: sum_{e1} t2_12[i, k, e1, c] * <a1 b1 || e1 j1>  (no P(a,b), just P(i,j)!)
-                                // 2) +P(i,j) P(a,b) sum_{e1} t2_11[i, j, a, e1] * <b1 c2 | e1 k2>  (wait: P(a,b) only!)
-                                //    t2_11[i,j,a,e1] has i,j,a,e1 -> <b1 c2 | e1 k2> has b1,c2,e1,k2!
-                                // 3) +P(i,j) P(a,b) sum_{e2} t2_12[i, k, a, e2] * <b1 c2 | j1 e2>
-                                for &(ii, jj, si) in &[(i, j, 1.0), (j, i, -1.0)] {
-                                    // 1) t2_12[ii, k, e1, c] * <a b || e1 jj>
-                                    let mut s1 = 0.0;
-                                    for e in 0..v1 {
-                                        s1 += get_12(ii, k, e, c) * g11_ab_ek(jj, a, b, e);
-                                    }
-                                    w += si * s1;
-
-                                    // 4) -t2_12[ii, m2, a, b]? No: m2 is beta, t2_12 has (o1, o2, v1, v2)
-                                    //    -sum_{m1} t2_12[m1, k, a, c]? Wait:
-                                    //    a) -sum_{m1} t2_11[ii, m1, a, b] * <m1 c | jj k>
-                                    //    b) -sum_{m1} t2_12[m1, k, a, c] * <m1 b | ii jj>
-                                    //    c) -sum_{m2} t2_12[ii, m2, a, c] * <m2 b | k jj>
-                                    let mut s_m1a = 0.0;
-                                    for m in 0..o1 {
-                                        s_m1a -= get_11(ii, m, a, b) * g12_mc_ik(m, jj, k, c);
-                                    }
-                                    w += si * s_m1a;
-
-                                    for &(aa, bb, sa) in &[(a, b, 1.0), (b, a, -1.0)] {
-                                        let s = si * sa;
-                                        let mut acc = 0.0;
-                                        // 3) +sum_{e2} t2_12[ii, k, aa, e2] * <bb c | jj e2>
-                                        for e in 0..v2 {
-                                            acc += get_12(ii, k, aa, e) * g12_ac_ke(jj, bb, c, e);
-                                        }
-                                        // 4b) -sum_{m1} t2_12[m1, k, aa, c] * <m1 bb || ii jj> (no P(i,j) on ii jj -> factor 0.5!)
-                                        for m in 0..o1 {
-                                            acc -= 0.5 * get_12(m, k, aa, c) * g11_ma_ij(m, ii, jj, bb);
-                                        }
-                                        // 4c) -sum_{m2} t2_12[ii, m2, aa, c] * <m2 bb | k jj>
-                                        for m in 0..o2 {
-                                            acc -= get_12(ii, m, aa, c) * g21_ma_ki(m, k, jj, bb);
-                                        }
-                                        w += s * acc;
-                                    }
-                                }
-                                // 2) +P(a,b) sum_{e1} t2_11[i, j, a, e1] * <b c | e1 k>
-                                for &(aa, bb, sa) in &[(a, b, 1.0), (b, a, -1.0)] {
-                                    let mut s2 = 0.0;
-                                    for e in 0..v1 {
-                                        s2 += get_11(i, j, aa, e) * g12_ac_ek(k, bb, c, e);
-                                    }
-                                    w += sa * s2;
-                                }
-
-                                // Disconnected V = W + t1_2[k,c]*<ij||ab> + P(i,j)P(a,b) t1_1[i,a]*<jk|bc>
-                                let mut v_disc = t1_2[k * v2 + c] * g11_ij_ab(i, j, a, b);
-                                for &(ii, jj, si) in &[(i, j, 1.0), (j, i, -1.0)] {
-                                    for &(aa, bb, sa) in &[(a, b, 1.0), (b, a, -1.0)] {
-                                        v_disc += si * sa * t1_1[ii * v1 + aa] * g12_ik_ac(jj, k, bb, c);
-                                    }
-                                }
-                                e_mix += (w * (w + v_disc)) / d;
-                            }
-                        }
+            let dst21 = &mut g21_e_bc[k * v2 * v1v2..(k + 1) * v2 * v1v2];
+            for b in 0..v1 {
+                for c in 0..v2 {
+                    let bc = b * v2 + c;
+                    for e in 0..v2 {
+                        dst21[e * v1v2 + bc] = buf[(b * v2 + c) * v2 + e];
                     }
                 }
             }
         }
+        let mut g12_e_bc = vec![0.0f64; o2 * v1 * v1v2];
+        for k in 0..o2 {
+            let mut buf = Vec::new();
+            build_vvov_cross(k, v2, v1, b_ov2, b_vv1, &mut buf)?;
+            let dst12 = &mut g12_e_bc[k * v1 * v1v2..(k + 1) * v1 * v1v2];
+            for c in 0..v2 {
+                for b in 0..v1 {
+                    let bc = b * v2 + c;
+                    for e in 0..v1 {
+                        dst12[e * v1v2 + bc] = buf[(c * v1 + b) * v1 + e];
+                    }
+                }
+            }
+        }
+
+        // Pre-transpose occupied-hole contraction tensors:
+        //   t2_11_abm[i][a*v1 + b, m1] = t2_11[i, m1, a, b]
+        //   t2_12_mk[k][m1, a*v2 + c]  = t2_12[m1, k, a, c]
+        //   t2_12_im[i][m2, a*v2 + c]  = t2_12[i, m2, a, c]
+        let mut t2_11_abm = vec![0.0f64; o1 * v1v1 * o1];
+        for i in 0..o1 {
+            for a in 0..v1 {
+                for b in 0..v1 {
+                    let dst = &mut t2_11_abm[(i * v1v1 + a * v1 + b) * o1..(i * v1v1 + a * v1 + b + 1) * o1];
+                    for m in 0..o1 {
+                        dst[m] = t2_11[((i * o1 + m) * v1 + a) * v1 + b];
+                    }
+                }
+            }
+        }
+        let mut t2_12_mk = vec![0.0f64; o2 * o1 * v1v2];
+        for k in 0..o2 {
+            for m in 0..o1 {
+                let dst = &mut t2_12_mk[(k * o1 + m) * v1v2..(k * o1 + m + 1) * v1v2];
+                let src = &t2_12[(m * o2 + k) * v1v2..(m * o2 + k + 1) * v1v2];
+                dst.copy_from_slice(src);
+            }
+        }
+
+        let g11_ma_ij = |m1: usize, i1: usize, j1: usize, a1: usize| -> f64 {
+            ooov_11[((m1 * o1 + i1) * o1 + j1) * v1 + a1]
+                - ooov_11[((m1 * o1 + j1) * o1 + i1) * v1 + a1]
+        };
+        let g12_mc_ik = |m1: usize, i1: usize, k2: usize, c2: usize| -> f64 {
+            ooov_12[((m1 * o1 + i1) * o2 + k2) * v2 + c2]
+        };
+        let g21_ma_ki = |m2: usize, k2: usize, i1: usize, a1: usize| -> f64 {
+            ooov_21[((m2 * o2 + k2) * o1 + i1) * v1 + a1]
+        };
+        let g11_ij_ab = |i1: usize, j1: usize, a1: usize, b1: usize| -> f64 {
+            ovov_11[((i1 * v1 + a1) * o1 + j1) * v1 + b1]
+                - ovov_11[((i1 * v1 + b1) * o1 + j1) * v1 + a1]
+        };
+        let g12_ik_ac = |i1: usize, k2: usize, a1: usize, c2: usize| -> f64 {
+            ovov_12[((i1 * v1 + a1) * o2 + k2) * v2 + c2]
+        };
+
+        let mut triples = Vec::new();
+        for i in 0..o1 {
+            for j in 0..i {
+                for k in 0..o2 {
+                    triples.push((i, j, k));
+                }
+            }
+        }
+
+        // Helper to evaluate energy from assembled W[a, b, c] (only a > b read!)
+        let eval_w_mix = |i: usize, j: usize, k: usize, w_buf: &[f64]| -> f64 {
+            let e_ijk = eo1[i] + eo1[j] + eo2[k];
+            let mut e_t = 0.0f64;
+            for a in 0..v1 {
+                let e_ijka = e_ijk - ev1[a];
+                let t1_ia = t1_1[i * v1 + a];
+                let t1_ja = t1_1[j * v1 + a];
+                for b in 0..a {
+                    let e_ijkab = e_ijka - ev1[b];
+                    let g11 = g11_ij_ab(i, j, a, b);
+                    let t1_ib = t1_1[i * v1 + b];
+                    let t1_jb = t1_1[j * v1 + b];
+                    let ab_v2 = (a * v1 + b) * v2;
+                    for c in 0..v2 {
+                        let w = w_buf[ab_v2 + c];
+                        let v_disc = t1_2[k * v2 + c] * g11
+                            + t1_ia * g12_ik_ac(j, k, b, c)
+                            - t1_ib * g12_ik_ac(j, k, a, c)
+                            - t1_ja * g12_ik_ac(i, k, b, c)
+                            + t1_jb * g12_ik_ac(i, k, a, c);
+                        e_t += (w * (w + v_disc)) / (e_ijkab - ev2[c]);
+                    }
+                }
+            }
+            e_t
+        };
+
+        // GPU-resident device path when v1 >= 48 and VRAM fits cleanly
+        let gpu_e = if use_gpu && v1.max(v2) >= 48 && calchem_cuda::is_cuda_available() {
+            let need_bytes = (g11_ab_e.len()
+                + g12_e_bc.len()
+                + g21_e_bc.len()
+                + t2_11.len()
+                + t2_12.len()
+                + 2 * v1v1v2)
+                .saturating_mul(8);
+            if need_bytes <= calchem_cuda::resolve_gpu_memory_limit().saturating_sub(64usize << 20) {
+                if let (
+                    Some(d_g11),
+                    Some(d_g12),
+                    Some(d_g21),
+                    Some(d_t2_11),
+                    Some(d_t2_12),
+                    Some(d_w),
+                    Some(d_tmp),
+                ) = (
+                    calchem_cuda::linalg::GpuBuf::upload_f64(&g11_ab_e),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(&g12_e_bc),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(&g21_e_bc),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(t2_11),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(t2_12),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(v1v1v2),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(v1v1v2),
+                ) {
+                    let mut w_buf = vec![0.0f64; v1v1v2];
+                    let mut tmp = vec![0.0f64; v1v1v2];
+                    let mut tmp_h = vec![0.0f64; v1v1v2];
+                    let mut o_mc = vec![0.0f64; o1 * v2];
+                    let mut o_bm1 = vec![0.0f64; v1 * o1];
+                    let mut o_bm2 = vec![0.0f64; v1 * o2];
+                    let mut total = 0.0f64;
+                    let mut ok = true;
+
+                    for &(i, j, k) in &triples {
+                        // Term 1 (GPU): w = g11_ab_e[j] * t2_12[i, k] - g11_ab_e[i] * t2_12[j, k]
+                        let r1a = calchem_cuda::linalg::cublas_dgemm_dev(
+                            v1v1, v2, v1, 1.0, &d_g11, j * v1v1 * v1, false,
+                            &d_t2_12, (i * o2 + k) * v1v2, false, 0.0, &d_w, 0,
+                        );
+                        let r1b = calchem_cuda::linalg::cublas_dgemm_dev(
+                            v1v1, v2, v1, -1.0, &d_g11, i * v1v1 * v1, false,
+                            &d_t2_12, (j * o2 + k) * v1v2, false, 1.0, &d_w, 0,
+                        );
+                        if !matches!(r1a, Ok(true)) || !matches!(r1b, Ok(true)) || !d_w.download_f64(&mut w_buf) {
+                            ok = false;
+                            break;
+                        }
+                        gpu_k.fetch_add(2, Ordering::Relaxed);
+
+                        // Term 2 (GPU): tmp = t2_11[i, j] * g12_e_bc[k] -> P(a, b) into w_buf
+                        let r2 = calchem_cuda::linalg::cublas_dgemm_dev(
+                            v1, v1v2, v1, 1.0, &d_t2_11, (i * o1 + j) * v1v1, false,
+                            &d_g12, k * v1 * v1v2, false, 0.0, &d_tmp, 0,
+                        );
+                        if !matches!(r2, Ok(true)) || !d_tmp.download_f64(&mut tmp) {
+                            ok = false;
+                            break;
+                        }
+                        gpu_k.fetch_add(1, Ordering::Relaxed);
+                        for a in 0..v1 {
+                            for b in 0..a {
+                                let dst = &mut w_buf[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                let s_ab = &tmp[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                let s_ba = &tmp[(b * v1 + a) * v2..(b * v1 + a + 1) * v2];
+                                for c in 0..v2 {
+                                    dst[c] += s_ab[c] - s_ba[c];
+                                }
+                            }
+                        }
+
+                        // Term 3 (GPU): P(i,j) P(a,b) t2_12[ii, k] * g21_e_bc[jj]
+                        let r3a = calchem_cuda::linalg::cublas_dgemm_dev(
+                            v1, v1v2, v2, 1.0, &d_t2_12, (i * o2 + k) * v1v2, false,
+                            &d_g21, j * v2 * v1v2, false, 0.0, &d_tmp, 0,
+                        );
+                        let r3b = calchem_cuda::linalg::cublas_dgemm_dev(
+                            v1, v1v2, v2, -1.0, &d_t2_12, (j * o2 + k) * v1v2, false,
+                            &d_g21, i * v2 * v1v2, false, 1.0, &d_tmp, 0,
+                        );
+                        if !matches!(r3a, Ok(true)) || !matches!(r3b, Ok(true)) || !d_tmp.download_f64(&mut tmp) {
+                            ok = false;
+                            break;
+                        }
+                        gpu_k.fetch_add(2, Ordering::Relaxed);
+                        for a in 0..v1 {
+                            for b in 0..a {
+                                let dst = &mut w_buf[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                let s_ab = &tmp[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                let s_ba = &tmp[(b * v1 + a) * v2..(b * v1 + a + 1) * v2];
+                                for c in 0..v2 {
+                                    dst[c] += s_ab[c] - s_ba[c];
+                                }
+                            }
+                        }
+
+                        // Hole terms 4a, 4b, 4c (O(o v^3) CPU BLAS-3 — tiny!)
+                        for &(ii, jj, si) in &[(i, j, 1.0f64), (j, i, -1.0)] {
+                            for m in 0..o1 {
+                                for c in 0..v2 {
+                                    o_mc[m * v2 + c] = g12_mc_ik(m, jj, k, c);
+                                }
+                            }
+                            let t11_m = &t2_11_abm[ii * v1v1 * o1..(ii + 1) * v1v1 * o1];
+                            gemm_nn_into(v1v1, v2, o1, t11_m, &o_mc, &mut tmp_h);
+                            for a in 0..v1 {
+                                for b in 0..a {
+                                    let off = (a * v1 + b) * v2;
+                                    for c in 0..v2 {
+                                        w_buf[off + c] -= si * tmp_h[off + c];
+                                    }
+                                }
+                            }
+                            // 4c: -si * P(a,b) sum_{m2} t2_12[ii, m2, aa, c] * g21_ma_ki(m2, k, jj, bb)
+                            for bb in 0..v1 {
+                                for m in 0..o2 {
+                                    o_bm2[bb * o2 + m] = g21_ma_ki(m, k, jj, bb);
+                                }
+                            }
+                            let t12_im = &t2_12[ii * o2 * v1v2..(ii + 1) * o2 * v1v2];
+                            gemm_nn_into(v1, v1v2, o2, &o_bm2, t12_im, &mut tmp_h);
+                            // tmp_h[bb, aa, c]
+                            for a in 0..v1 {
+                                for b in 0..a {
+                                    let dst = &mut w_buf[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                    let s_ba = &tmp_h[(b * v1 + a) * v2..(b * v1 + a + 1) * v2];
+                                    let s_ab = &tmp_h[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                    for c in 0..v2 {
+                                        dst[c] -= si * (s_ba[c] - s_ab[c]);
+                                    }
+                                }
+                            }
+                        }
+                        // 4b: -P(a,b) sum_{m1} t2_12[m1, k, aa, c] * g11_ma_ij(m1, i, j, bb)
+                        for bb in 0..v1 {
+                            for m in 0..o1 {
+                                o_bm1[bb * o1 + m] = g11_ma_ij(m, i, j, bb);
+                            }
+                        }
+                        let t12_mk = &t2_12_mk[k * o1 * v1v2..(k + 1) * o1 * v1v2];
+                        gemm_nn_into(v1, v1v2, o1, &o_bm1, t12_mk, &mut tmp_h);
+                        for a in 0..v1 {
+                            for b in 0..a {
+                                let dst = &mut w_buf[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                let s_ba = &tmp_h[(b * v1 + a) * v2..(b * v1 + a + 1) * v2];
+                                let s_ab = &tmp_h[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                for c in 0..v2 {
+                                    dst[c] -= s_ba[c] - s_ab[c];
+                                }
+                            }
+                        }
+
+                        total += eval_w_mix(i, j, k, &w_buf);
+                    }
+                    if ok {
+                        Some(total)
+                    } else {
+                        gpu_fb.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                } else {
+                    gpu_fb.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(e) = gpu_e {
+            return Ok(e);
+        }
+
+        // Rayon-parallel CPU BLAS-3 path
+        let e_mix: f64 = triples
+            .par_iter()
+            .map_init(
+                || {
+                    (
+                        vec![0.0f64; v1v1v2],
+                        vec![0.0f64; v1v1v2],
+                        vec![0.0f64; o1 * v2],
+                        vec![0.0f64; v1 * o1],
+                        vec![0.0f64; v1 * o2],
+                    )
+                },
+                |(w_buf, tmp, o_mc, o_bm1, o_bm2), &(i, j, k)| {
+                    w_buf.fill(0.0);
+                    // Term 1: P(i, j) g11_ab_e[jj] * t2_12[ii, k]
+                    for &(ii, jj, si) in &[(i, j, 1.0f64), (j, i, -1.0)] {
+                        let g11_j = &g11_ab_e[jj * v1v1 * v1..(jj + 1) * v1v1 * v1];
+                        let t12_ik = &t2_12[(ii * o2 + k) * v1v2..(ii * o2 + k + 1) * v1v2];
+                        gemm_nn_into(v1v1, v2, v1, g11_j, t12_ik, tmp);
+                        for idx in 0..v1v1v2 {
+                            w_buf[idx] += si * tmp[idx];
+                        }
+                    }
+                    // Term 2: P(a, b) t2_11[i, j] * g12_e_bc[k]
+                    let t11_ij = &t2_11[(i * o1 + j) * v1v1..(i * o1 + j + 1) * v1v1];
+                    let g12_k = &g12_e_bc[k * v1 * v1v2..(k + 1) * v1 * v1v2];
+                    gemm_nn_into(v1, v1v2, v1, t11_ij, g12_k, tmp);
+                    for a in 0..v1 {
+                        for b in 0..a {
+                            let dst = &mut w_buf[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                            let s_ab = &tmp[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                            let s_ba = &tmp[(b * v1 + a) * v2..(b * v1 + a + 1) * v2];
+                            for c in 0..v2 {
+                                dst[c] += s_ab[c] - s_ba[c];
+                            }
+                        }
+                    }
+                    // Term 3: P(i, j) P(a, b) t2_12[ii, k] * g21_e_bc[jj]
+                    for &(ii, jj, si) in &[(i, j, 1.0f64), (j, i, -1.0)] {
+                        let t12_ik = &t2_12[(ii * o2 + k) * v1v2..(ii * o2 + k + 1) * v1v2];
+                        let g21_j = &g21_e_bc[jj * v2 * v1v2..(jj + 1) * v2 * v1v2];
+                        gemm_nn_into(v1, v1v2, v2, t12_ik, g21_j, tmp);
+                        for a in 0..v1 {
+                            for b in 0..a {
+                                let dst = &mut w_buf[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                let s_ab = &tmp[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                let s_ba = &tmp[(b * v1 + a) * v2..(b * v1 + a + 1) * v2];
+                                for c in 0..v2 {
+                                    dst[c] += si * (s_ab[c] - s_ba[c]);
+                                }
+                            }
+                        }
+                    }
+                    // Hole terms 4a, 4c
+                    for &(ii, jj, si) in &[(i, j, 1.0f64), (j, i, -1.0)] {
+                        for m in 0..o1 {
+                            for c in 0..v2 {
+                                o_mc[m * v2 + c] = g12_mc_ik(m, jj, k, c);
+                            }
+                        }
+                        let t11_m = &t2_11_abm[ii * v1v1 * o1..(ii + 1) * v1v1 * o1];
+                        gemm_nn_into(v1v1, v2, o1, t11_m, o_mc, tmp);
+                        for a in 0..v1 {
+                            for b in 0..a {
+                                let off = (a * v1 + b) * v2;
+                                for c in 0..v2 {
+                                    w_buf[off + c] -= si * tmp[off + c];
+                                }
+                            }
+                        }
+                        for bb in 0..v1 {
+                            for m in 0..o2 {
+                                o_bm2[bb * o2 + m] = g21_ma_ki(m, k, jj, bb);
+                            }
+                        }
+                        let t12_im = &t2_12[ii * o2 * v1v2..(ii + 1) * o2 * v1v2];
+                        gemm_nn_into(v1, v1v2, o2, o_bm2, t12_im, tmp);
+                        for a in 0..v1 {
+                            for b in 0..a {
+                                let dst = &mut w_buf[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                let s_ba = &tmp[(b * v1 + a) * v2..(b * v1 + a + 1) * v2];
+                                let s_ab = &tmp[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                                for c in 0..v2 {
+                                    dst[c] -= si * (s_ba[c] - s_ab[c]);
+                                }
+                            }
+                        }
+                    }
+                    // Hole term 4b
+                    for bb in 0..v1 {
+                        for m in 0..o1 {
+                            o_bm1[bb * o1 + m] = g11_ma_ij(m, i, j, bb);
+                        }
+                    }
+                    let t12_mk = &t2_12_mk[k * o1 * v1v2..(k + 1) * o1 * v1v2];
+                    gemm_nn_into(v1, v1v2, o1, o_bm1, t12_mk, tmp);
+                    for a in 0..v1 {
+                        for b in 0..a {
+                            let dst = &mut w_buf[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                            let s_ba = &tmp[(b * v1 + a) * v2..(b * v1 + a + 1) * v2];
+                            let s_ab = &tmp[(a * v1 + b) * v2..(a * v1 + b + 1) * v2];
+                            for c in 0..v2 {
+                                dst[c] -= s_ba[c] - s_ab[c];
+                            }
+                        }
+                    }
+                    eval_w_mix(i, j, k, w_buf)
+                },
+            )
+            .sum();
         Ok(e_mix)
     };
 

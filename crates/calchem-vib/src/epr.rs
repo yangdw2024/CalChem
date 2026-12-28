@@ -12,7 +12,8 @@
 use calchem_basis::BasisSet;
 use calchem_dft::{GridLevel, MolecularGrid};
 use calchem_int::{
-    compute_angular_momentum_ao, compute_k_antisym_ao, compute_somf_spin_orbit_ao,
+    compute_angular_momentum_ao, compute_k_antisym_ao, compute_somf_spin_orbit_ao_with_gpu,
+    CosxEngine, DirectFockEngine,
 };
 use calchem_model::{CalcError, Molecule, ScfOptions, ScfSummary, UhfWavefunction};
 use calchem_prop::epr::{
@@ -82,6 +83,8 @@ fn solve_spin_magnetic_cpks(
     l_ao: &[Matrix2D; 3],
     cx: f64,
     basis: &BasisSet,
+    cosx_gpu: Option<&CosxEngine>,
+    direct_gpu: Option<&DirectFockEngine>,
     tol: f64,
     max_iter: usize,
 ) -> Result<([Vec<f64>; 3], usize, f64), CalcError> {
@@ -152,12 +155,32 @@ fn solve_spin_magnetic_cpks(
             }
         }
 
-        // Evaluate antisymmetric exact exchange K_antisym[Delta P_p]
-        let k_mats: [Matrix2D; 3] = [
-            compute_k_antisym_ao(basis, &dp_mats[0], None, 1e-11),
-            compute_k_antisym_ao(basis, &dp_mats[1], None, 1e-11),
-            compute_k_antisym_ao(basis, &dp_mats[2], None, 1e-11),
-        ];
+        // Evaluate antisymmetric exact exchange K_antisym[Delta P_p] in ONE GPU batch!
+        let k_mats: Vec<Matrix2D> = if let Some(cosx) = cosx_gpu {
+            let p_refs: Vec<&[f64]> = dp_mats.iter().map(|p| p.data.as_slice()).collect();
+            let anti_flags = [true; 3];
+            cosx.build_k_batch_general(&p_refs, &anti_flags, None, 1e-10)
+                .into_iter()
+                .map(|data| Matrix2D { rows: n_ao, cols: n_ao, data })
+                .collect()
+        } else if let Some(df) = direct_gpu {
+            let (_, _, ka) = df.build_tddft_response_batch(
+                basis,
+                &[],
+                &dp_mats,
+                false,
+                true,
+                None,
+                1e-11,
+            );
+            ka
+        } else {
+            vec![
+                compute_k_antisym_ao(basis, &dp_mats[0], None, 1e-11),
+                compute_k_antisym_ao(basis, &dp_mats[1], None, 1e-11),
+                compute_k_antisym_ao(basis, &dp_mats[2], None, 1e-11),
+            ]
+        };
 
         for p in 0..3 {
             let k_ai = project_mo(n_ao, n_virt, n_occ, &c_virt_t, &k_mats[p].data, c_occ);
@@ -240,6 +263,22 @@ pub fn compute_epr_from_wfn(
     tol: f64,
     max_iter: usize,
 ) -> Result<EprOutput, CalcError> {
+    let use_gpu = wfn.diagnostics.gpu_kernel_invocations > 0 || engines.cosx.is_some();
+    compute_epr_from_wfn_with_gpu(mol, basis, wfn, method, engines, use_gpu, tol, max_iter)
+}
+
+/// Computes EPR $g$-tensor and hyperfine coupling tensors $A$ with explicit GPU acceleration control.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_epr_from_wfn_with_gpu(
+    mol: &Molecule,
+    basis: &BasisSet,
+    wfn: &UhfWavefunction,
+    method: VibMethod,
+    engines: &ScfReusableEngines,
+    use_gpu: bool,
+    tol: f64,
+    max_iter: usize,
+) -> Result<EprOutput, CalcError> {
     if mol.multiplicity < 2 {
         return Err(CalcError::UnsupportedMethod(format!(
             "--task epr requires an open-shell system (multiplicity >= 2); got multiplicity = {}",
@@ -280,7 +319,7 @@ pub fn compute_epr_from_wfn(
     let gc_ppm = compute_delta_g_gc_1e_ppm(mol, basis, &p_spin, spin_s, gauge_origin);
 
     // 3. Exact Breit-Pauli SOMF(1X) spin-orbit mean-field operator & orbital angular momentum
-    let f_somf = compute_somf_spin_orbit_ao(mol, basis, &p_tot);
+    let (f_somf, somf_k, somf_fb) = compute_somf_spin_orbit_ao_with_gpu(mol, basis, &p_tot, use_gpu);
     let l_ao = compute_angular_momentum_ao(basis, gauge_origin);
 
     let cx = match method {
@@ -292,7 +331,12 @@ pub fn compute_epr_from_wfn(
     let mut cpks_iters = 0usize;
     let mut cpks_max_res = 0.0f64;
 
-    let _ = engines;
+    let cosx_gpu = if use_gpu { engines.cosx.as_deref() } else { None };
+    let direct_gpu = if cx.abs() >= 1e-15 && use_gpu && cosx_gpu.is_none() {
+        Some(DirectFockEngine::new_with_gpu(basis, 1e-11, true))
+    } else {
+        None
+    };
 
     for (eta_sigma, n_occ, c_full, e_full) in [
         (1.0_f64, wfn.n_alpha, &wfn.mo_coefficients_alpha, &wfn.mo_energies_alpha),
@@ -328,6 +372,8 @@ pub fn compute_epr_from_wfn(
             &l_ao,
             cx,
             basis,
+            cosx_gpu,
+            direct_gpu.as_ref(),
             tol,
             max_iter,
         )?;
@@ -356,8 +402,9 @@ pub fn compute_epr_from_wfn(
     }
 
     let g_tensor = build_g_tensor_result(gauge_origin, rmc_ppm, gc_ppm, oz_soc_ppm);
-    let gpu_kernels = wfn.diagnostics.gpu_kernel_invocations;
-    let gpu_fallbacks = wfn.diagnostics.gpu_fallback_invocations;
+    let (df_k, df_fb) = direct_gpu.as_ref().map_or((0, 0), |df| df.gpu_telemetry());
+    let gpu_kernels = wfn.diagnostics.gpu_kernel_invocations + somf_k + df_k;
+    let gpu_fallbacks = wfn.diagnostics.gpu_fallback_invocations + somf_fb + df_fb;
 
     let method_name = match method {
         VibMethod::Uhf | VibMethod::Rhf => "UHF".to_string(),
@@ -422,7 +469,7 @@ pub fn compute_epr(
             rms_d: 0.0,
         });
     }
-    compute_epr_from_wfn(mol, basis, &wfn, method, &engines, 1e-8, 60)
+    compute_epr_from_wfn_with_gpu(mol, basis, &wfn, method, &engines, scf_opts.use_gpu, 1e-8, 60)
 }
 
 #[cfg(test)]

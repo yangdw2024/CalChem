@@ -1,3 +1,4 @@
+pub mod charges;
 pub mod coupling;
 pub mod epr;
 pub mod esp;
@@ -16,6 +17,10 @@ use calchem_model::{Atom, CalcError, Molecule, ANGSTROM_TO_BOHR};
 use calchem_tensor::Matrix2D;
 use rayon::prelude::*;
 
+pub use charges::{
+    cm5_covalent_radius_angstrom, compute_hirshfeld_and_cm5, compute_resp_charges,
+    mk_vdw_radius_angstrom, Cm5Result, RespOptions, RespResult,
+};
 pub use coupling::{
     compute_dimer_electronic_coupling, CouplingChannel, CouplingOptions, DimerCouplingResult,
 };

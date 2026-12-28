@@ -1,7 +1,7 @@
 use calchem_basis::BasisSet;
 use calchem_int::{
     compute_eri, compute_eri_with_omega, compute_sparse_eri, compute_sparse_eri_with_omega,
-    CosxEngine, DirectFockEngine, IntegralOptions, RiJEngine, SparseSymmetricEri,
+    CosxEngine, DfJkEngine, DirectFockEngine, IntegralOptions, RiJEngine, SparseSymmetricEri,
 };
 use calchem_model::{CalcError, Molecule};
 use calchem_tensor::{rms_diff, Matrix2D, Tensor4D};
@@ -64,6 +64,7 @@ pub enum RksFockBuilder {
     Stored(SparseSymmetricEri, Option<SparseSymmetricEri>),
     Direct(DirectFockEngine, Option<CosxStageEngines>),
     DensityFitting(Arc<RiJEngine>, Arc<OnceLock<DirectFockEngine>>, Option<CosxStageEngines>),
+    DfJk(Arc<DfJkEngine>),
 }
 
 impl RksFockBuilder {
@@ -120,6 +121,41 @@ impl RksFockBuilder {
             range_sep,
             jfit,
             cosx.map(|target| CosxStageEngines { target, coarse: None }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_scf_options(
+        mol: &Molecule,
+        basis: &BasisSet,
+        use_direct: bool,
+        opts: &calchem_model::ScfOptions,
+        range_sep: Option<(f64, f64, f64)>,
+        cosx: Option<CosxStageEngines>,
+    ) -> Result<Self, CalcError> {
+        if opts.use_df_jk {
+            if range_sep.is_some() {
+                return Err(CalcError::UnsupportedMethod(
+                    "DF-JK (--df-scf/--rijk) currently supports HF and global hybrid functionals; use --rijcosx for range-separated hybrids".into(),
+                ));
+            }
+            if cosx.is_some() {
+                return Err(CalcError::UnsupportedMethod(
+                    "DF-JK (--df-scf/--rijk) cannot be combined with --cosx/--rijcosx".into(),
+                ));
+            }
+            let df = DfJkEngine::new(mol, basis, opts.use_gpu)?;
+            return Ok(Self::DfJk(Arc::new(df)));
+        }
+        Self::with_jfit_and_cosx_stages(
+            mol,
+            basis,
+            use_direct,
+            opts.density_fitting,
+            opts.use_gpu,
+            range_sep,
+            opts.jfit_basis,
+            cosx,
         )
     }
 
@@ -303,6 +339,17 @@ impl RksFockBuilder {
                 {
                     for i in 0..n * n {
                         g.data[i] -= k_w.data[i];
+                    }
+                }
+                g
+            }
+            Self::DfJk(df) => {
+                let mut g = df.build_j(p);
+                if exx.abs() >= 1e-15 {
+                    let k = df.build_k_from_density(p);
+                    let half_exx = 0.5 * exx;
+                    for i in 0..n * n {
+                        g.data[i] -= half_exx * k.data[i];
                     }
                 }
                 g
@@ -497,11 +544,19 @@ impl RksFockBuilder {
                 cosx: cosx_opt.as_ref().map(|c| c.target.clone()),
                 cosx_coarse: cosx_opt.as_ref().and_then(|c| c.coarse.clone()),
                 rij: None,
+                df_jk: None,
             },
             Self::DensityFitting(rij, _, cosx_opt) => crate::ScfReusableEngines {
                 cosx: cosx_opt.as_ref().map(|c| c.target.clone()),
                 cosx_coarse: cosx_opt.as_ref().and_then(|c| c.coarse.clone()),
                 rij: Some(rij.clone()),
+                df_jk: None,
+            },
+            Self::DfJk(df) => crate::ScfReusableEngines {
+                cosx: None,
+                cosx_coarse: None,
+                rij: None,
+                df_jk: Some(df.clone()),
             },
             Self::Stored(_, _) => crate::ScfReusableEngines::default(),
         }
@@ -540,18 +595,24 @@ impl RksFockBuilder {
                 }
                 (k, fb, rij.metric_truncated_modes)
             }
+            Self::DfJk(df) => (
+                df.gpu_kernel_invocations.load(Ordering::Relaxed),
+                df.gpu_fallback_invocations.load(Ordering::Relaxed),
+                df.metric_truncated_modes,
+            ),
             Self::Stored(_, _) => (0, 0, 0),
         }
     }
 }
 
 /// Open-shell Fock matrix builder supporting Stored-ERI (Tensor4D), Direct SCF,
-/// Density Fitting (RI-J), and COSX semi-numerical exchange.
+/// Density Fitting (RI-J), DF-JK (`--df-scf`/`--rijk`), and COSX semi-numerical exchange.
 #[derive(Clone)]
 pub enum UksFockBuilder {
     Stored(Tensor4D, Option<Tensor4D>),
     Direct(DirectFockEngine, Option<CosxStageEngines>),
     DensityFitting(Arc<RiJEngine>, Arc<OnceLock<DirectFockEngine>>, Option<CosxStageEngines>),
+    DfJk(Arc<DfJkEngine>),
 }
 
 impl UksFockBuilder {
@@ -608,6 +669,41 @@ impl UksFockBuilder {
             range_sep,
             jfit,
             cosx.map(|target| CosxStageEngines { target, coarse: None }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_scf_options(
+        mol: &Molecule,
+        basis: &BasisSet,
+        use_direct: bool,
+        opts: &calchem_model::ScfOptions,
+        range_sep: Option<(f64, f64, f64)>,
+        cosx: Option<CosxStageEngines>,
+    ) -> Result<Self, CalcError> {
+        if opts.use_df_jk {
+            if range_sep.is_some() {
+                return Err(CalcError::UnsupportedMethod(
+                    "DF-JK (--df-scf/--rijk) currently supports UHF and global hybrid functionals; use --rijcosx for range-separated hybrids".into(),
+                ));
+            }
+            if cosx.is_some() {
+                return Err(CalcError::UnsupportedMethod(
+                    "DF-JK (--df-scf/--rijk) cannot be combined with --cosx/--rijcosx".into(),
+                ));
+            }
+            let df = DfJkEngine::new(mol, basis, opts.use_gpu)?;
+            return Ok(Self::DfJk(Arc::new(df)));
+        }
+        Self::with_jfit_and_cosx_stages(
+            mol,
+            basis,
+            use_direct,
+            opts.density_fitting,
+            opts.use_gpu,
+            range_sep,
+            opts.jfit_basis,
+            cosx,
         )
     }
 
@@ -878,6 +974,24 @@ impl UksFockBuilder {
                 }
                 (ga, gb)
             }
+            Self::DfJk(df) => {
+                let mut p_tot = Matrix2D::zeros(n, n);
+                for i in 0..n * n {
+                    p_tot.data[i] = pa.data[i] + pb.data[i];
+                }
+                let j_df = df.build_j(&p_tot);
+                let mut ga = j_df.clone();
+                let mut gb = j_df;
+                if exx_fraction.abs() >= 1e-15 {
+                    let ka = df.build_k_from_density(pa);
+                    let kb = df.build_k_from_density(pb);
+                    for i in 0..n * n {
+                        ga.data[i] -= exx_fraction * ka.data[i];
+                        gb.data[i] -= exx_fraction * kb.data[i];
+                    }
+                }
+                (ga, gb)
+            }
         }
     }
 
@@ -1046,11 +1160,19 @@ impl UksFockBuilder {
                 cosx: cosx_opt.as_ref().map(|c| c.target.clone()),
                 cosx_coarse: cosx_opt.as_ref().and_then(|c| c.coarse.clone()),
                 rij: None,
+                df_jk: None,
             },
             Self::DensityFitting(rij, _, cosx_opt) => crate::ScfReusableEngines {
                 cosx: cosx_opt.as_ref().map(|c| c.target.clone()),
                 cosx_coarse: cosx_opt.as_ref().and_then(|c| c.coarse.clone()),
                 rij: Some(rij.clone()),
+                df_jk: None,
+            },
+            Self::DfJk(df) => crate::ScfReusableEngines {
+                cosx: None,
+                cosx_coarse: None,
+                rij: None,
+                df_jk: Some(df.clone()),
             },
             Self::Stored(_, _) => crate::ScfReusableEngines::default(),
         }
@@ -1089,6 +1211,11 @@ impl UksFockBuilder {
                 }
                 (k, fb, rij.metric_truncated_modes)
             }
+            Self::DfJk(df) => (
+                df.gpu_kernel_invocations.load(Ordering::Relaxed),
+                df.gpu_fallback_invocations.load(Ordering::Relaxed),
+                df.metric_truncated_modes,
+            ),
             Self::Stored(_, _) => (0, 0, 0),
         }
     }
@@ -1191,8 +1318,15 @@ impl RksFockAccumulator {
             self.pass = 1;
             self.pending_tight_rebuild = true;
         }
+        if matches!(builder, RksFockBuilder::DfJk(_)) {
+            self.pass = 1;
+            self.pending_tight_rebuild = false;
+        }
 
-        let mut force_full = iter == 1 || !use_direct || self.pending_tight_rebuild;
+        let mut force_full = iter == 1
+            || !use_direct
+            || self.pending_tight_rebuild
+            || matches!(builder, RksFockBuilder::DfJk(_));
         let mut fp32_floor_reset = false;
         let base_thresh = if self.pass == 1 {
             self.tight_base
@@ -1430,8 +1564,15 @@ impl UksFockAccumulator {
             self.pass = 1;
             self.pending_tight_rebuild = true;
         }
+        if matches!(builder, UksFockBuilder::DfJk(_)) {
+            self.pass = 1;
+            self.pending_tight_rebuild = false;
+        }
 
-        let mut force_full = iter == 1 || !use_direct || self.pending_tight_rebuild;
+        let mut force_full = iter == 1
+            || !use_direct
+            || self.pending_tight_rebuild
+            || matches!(builder, UksFockBuilder::DfJk(_));
         let base_thresh = if self.pass == 1 {
             self.tight_base
         } else {

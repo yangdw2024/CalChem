@@ -525,6 +525,18 @@ pub fn compute_somf_spin_orbit_ao(
     basis: &BasisSet,
     total_density: &Matrix2D,
 ) -> [Matrix2D; 3] {
+    compute_somf_spin_orbit_ao_with_gpu(mol, basis, total_density, false).0
+}
+
+/// GPU-accelerated Breit-Pauli `SOMF(1X)` spatial AO spin-orbit operator builder
+/// (Part 2 multi-center 2e Coulomb SO screening offloaded to CUDA for L <= 2, with clean CPU fallback).
+/// Returns `(f_so, gpu_kernel_invocations, gpu_fallback_invocations)`.
+pub fn compute_somf_spin_orbit_ao_with_gpu(
+    mol: &Molecule,
+    basis: &BasisSet,
+    total_density: &Matrix2D,
+    use_gpu: bool,
+) -> ([Matrix2D; 3], usize, usize) {
     use crate::eri::{EriPairData, EriVrrScratch};
     use crate::screening::SchwarzScreening;
     use rayon::prelude::*;
@@ -540,8 +552,11 @@ pub fn compute_somf_spin_orbit_ao(
 
     let n_shells = basis.shells.len();
     if n_shells == 0 {
-        return f_so;
+        return (f_so, 0, 0);
     }
+
+    let mut gpu_k = 0usize;
+    let mut gpu_fb = 0usize;
 
     // --- Part 2: Multi-center 2e Coulomb SO screening ---
     let screening = SchwarzScreening::new(basis, 1e-10);
@@ -582,7 +597,121 @@ pub fn compute_somf_spin_orbit_ao(
         }
     }
 
-    let coul_blocks: Vec<(usize, usize, [Matrix2D; 3])> = bra_pairs
+    // Try GPU Part 2 multi-center 2e Coulomb SO screening (supports L <= 2)
+    let mut part2_gpu_done = false;
+    if use_gpu
+        && calchem_cuda::is_cuda_available()
+        && !bra_pairs.is_empty()
+        && !ket_pairs.is_empty()
+    {
+        let max_l = basis
+            .shells
+            .iter()
+            .map(|s| s.shell_type.angular_momentum())
+            .max()
+            .unwrap_or(0);
+        if max_l <= 2 {
+            let mut gpu_shells = Vec::with_capacity(n_shells);
+            for shell in &basis.shells {
+                let l = shell.shell_type.angular_momentum();
+                let lead_norm_1 = calchem_basis::primitive_norm(1.0, [l, 0, 0]);
+                let mut comp_scales = [0.0f64; 10];
+                for (idx, &lmn) in shell.shell_type.components().iter().enumerate() {
+                    comp_scales[idx] = calchem_basis::primitive_norm(1.0, lmn) / lead_norm_1;
+                }
+                gpu_shells.push(calchem_cuda::Grad4cShellGpu {
+                    center: shell.center,
+                    comp_scales,
+                    l: l as i32,
+                    ao_offset: shell.ao_offset as i32,
+                    n_funcs: shell.n_functions() as i32,
+                    atom_index: shell.atom_index as i32,
+                });
+            }
+            let mut gpu_bra = Vec::with_capacity(bra_pairs.len());
+            let mut gpu_ket = Vec::with_capacity(ket_pairs.len());
+            let mut gpu_prims = Vec::new();
+            let mut push_pair = |sa_idx: usize, sb_idx: usize, est: f64, dst: &mut Vec<calchem_cuda::Grad4cShellPairGpu>| {
+                let sa = &basis.shells[sa_idx];
+                let sb = &basis.shells[sb_idx];
+                let la = sa.shell_type.angular_momentum();
+                let lb = sb.shell_type.angular_momentum();
+                let prim_start = gpu_prims.len() as i32;
+                for (pa_idx, pa_prim) in sa.primitives.iter().enumerate() {
+                    let ca_lead = pa_prim.coeff * sa.primitive_norm_for(pa_idx, [la, 0, 0]);
+                    for (pb_idx, pb_prim) in sb.primitives.iter().enumerate() {
+                        let gp = GaussianPair::new(pa_prim.exponent, sa.center, pb_prim.exponent, sb.center);
+                        if gp.kab < 1e-18 {
+                            continue;
+                        }
+                        let cb_lead = pb_prim.coeff * sb.primitive_norm_for(pb_idx, [lb, 0, 0]);
+                        gpu_prims.push(calchem_cuda::Grad4cPrimPairGpu {
+                            gamma: gp.gamma,
+                            kab_w: gp.kab * ca_lead * cb_lead,
+                            alpha: pa_prim.exponent,
+                            beta: pb_prim.exponent,
+                            p: gp.p,
+                            pa: gp.pa,
+                        });
+                    }
+                }
+                let n_pp = (gpu_prims.len() as i32) - prim_start;
+                if n_pp > 0 {
+                    dst.push(calchem_cuda::Grad4cShellPairGpu {
+                        shell_i: sa_idx as i32,
+                        shell_j: sb_idx as i32,
+                        bound: est,
+                        prim_pair_start: prim_start,
+                        n_prim_pairs: n_pp,
+                    });
+                }
+            };
+            for &(i, j, est) in &bra_pairs {
+                push_pair(i, j, est, &mut gpu_bra);
+            }
+            for &(k, l, est) in &ket_pairs {
+                push_pair(k, l, est, &mut gpu_ket);
+            }
+            if !gpu_bra.is_empty() && !gpu_ket.is_empty() && !gpu_prims.is_empty() {
+                let nn = n * n;
+                let mut f_raw = vec![0.0f64; 3 * nn];
+                if calchem_cuda::cuda_somf_2e_coulomb(
+                    &gpu_shells,
+                    &gpu_bra,
+                    &gpu_ket,
+                    &gpu_prims,
+                    &total_density.data,
+                    n,
+                    1e-9,
+                    &mut f_raw,
+                ) {
+                    for q in 0..3 {
+                        let off = q * nn;
+                        for mu in 0..n {
+                            for nu in 0..n {
+                                let v = f_raw[off + mu * n + nu];
+                                if v != 0.0 {
+                                    f_so[q].add_assign_at(mu, nu, v);
+                                    f_so[q].add_assign_at(nu, mu, -v);
+                                }
+                            }
+                        }
+                    }
+                    gpu_k += 1;
+                    part2_gpu_done = true;
+                } else {
+                    gpu_fb += 1;
+                }
+            }
+        } else {
+            gpu_fb += 1;
+        }
+    }
+
+    let coul_blocks: Vec<(usize, usize, [Matrix2D; 3])> = if part2_gpu_done {
+        Vec::new()
+    } else {
+        bra_pairs
         .par_iter()
         .map(|&(i, j, bra_est)| {
             let sh_a = &basis.shells[i];
@@ -701,7 +830,8 @@ pub fn compute_somf_spin_orbit_ao(
             }
             (i, j, [bx, by, bz])
         })
-        .collect();
+        .collect()
+    };
 
     for (i, j, blks) in coul_blocks {
         let off_a = basis.shells[i].ao_offset;
@@ -898,5 +1028,51 @@ pub fn compute_somf_spin_orbit_ao(
         }
     }
 
-    f_so
+    (f_so, gpu_k, gpu_fb)
+}
+
+#[cfg(test)]
+mod somf_gpu_tests {
+    use super::*;
+    use calchem_model::Atom;
+
+    #[test]
+    fn test_somf_2e_coulomb_gpu_cpu_parity_def2_svp() {
+        let mol = Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.757, 0.586]).unwrap(),
+                Atom::from_angstrom("H", [0.0, -0.757, 0.586]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let basis = BasisSet::from_name("def2-SVP", &mol).unwrap();
+        let n = basis.n_ao;
+        let mut p_tot = Matrix2D::zeros(n, n);
+        for i in 0..n {
+            p_tot.set(i, i, 0.6 / ((i % 4 + 1) as f64));
+            for j in (i + 1)..n {
+                let v = 0.03 / ((i + j + 1) as f64);
+                p_tot.set(i, j, v);
+                p_tot.set(j, i, v);
+            }
+        }
+        let (f_cpu, _, _) = compute_somf_spin_orbit_ao_with_gpu(&mol, &basis, &p_tot, false);
+        let (f_gpu, gk, gfb) = compute_somf_spin_orbit_ao_with_gpu(&mol, &basis, &p_tot, true);
+        assert_eq!(gfb, 0, "unexpected GPU fallback on SOMF def2-SVP");
+        if calchem_cuda::is_cuda_available() {
+            assert!(gk > 0, "expected GPU kernel invocation on SOMF def2-SVP");
+        }
+        let mut max_err = 0.0f64;
+        for q in 0..3 {
+            for idx in 0..n * n {
+                max_err = max_err.max((f_gpu[q].data[idx] - f_cpu[q].data[idx]).abs());
+            }
+        }
+        assert!(
+            max_err < 1e-10,
+            "SOMF GPU vs CPU mismatch on def2-SVP: max_err={max_err:.3e}"
+        );
+    }
 }

@@ -3427,11 +3427,11 @@ impl RiJEngine {
         let has_unsupported_gpu_l = aux_basis
             .shells
             .iter()
-            .any(|s| s.shell_type.angular_momentum() > 3)
+            .any(|s| s.shell_type.angular_momentum() > 4)
             || primary
                 .shells
                 .iter()
-                .any(|s| s.shell_type.angular_momentum() > 2);
+                .any(|s| s.shell_type.angular_momentum() > 3);
         let cuda_avail = calchem_cuda::is_cuda_available();
 
         let primary_bounds = shell_pair_bounds(primary);
@@ -3493,7 +3493,7 @@ impl RiJEngine {
                 let p_comps = p_shell.components();
                 for (pp_i, &gamma_p) in p_shell.exponents.iter().enumerate() {
                     let c_base = p_shell.coeffs[pp_i];
-                    let mut cp_norm = [0.0f64; 10];
+                    let mut cp_norm = [0.0f64; 15];
                     for (pf, &lmn) in p_comps.iter().enumerate() {
                         cp_norm[pf] = c_base * primitive_norm(gamma_p, lmn);
                     }
@@ -3516,9 +3516,9 @@ impl RiJEngine {
                 let ni = primary.shells[i_idx].n_functions();
                 let nj = primary.shells[j_idx].n_functions();
                 for pp in pps {
-                    let mut ci_norm = [0.0f64; 6];
+                    let mut ci_norm = [0.0f64; 10];
                     ci_norm[..ni].copy_from_slice(&pp.ci_norm[..ni]);
-                    let mut cj_norm = [0.0f64; 6];
+                    let mut cj_norm = [0.0f64; 10];
                     cj_norm[..nj].copy_from_slice(&pp.cj_norm[..nj]);
                     gpu_prim_pairs.push(calchem_cuda::PrimPair3CGpu {
                         q: pp.q,
@@ -5324,6 +5324,1140 @@ pub fn contract_3c_gradient_dense(
 #[path = "rij_hess.rs"]
 pub mod rij_hess;
 
+/// Builds the combined spherical-lift + inverse-sqrt Coulomb metric matrix
+/// `M = V_sph^{-1/2} * T_aux^T` of shape `(n_aux_eff, n_aux_cart)` in row-major order.
+pub fn build_spherical_metric_inv_sqrt(
+    aux: &AuxiliaryBasisSet,
+    eig_thresh: f64,
+) -> Result<(Vec<f64>, usize), CalcError> {
+    let n_cart = aux.n_aux;
+    let v_cart = compute_2center_coulomb_metric(aux);
+    let v_sph = project_aux_metric_to_spherical(aux, &v_cart);
+    let n_sph = v_sph.rows;
+
+    let eig = calchem_tensor::eigh_symmetric(&v_sph)?;
+    let evals = eig.eigenvalues;
+    let evecs = eig.eigenvectors;
+    let mut kept = Vec::with_capacity(n_sph);
+    for (k, &ev) in evals.iter().enumerate() {
+        if ev > eig_thresh {
+            kept.push((k, 1.0 / ev.sqrt()));
+        }
+    }
+    let n_eff = kept.len();
+    if n_eff == 0 {
+        return Err(CalcError::LinearAlgebra(
+            "DF auxiliary Coulomb metric has no positive eigenvalues".into(),
+        ));
+    }
+
+    let mut v_inv_sqrt = vec![0.0f64; n_eff * n_sph];
+    for (r, &(k, inv_s)) in kept.iter().enumerate() {
+        for c in 0..n_sph {
+            v_inv_sqrt[r * n_sph + c] = inv_s * evecs.get(c, k);
+        }
+    }
+
+    let (_, _, d_blk) = shell_cart_to_sph(ShellType::D);
+    let (_, _, f_blk) = shell_cart_to_sph(ShellType::F);
+    let (_, _, g_blk) = shell_cart_to_sph(ShellType::G);
+    let mut sph_offsets = Vec::with_capacity(aux.shells.len());
+    let mut off = 0usize;
+    for sh in &aux.shells {
+        sph_offsets.push(off);
+        off += sh.shell_type.n_ao_spherical();
+    }
+
+    let mut m = vec![0.0f64; n_eff * n_cart];
+    m.par_chunks_mut(n_cart)
+        .enumerate()
+        .for_each(|(r, m_row)| {
+            let v_row = &v_inv_sqrt[r * n_sph..(r + 1) * n_sph];
+            for (sh_idx, sh) in aux.shells.iter().enumerate() {
+                let c_off = sh.ao_offset;
+                let s_off = sph_offsets[sh_idx];
+                match sh.shell_type {
+                    ShellType::S => m_row[c_off] = v_row[s_off],
+                    ShellType::P => {
+                        m_row[c_off..c_off + 3].copy_from_slice(&v_row[s_off..s_off + 3]);
+                    }
+                    ShellType::D => {
+                        for c in 0..6 {
+                            let mut acc = 0.0;
+                            for s in 0..5 {
+                                acc += v_row[s_off + s] * d_blk[c * 5 + s];
+                            }
+                            m_row[c_off + c] = acc;
+                        }
+                    }
+                    ShellType::F => {
+                        for c in 0..10 {
+                            let mut acc = 0.0;
+                            for s in 0..7 {
+                                acc += v_row[s_off + s] * f_blk[c * 7 + s];
+                            }
+                            m_row[c_off + c] = acc;
+                        }
+                    }
+                    ShellType::G => {
+                        for c in 0..15 {
+                            let mut acc = 0.0;
+                            for s in 0..9 {
+                                acc += v_row[s_off + s] * g_blk[c * 9 + s];
+                            }
+                            m_row[c_off + c] = acc;
+                        }
+                    }
+                }
+            }
+        });
+
+    Ok((m, n_eff))
+}
+
+/// Fused Density-Fitted Coulomb & Exact Exchange (`DF-RHF` / `RI-JK`) engine.
+///
+/// Precomputes the decomposed 3-center Cholesky/symmetric-sqrt tensor
+/// `B_{Q, c} = sum_P (V_sph^{-1/2} T_aux^T)_{Q, P} (P | mu nu)` in packed symmetric AO-pair form
+/// using GPU 3-center ERI kernels (`L <= 3` primary, `L <= 4` auxiliary) and `cuBLAS` / CPU BLAS-3,
+/// then evaluates both `J[P]` (`O(N^2 N_aux)`) and `K[C_occ]` (`O(N_occ N^2 N_aux)`) via
+/// VRAM-budgeted `Q`-chunked BLAS-3 contractions (`<= 7.2 GiB`) and exposes the same decomposed
+/// `B` tensor for zero-recomputation reuse in post-SCF `RI-MP2` and `RI-CCSD(T)`.
+pub struct DfJkEngine {
+    pub aux_basis: AuxiliaryBasisSet,
+    pub n_ao: usize,
+    pub n_aux_eff: usize,
+    pub width: usize,
+    pub use_gpu: bool,
+    pub metric_truncated_modes: usize,
+    packed_pairs: Vec<(usize, usize)>,
+    /// Row-major `(n_aux_eff, width)` decomposed 3-center tensor `B_{Q, c}`.
+    b_packed: Vec<f64>,
+    /// Optional GPU-resident unpacked `(n_aux_eff, n_ao * n_ao)` tensor `B_{Q, mu nu}`
+    /// cached once in VRAM when it fits cleanly within the VRAM budget, eliminating
+    /// repeated per-SCF-iteration CPU unpacking and PCIe HtoD transfers.
+    d_b_full: Option<calchem_cuda::linalg::GpuBuf>,
+    pub gpu_kernel_invocations: AtomicUsize,
+    pub gpu_fallback_invocations: AtomicUsize,
+}
+
+impl DfJkEngine {
+    /// Builds a `DfJkEngine` using the RIFIT/JKFIT auxiliary basis matched to `primary`
+    /// (`cc-pVTZ-rifit`, `def2-TZVP-rifit`, `cc-pVDZ-rifit`, `def2-SVP-rifit`, or `auto-jfit`).
+    pub fn new(
+        mol: &Molecule,
+        primary: &BasisSet,
+        use_gpu: bool,
+    ) -> Result<Self, CalcError> {
+        let aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
+        Self::with_auxiliary_basis(primary, aux, use_gpu)
+    }
+
+    /// Builds a `DfJkEngine` with an explicit auxiliary basis set.
+    pub fn with_auxiliary_basis(
+        primary: &BasisSet,
+        aux_basis: AuxiliaryBasisSet,
+        use_gpu: bool,
+    ) -> Result<Self, CalcError> {
+        let n_ao = primary.n_ao;
+        let n_aux_cart = aux_basis.n_aux;
+        let n_aux_sph = aux_basis
+            .shells
+            .iter()
+            .map(|s| s.shell_type.n_ao_spherical())
+            .sum::<usize>();
+        let (m_inv_sqrt, n_aux_eff) = build_spherical_metric_inv_sqrt(&aux_basis, 1e-12)?;
+        let metric_truncated_modes = n_aux_sph.saturating_sub(n_aux_eff);
+
+        let v_cart = compute_2center_coulomb_metric(&aux_basis);
+        let aux_diag_bounds: Vec<f64> = aux_basis
+            .shells
+            .iter()
+            .map(|p_sh| {
+                let mut max_d = 0.0f64;
+                for p_fn in 0..p_sh.n_functions() {
+                    let p = p_sh.ao_offset + p_fn;
+                    let vd = v_cart.get(p, p).max(0.0);
+                    if vd > max_d {
+                        max_d = vd;
+                    }
+                }
+                max_d.sqrt()
+            })
+            .collect();
+        drop(v_cart);
+
+        let primary_bounds = shell_pair_bounds(primary);
+        let n_primary_shells = primary.shells.len();
+        let max_bound = aux_diag_bounds.iter().copied().fold(0.0_f64, f64::max);
+        let mut packed_pairs = Vec::new();
+        let mut sig_ij_list: Vec<(usize, usize, f64, usize, Vec<PrecomputedPrimPair3C>)> = Vec::new();
+        for (i, a) in primary.shells.iter().enumerate() {
+            for (j, b) in primary.shells[..=i].iter().enumerate() {
+                let ij = i * n_primary_shells + j;
+                let q_ij = primary_bounds[ij];
+                if max_bound * q_ij < 1e-12 {
+                    continue;
+                }
+                let pps = precompute_prim_pairs_3c(a, b);
+                if pps.is_empty() {
+                    continue;
+                }
+                let off = packed_pairs.len();
+                for mu in 0..a.n_functions() {
+                    let last = if i == j { mu + 1 } else { b.n_functions() };
+                    for nu in 0..last {
+                        let (u, v) = (a.ao_offset + mu, b.ao_offset + nu);
+                        packed_pairs.push((u * n_ao + v, v * n_ao + u));
+                    }
+                }
+                sig_ij_list.push((i, j, q_ij, off, pps));
+            }
+        }
+        let width = packed_pairs.len();
+        let gpu_k = AtomicUsize::new(0);
+        let gpu_fb = AtomicUsize::new(0);
+
+        if width == 0 {
+            return Ok(Self {
+                aux_basis,
+                n_ao,
+                n_aux_eff,
+                width: 0,
+                use_gpu,
+                metric_truncated_modes,
+                packed_pairs,
+                b_packed: Vec::new(),
+                d_b_full: None,
+                gpu_kernel_invocations: gpu_k,
+                gpu_fallback_invocations: gpu_fb,
+            });
+        }
+
+        let max_aux_l = aux_basis
+            .shells
+            .iter()
+            .map(|s| s.shell_type.angular_momentum())
+            .max()
+            .unwrap_or(0);
+        let max_prim_l = primary
+            .shells
+            .iter()
+            .map(|s| s.shell_type.angular_momentum())
+            .max()
+            .unwrap_or(0);
+        let cuda_avail = calchem_cuda::is_cuda_available();
+
+        // Step 1: Build raw (P | c) tensor of shape (n_aux_cart, width) on GPU if eligible, else CPU.
+        let e_raw: Vec<f64> = if use_gpu && cuda_avail && max_aux_l <= 4 && max_prim_l <= 3 {
+            let mut gpu_aux_shells = Vec::with_capacity(aux_basis.shells.len());
+            let mut gpu_aux_prims = Vec::new();
+            for (p_idx, p_shell) in aux_basis.shells.iter().enumerate() {
+                let prim_start = gpu_aux_prims.len() as i32;
+                let p_comps = p_shell.components();
+                for (pp_i, &gamma_p) in p_shell.exponents.iter().enumerate() {
+                    let c_base = p_shell.coeffs[pp_i];
+                    let mut cp_norm = [0.0f64; 15];
+                    for (pf, &lmn) in p_comps.iter().enumerate() {
+                        cp_norm[pf] = c_base * primitive_norm(gamma_p, lmn);
+                    }
+                    gpu_aux_prims.push(calchem_cuda::AuxPrimGpu { gamma_p, cp_norm });
+                }
+                gpu_aux_shells.push(calchem_cuda::AuxShellGpu {
+                    center: p_shell.center,
+                    bound: aux_diag_bounds[p_idx],
+                    lp: p_shell.shell_type.angular_momentum() as i32,
+                    ao_offset: p_shell.ao_offset as i32,
+                    prim_start,
+                    n_prims: p_shell.exponents.len() as i32,
+                });
+            }
+            let mut gpu_shell_pairs = Vec::with_capacity(sig_ij_list.len());
+            let mut gpu_prim_pairs = Vec::new();
+            for &(i_idx, j_idx, q_ij, shell_off, ref pps) in &sig_ij_list {
+                let prim_start = gpu_prim_pairs.len() as i32;
+                let ni = primary.shells[i_idx].n_functions();
+                let nj = primary.shells[j_idx].n_functions();
+                for pp in pps {
+                    let mut ci_norm = [0.0f64; 10];
+                    ci_norm[..ni].copy_from_slice(&pp.ci_norm[..ni]);
+                    let mut cj_norm = [0.0f64; 10];
+                    cj_norm[..nj].copy_from_slice(&pp.cj_norm[..nj]);
+                    gpu_prim_pairs.push(calchem_cuda::PrimPair3CGpu {
+                        q: pp.q,
+                        p_center: pp.p_center,
+                        qc: pp.qc,
+                        qd: pp.qd,
+                        two_pi25_kab_over_q: pp.two_pi25_kab_over_q,
+                        ci_norm,
+                        cj_norm,
+                    });
+                }
+                gpu_shell_pairs.push(calchem_cuda::ShellPair3CGpu {
+                    q_ij,
+                    li: primary.shells[i_idx].shell_type.angular_momentum() as i32,
+                    lj: primary.shells[j_idx].shell_type.angular_momentum() as i32,
+                    same_shell: if i_idx == j_idx { 1 } else { 0 },
+                    col_offset: shell_off as i32,
+                    prim_start,
+                    n_prims: pps.len() as i32,
+                });
+            }
+
+            if let Some(gpu_tensor) = calchem_cuda::ResidentRijTensor::build_eri3c_gpu(
+                &gpu_aux_shells,
+                &gpu_aux_prims,
+                &gpu_shell_pairs,
+                &gpu_prim_pairs,
+                n_aux_cart,
+                width,
+            ) {
+                gpu_k.fetch_add(1, Ordering::Relaxed);
+                let host_copy = gpu_tensor.as_slice().to_vec();
+                drop(gpu_tensor); // Immediately release raw E VRAM before metric contraction!
+                host_copy
+            } else {
+                gpu_fb.fetch_add(1, Ordering::Relaxed);
+                Self::build_e_raw_cpu(primary, &aux_basis, &aux_diag_bounds, &sig_ij_list, width)
+            }
+        } else {
+            if use_gpu {
+                gpu_fb.fetch_add(1, Ordering::Relaxed);
+            }
+            Self::build_e_raw_cpu(primary, &aux_basis, &aux_diag_bounds, &sig_ij_list, width)
+        };
+
+        // Step 2: Contract B_{Q, c} = M_{Q, P} * E_{P, c} in VRAM-bounded column chunks.
+        let mut b_packed = vec![0.0f64; n_aux_eff * width];
+        let mut did_gpu_metric = false;
+        if use_gpu && cuda_avail && (n_aux_eff * width).saturating_mul(n_aux_cart) >= 64 * 64 * 64 {
+            let gpu_limit = calchem_cuda::resolve_gpu_memory_limit();
+            let m_bytes = m_inv_sqrt.len().saturating_mul(8);
+            let avail_for_blk = gpu_limit
+                .saturating_sub(m_bytes.saturating_add(128usize << 20))
+                .min(768usize << 20);
+            let per_col_bytes = (n_aux_cart + n_aux_eff).saturating_mul(8).max(8);
+            let col_blk = (avail_for_blk / per_col_bytes).min(width).min(32_768);
+            if col_blk >= 64 && gpu_limit >= m_bytes.saturating_add(per_col_bytes.saturating_mul(col_blk)) {
+                if let (Some(d_m), Some(d_e), Some(d_b)) = (
+                    calchem_cuda::linalg::GpuBuf::upload_f64(&m_inv_sqrt),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(n_aux_cart * col_blk),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(n_aux_eff * col_blk),
+                ) {
+                    let mut e_blk = vec![0.0f64; n_aux_cart * col_blk];
+                    let mut b_blk = vec![0.0f64; n_aux_eff * col_blk];
+                    let mut ok = true;
+                    let mut c0 = 0usize;
+                    while c0 < width {
+                        let c_len = (width - c0).min(col_blk);
+                        e_blk[..n_aux_cart * c_len]
+                            .par_chunks_mut(c_len)
+                            .enumerate()
+                            .for_each(|(p, dst)| {
+                                dst.copy_from_slice(&e_raw[p * width + c0..p * width + c0 + c_len]);
+                            });
+                        if !d_e.upload_slice(0, &e_blk[..n_aux_cart * c_len]) {
+                            ok = false;
+                            break;
+                        }
+                        match calchem_cuda::linalg::cublas_dgemm_dev(
+                            n_aux_eff,
+                            c_len,
+                            n_aux_cart,
+                            1.0,
+                            &d_m,
+                            0,
+                            false,
+                            &d_e,
+                            0,
+                            false,
+                            0.0,
+                            &d_b,
+                            0,
+                        ) {
+                            Ok(true) => {
+                                gpu_k.fetch_add(1, Ordering::Relaxed);
+                                if !d_b.download_slice(0, &mut b_blk[..n_aux_eff * c_len]) {
+                                    ok = false;
+                                    break;
+                                }
+                                b_packed
+                                    .par_chunks_mut(width)
+                                    .enumerate()
+                                    .for_each(|(q, dst_row)| {
+                                        dst_row[c0..c0 + c_len]
+                                            .copy_from_slice(&b_blk[q * c_len..(q + 1) * c_len]);
+                                    });
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        c0 += c_len;
+                    }
+                    if ok {
+                        did_gpu_metric = true;
+                    } else {
+                        gpu_fb.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    gpu_fb.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if gpu_limit < m_bytes.saturating_add(per_col_bytes.saturating_mul(64)) {
+                gpu_fb.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !did_gpu_metric {
+            calchem_tensor::gemm_nn_into(
+                n_aux_eff,
+                width,
+                n_aux_cart,
+                &m_inv_sqrt,
+                &e_raw,
+                &mut b_packed,
+            );
+        }
+        drop(e_raw);
+
+        // Step 3: Cache unpacked B_{Q, mu nu} in GPU VRAM once if it fits with generous headroom
+        // (<= 65% of GPU memory budget and <= 4.3 GiB), avoiding repeated HtoD every SCF iteration!
+        let mut d_b_full = None;
+        if use_gpu && cuda_avail && n_ao >= 32 {
+            let nn = n_ao.saturating_mul(n_ao);
+            if let Some(total_elems) = n_aux_eff.checked_mul(nn) {
+                let b_bytes = total_elems.saturating_mul(8);
+                let gpu_limit = calchem_cuda::resolve_gpu_memory_limit();
+                let max_res = gpu_limit
+                    .saturating_sub(1024usize << 20)
+                    .min(5600usize << 20);
+                if b_bytes <= max_res && b_bytes > 0 {
+                    if let Some(buf) = calchem_cuda::linalg::GpuBuf::alloc_f64(total_elems) {
+                        let q_blk = 64usize.min(n_aux_eff).max(1);
+                        let mut chunk = vec![0.0f64; q_blk * nn];
+                        let mut ok = true;
+                        let mut q0 = 0usize;
+                        while q0 < n_aux_eff {
+                            let q_len = (n_aux_eff - q0).min(q_blk);
+                            chunk[..q_len * nn]
+                                .par_chunks_mut(nn)
+                                .enumerate()
+                                .for_each(|(q_loc, mat)| {
+                                    mat.fill(0.0);
+                                    let row = &b_packed[(q0 + q_loc) * width..(q0 + q_loc + 1) * width];
+                                    for (c, &(uv, vu)) in packed_pairs.iter().enumerate() {
+                                        let v = row[c];
+                                        mat[uv] = v;
+                                        mat[vu] = v;
+                                    }
+                                });
+                            if !buf.upload_slice(q0 * nn, &chunk[..q_len * nn]) {
+                                ok = false;
+                                break;
+                            }
+                            q0 += q_len;
+                        }
+                        if ok {
+                            d_b_full = Some(buf);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            aux_basis,
+            n_ao,
+            n_aux_eff,
+            width,
+            use_gpu,
+            metric_truncated_modes,
+            packed_pairs,
+            b_packed,
+            d_b_full,
+            gpu_kernel_invocations: gpu_k,
+            gpu_fallback_invocations: gpu_fb,
+        })
+    }
+
+    fn build_e_raw_cpu(
+        primary: &BasisSet,
+        aux_basis: &AuxiliaryBasisSet,
+        aux_diag_bounds: &[f64],
+        sig_ij_list: &[(usize, usize, f64, usize, Vec<PrecomputedPrimPair3C>)],
+        width: usize,
+    ) -> Vec<f64> {
+        let n_aux_cart = aux_basis.n_aux;
+        let mut e_raw = vec![0.0f64; n_aux_cart * width];
+        let mut remainder = e_raw.as_mut_slice();
+        let mut slices = Vec::with_capacity(aux_basis.shells.len());
+        for shell in &aux_basis.shells {
+            let (rows, rest) = remainder.split_at_mut(shell.n_functions() * width);
+            slices.push(rows);
+            remainder = rest;
+        }
+        aux_basis
+            .shells
+            .par_iter()
+            .zip(slices.into_par_iter())
+            .enumerate()
+            .for_each_init(
+                || (Vec::<f64>::new(), Vec::<f64>::new()),
+                |(blk, vrr_cache), (p_idx, (p_shell, shell_rows))| {
+                    let np = p_shell.n_functions();
+                    let p_b = aux_diag_bounds[p_idx];
+                    for &(i_idx, j_idx, q_ij, shell_off, ref pps) in sig_ij_list {
+                        if p_b * q_ij < 1e-12 {
+                            continue;
+                        }
+                        let i_shell = &primary.shells[i_idx];
+                        let j_shell = &primary.shells[j_idx];
+                        let ni = i_shell.n_functions();
+                        let nj = j_shell.n_functions();
+                        shell_3center_block_precomputed(
+                            p_shell, i_shell, j_shell, pps, blk, vrr_cache,
+                        );
+                        for p_fn in 0..np {
+                            let base = p_fn * width + shell_off;
+                            let p_blk = p_fn * ni * nj;
+                            if i_idx == j_idx {
+                                let mut pos = 0;
+                                for mu in 0..ni {
+                                    for nu in 0..=mu {
+                                        shell_rows[base + pos] = blk[p_blk + mu * nj + nu];
+                                        pos += 1;
+                                    }
+                                }
+                            } else {
+                                let len = ni * nj;
+                                shell_rows[base..base + len]
+                                    .copy_from_slice(&blk[p_blk..p_blk + len]);
+                            }
+                        }
+                    }
+                },
+            );
+        e_raw
+    }
+
+    #[inline]
+    fn unpack_b_chunk(&self, q0: usize, q_len: usize, dst: &mut [f64]) {
+        let nn = self.n_ao * self.n_ao;
+        let width = self.width;
+        let pairs = &self.packed_pairs;
+        let b_packed = &self.b_packed;
+        dst[..q_len * nn]
+            .par_chunks_mut(nn)
+            .enumerate()
+            .for_each(|(q_loc, mat)| {
+                mat.fill(0.0);
+                let row = &b_packed[(q0 + q_loc) * width..(q0 + q_loc + 1) * width];
+                for (c, &(uv, vu)) in pairs.iter().enumerate() {
+                    let v = row[c];
+                    mat[uv] = v;
+                    mat[vu] = v;
+                }
+            });
+    }
+
+    /// Evaluates the DF Coulomb matrix `J[P] = sum_Q B^Q * (B^Q · P)` in `O(N^2 N_aux)`.
+    pub fn build_j(&self, p: &Matrix2D) -> Matrix2D {
+        let n = self.n_ao;
+        let mut j_mat = Matrix2D::zeros(n, n);
+        if self.width == 0 || self.n_aux_eff == 0 {
+            return j_mat;
+        }
+        // Fast GPU-resident path: J = B^T * (B * vec(P)) in 2 cuBLAS calls (zero CPU scan!)
+        if let Some(ref d_b_full) = self.d_b_full {
+            let nn = n * n;
+            if let (Some(d_p), Some(d_v), Some(d_j)) = (
+                calchem_cuda::linalg::GpuBuf::upload_f64(&p.data),
+                calchem_cuda::linalg::GpuBuf::alloc_f64(self.n_aux_eff),
+                calchem_cuda::linalg::GpuBuf::alloc_f64(nn),
+            ) {
+                let r1 = calchem_cuda::linalg::cublas_dgemm_dev(
+                    self.n_aux_eff, 1, nn, 1.0, d_b_full, 0, false, &d_p, 0, false, 0.0, &d_v, 0,
+                );
+                let r2 = if matches!(r1, Ok(true)) {
+                    calchem_cuda::linalg::cublas_dgemm_dev(
+                        1, nn, self.n_aux_eff, 1.0, &d_v, 0, false, d_b_full, 0, false, 0.0, &d_j, 0,
+                    )
+                } else {
+                    Ok(false)
+                };
+                if matches!(r2, Ok(true)) && d_j.download_f64(&mut j_mat.data) {
+                    self.gpu_kernel_invocations.fetch_add(2, Ordering::Relaxed);
+                    return j_mat;
+                }
+            }
+        }
+        let width = self.width;
+        let p_packed: Vec<f64> = self
+            .packed_pairs
+            .iter()
+            .map(|&(uv, vu)| {
+                if uv == vu {
+                    p.data[uv]
+                } else {
+                    2.0 * p.data[uv]
+                }
+            })
+            .collect();
+
+        // v_q = sum_c B[q, c] * p_packed[c]
+        let v_q: Vec<f64> = (0..self.n_aux_eff)
+            .into_par_iter()
+            .map(|q| {
+                let row = &self.b_packed[q * width..(q + 1) * width];
+                let mut s = 0.0f64;
+                for c in 0..width {
+                    s += row[c] * p_packed[c];
+                }
+                s
+            })
+            .collect();
+
+        // j_packed[c] = sum_q v_q[q] * B[q, c]
+        let chunk_cols = 4096usize;
+        let mut j_packed = vec![0.0f64; width];
+        j_packed
+            .par_chunks_mut(chunk_cols)
+            .enumerate()
+            .for_each(|(blk_idx, j_chunk)| {
+                let c0 = blk_idx * chunk_cols;
+                let c_len = j_chunk.len();
+                for q in 0..self.n_aux_eff {
+                    let vq = v_q[q];
+                    if vq == 0.0 {
+                        continue;
+                    }
+                    let b_slice = &self.b_packed[q * width + c0..q * width + c0 + c_len];
+                    for c in 0..c_len {
+                        j_chunk[c] += vq * b_slice[c];
+                    }
+                }
+            });
+
+        for (c, &(uv, vu)) in self.packed_pairs.iter().enumerate() {
+            let val = j_packed[c];
+            j_mat.data[uv] = val;
+            j_mat.data[vu] = val;
+        }
+        j_mat
+    }
+
+    /// Accumulates `K += sign * sum_Q (B^Q * F) (B^Q * F)^T` for factor matrix `F` of shape
+    /// `(n_ao, n_f)` (row-major) using VRAM-bounded `Q`-chunked GPU `cuBLAS` (or CPU BLAS-3).
+    fn accum_k_from_factor(
+        &self,
+        f_mat: &[f64],
+        n_f: usize,
+        sign: f64,
+        k_out: &mut [f64],
+    ) {
+        let n = self.n_ao;
+        let nn = n * n;
+        if n_f == 0 || self.n_aux_eff == 0 || self.width == 0 {
+            return;
+        }
+
+        let gpu_avail = self.use_gpu && calchem_cuda::is_cuda_available();
+        if gpu_avail && (n * n).saturating_mul(n_f) >= 32 * 32 * 8 {
+            // Ultra-fast GPU-resident path: zero CPU unpacking and zero PCIe HtoD!
+            if let Some(ref d_b_full) = self.d_b_full {
+                let gpu_limit = calchem_cuda::resolve_gpu_memory_limit();
+                let res_bytes = self.n_aux_eff.saturating_mul(nn).saturating_mul(8);
+                let fixed_bytes = (n * n_f + nn).saturating_mul(8);
+                let per_q_bytes = (2 * n * n_f).saturating_mul(8).max(8);
+                let avail_q = gpu_limit
+                    .saturating_sub(res_bytes.saturating_add(fixed_bytes).saturating_add(128usize << 20))
+                    .min(512usize << 20);
+                let q_blk = (avail_q / per_q_bytes).min(self.n_aux_eff).min(256);
+                if q_blk >= 1 {
+                    if let (Some(d_f), Some(d_x), Some(d_y), Some(d_k)) = (
+                        calchem_cuda::linalg::GpuBuf::upload_f64(f_mat),
+                        calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * n * n_f),
+                        calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * n * n_f),
+                        calchem_cuda::linalg::GpuBuf::alloc_f64(nn),
+                    ) {
+                        if d_k.zero() {
+                            let mut ok = true;
+                            let mut q0 = 0usize;
+                            while q0 < self.n_aux_eff {
+                                let q_len = (self.n_aux_eff - q0).min(q_blk);
+                                let r1 = calchem_cuda::linalg::cublas_dgemm_dev(
+                                    q_len * n, n_f, n, 1.0, d_b_full, q0 * nn, false,
+                                    &d_f, 0, false, 0.0, &d_x, 0,
+                                );
+                                if !matches!(r1, Ok(true))
+                                    || !calchem_cuda::linalg::transpose_qnf_to_nqf_dev(&d_x, &d_y, q_len, n, n_f)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                let r2 = calchem_cuda::linalg::cublas_dgemm_dev(
+                                    n, n, q_len * n_f, sign, &d_y, 0, false,
+                                    &d_y, 0, true, 1.0, &d_k, 0,
+                                );
+                                if !matches!(r2, Ok(true)) {
+                                    ok = false;
+                                    break;
+                                }
+                                self.gpu_kernel_invocations.fetch_add(3, Ordering::Relaxed);
+                                q0 += q_len;
+                            }
+                            if ok {
+                                let mut k_gpu = vec![0.0f64; nn];
+                                if d_k.download_f64(&mut k_gpu) {
+                                    for idx in 0..nn {
+                                        k_out[idx] += k_gpu[idx];
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let gpu_limit = calchem_cuda::resolve_gpu_memory_limit();
+            let fixed_bytes = (n * n_f + nn).saturating_mul(8);
+            let per_q_bytes = (nn + 2 * n * n_f).saturating_mul(8).max(8);
+            let avail_q = gpu_limit
+                .saturating_sub(fixed_bytes.saturating_add(128usize << 20))
+                .min(1024usize << 20);
+            let q_blk = (avail_q / per_q_bytes).min(self.n_aux_eff).min(128);
+            if q_blk >= 1
+                && gpu_limit >= fixed_bytes.saturating_add(per_q_bytes.saturating_mul(q_blk))
+            {
+                if let (Some(d_b), Some(d_f), Some(d_x), Some(d_y), Some(d_k)) = (
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * nn),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(f_mat),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * n * n_f),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * n * n_f),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(nn),
+                ) {
+                    if d_k.zero() {
+                        let mut b_chunk = vec![0.0f64; q_blk * nn];
+                        let mut ok = true;
+                        let mut q0 = 0usize;
+                        while q0 < self.n_aux_eff {
+                            let q_len = (self.n_aux_eff - q0).min(q_blk);
+                            self.unpack_b_chunk(q0, q_len, &mut b_chunk);
+                            if !d_b.upload_slice(0, &b_chunk[..q_len * nn]) {
+                                ok = false;
+                                break;
+                            }
+                            // 1) X[q_len * n, n_f] = B[q_len * n, n] * F[n, n_f]
+                            let r1 = calchem_cuda::linalg::cublas_dgemm_dev(
+                                q_len * n,
+                                n_f,
+                                n,
+                                1.0,
+                                &d_b,
+                                0,
+                                false,
+                                &d_f,
+                                0,
+                                false,
+                                0.0,
+                                &d_x,
+                                0,
+                            );
+                            if !matches!(r1, Ok(true)) {
+                                ok = false;
+                                break;
+                            }
+                            // 2) Transpose X(q_len, n, n_f) -> Y(n, q_len, n_f) in 1 GPU kernel
+                            // 3) K[n, n] += sign * Y[n, q_len * n_f] * Y^T[q_len * n_f, n] in 1 GEMM!
+                            if !calchem_cuda::linalg::transpose_qnf_to_nqf_dev(&d_x, &d_y, q_len, n, n_f) {
+                                ok = false;
+                                break;
+                            }
+                            let r2 = calchem_cuda::linalg::cublas_dgemm_dev(
+                                n,
+                                n,
+                                q_len * n_f,
+                                sign,
+                                &d_y,
+                                0,
+                                false,
+                                &d_y,
+                                0,
+                                true,
+                                1.0,
+                                &d_k,
+                                0,
+                            );
+                            if !matches!(r2, Ok(true)) {
+                                ok = false;
+                                break;
+                            }
+                            self.gpu_kernel_invocations.fetch_add(3, Ordering::Relaxed);
+                            q0 += q_len;
+                        }
+                        if ok {
+                            let mut k_gpu = vec![0.0f64; nn];
+                            if d_k.download_f64(&mut k_gpu) {
+                                for idx in 0..nn {
+                                    k_out[idx] += k_gpu[idx];
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if gpu_limit < fixed_bytes.saturating_add(per_q_bytes) {
+                self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if self.use_gpu && !calchem_cuda::is_cuda_available() {
+            self.gpu_fallback_invocations.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // CPU BLAS-3 Q-chunked fallback
+        let q_blk = 32usize.min(self.n_aux_eff).max(1);
+        let mut b_chunk = vec![0.0f64; q_blk * nn];
+        let mut x_chunk = vec![0.0f64; q_blk * n * n_f];
+        let mut k_q = vec![0.0f64; nn];
+        let mut q0 = 0usize;
+        while q0 < self.n_aux_eff {
+            let q_len = (self.n_aux_eff - q0).min(q_blk);
+            self.unpack_b_chunk(q0, q_len, &mut b_chunk);
+            calchem_tensor::gemm_nn_into(
+                q_len * n,
+                n_f,
+                n,
+                &b_chunk[..q_len * nn],
+                f_mat,
+                &mut x_chunk[..q_len * n * n_f],
+            );
+            for q_loc in 0..q_len {
+                let x_q = &x_chunk[q_loc * n * n_f..(q_loc + 1) * n * n_f];
+                calchem_tensor::gemm_nt_into(n, n, n_f, x_q, x_q, &mut k_q);
+                for idx in 0..nn {
+                    k_out[idx] += sign * k_q[idx];
+                }
+            }
+            q0 += q_len;
+        }
+    }
+
+    /// Evaluates exact DF exchange `K[P]` from an arbitrary symmetric AO density matrix `P`
+    /// by spectral factorization `P = F_+ F_+^T - F_- F_-^T` (`rank <= ~2 * N_occ`),
+    /// achieving `O(N_occ N^2 N_aux)` scaling for RHF, UHF, SAD, and damped densities alike.
+    pub fn build_k_from_density(&self, p: &Matrix2D) -> Matrix2D {
+        let n = self.n_ao;
+        let mut k_out = vec![0.0f64; n * n];
+        if self.width == 0 || self.n_aux_eff == 0 {
+            return Matrix2D { rows: n, cols: n, data: k_out };
+        }
+        if let Ok(eig) = calchem_tensor::eigh_symmetric(p) {
+            let mut pos_modes = Vec::new();
+            let mut neg_modes = Vec::new();
+            for (k, &lam) in eig.eigenvalues.iter().enumerate() {
+                if lam > 1e-12 {
+                    pos_modes.push((k, lam.sqrt()));
+                } else if lam < -1e-12 {
+                    neg_modes.push((k, (-lam).sqrt()));
+                }
+            }
+            if !pos_modes.is_empty() {
+                let n_pos = pos_modes.len();
+                let mut f_pos = vec![0.0f64; n * n_pos];
+                for (c, &(k, s)) in pos_modes.iter().enumerate() {
+                    for mu in 0..n {
+                        f_pos[mu * n_pos + c] = eig.eigenvectors.get(mu, k) * s;
+                    }
+                }
+                self.accum_k_from_factor(&f_pos, n_pos, 1.0, &mut k_out);
+            }
+            if !neg_modes.is_empty() {
+                let n_neg = neg_modes.len();
+                let mut f_neg = vec![0.0f64; n * n_neg];
+                for (c, &(k, s)) in neg_modes.iter().enumerate() {
+                    for mu in 0..n {
+                        f_neg[mu * n_neg + c] = eig.eigenvectors.get(mu, k) * s;
+                    }
+                }
+                self.accum_k_from_factor(&f_neg, n_neg, -1.0, &mut k_out);
+            }
+        } else {
+            // Ultra-rare eigendecomposition failure fallback: direct O(N^3 N_aux) per Q
+            let nn = n * n;
+            let q_blk = 16usize.min(self.n_aux_eff).max(1);
+            let mut b_chunk = vec![0.0f64; q_blk * nn];
+            let mut bp = vec![0.0f64; nn];
+            let mut k_q = vec![0.0f64; nn];
+            let mut q0 = 0usize;
+            while q0 < self.n_aux_eff {
+                let q_len = (self.n_aux_eff - q0).min(q_blk);
+                self.unpack_b_chunk(q0, q_len, &mut b_chunk);
+                for q_loc in 0..q_len {
+                    let b_q = &b_chunk[q_loc * nn..(q_loc + 1) * nn];
+                    calchem_tensor::gemm_nn_into(n, n, n, b_q, &p.data, &mut bp);
+                    calchem_tensor::gemm_nt_into(n, n, n, &bp, b_q, &mut k_q);
+                    for idx in 0..nn {
+                        k_out[idx] += k_q[idx];
+                    }
+                }
+                q0 += q_len;
+            }
+        }
+        // Symmetrize numerically
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let avg = 0.5 * (k_out[i * n + j] + k_out[j * n + i]);
+                k_out[i * n + j] = avg;
+                k_out[j * n + i] = avg;
+            }
+        }
+        Matrix2D { rows: n, cols: n, data: k_out }
+    }
+
+    /// Evaluates `K[occ_scale * C_occ * C_occ^T]` directly from occupied MO coefficients
+    /// `c_occ` (row-major `(n_ao, n_occ)`), avoiding any eigendecomposition.
+    pub fn build_k_from_c_occ(&self, c_occ: &[f64], n_occ: usize, occ_scale: f64) -> Matrix2D {
+        let n = self.n_ao;
+        let mut k_out = vec![0.0f64; n * n];
+        if n_occ == 0 || occ_scale == 0.0 {
+            return Matrix2D { rows: n, cols: n, data: k_out };
+        }
+        self.accum_k_from_factor(c_occ, n_occ, occ_scale, &mut k_out);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let avg = 0.5 * (k_out[i * n + j] + k_out[j * n + i]);
+                k_out[i * n + j] = avg;
+                k_out[j * n + i] = avg;
+            }
+        }
+        Matrix2D { rows: n, cols: n, data: k_out }
+    }
+
+    /// Transforms the already-decomposed 3-center tensor `B_{Q, mu nu}` into MO space
+    /// `B[i_left, a_right, Q]` of shape `(n_left, n_right, n_aux_eff)` (row-major),
+    /// eliminating all 3-center integral recomputation in `RI-MP2` and `RI-CCSD(T)`!
+    pub fn transform_mo_block(
+        &self,
+        c_left: &[f64],  // (n_ao, n_left) row-major
+        n_left: usize,
+        c_right: &[f64], // (n_ao, n_right) row-major
+        n_right: usize,
+        gpu_k: &AtomicUsize,
+        gpu_fb: &AtomicUsize,
+    ) -> Result<Vec<f64>, CalcError> {
+        let n = self.n_ao;
+        let nn = n * n;
+        let n_aux = self.n_aux_eff;
+        let mut out = vec![0.0f64; n_left * n_right * n_aux];
+        if n_left == 0 || n_right == 0 || n_aux == 0 || self.width == 0 {
+            return Ok(out);
+        }
+
+        let gpu_avail = self.use_gpu && calchem_cuda::is_cuda_available();
+        let mut done_gpu = false;
+        if gpu_avail && (n * n_left).saturating_mul(n_right) >= 32 * 32 * 16 {
+            if let Some(ref d_b_full) = self.d_b_full {
+                let gpu_limit = calchem_cuda::resolve_gpu_memory_limit();
+                let res_bytes = n_aux.saturating_mul(nn).saturating_mul(8);
+                let fixed_bytes = (n * n_left + n * n_right).saturating_mul(8);
+                let per_q_bytes = (n * n_left + n_left * n_right).saturating_mul(8).max(8);
+                let avail_q = gpu_limit
+                    .saturating_sub(res_bytes.saturating_add(fixed_bytes).saturating_add(128usize << 20))
+                    .min(512usize << 20);
+                let q_blk = (avail_q / per_q_bytes).min(n_aux).min(128);
+                if q_blk >= 1 {
+                    if let (Some(d_cl), Some(d_cr), Some(d_x), Some(d_y)) = (
+                        calchem_cuda::linalg::GpuBuf::upload_f64(c_left),
+                        calchem_cuda::linalg::GpuBuf::upload_f64(c_right),
+                        calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * n * n_left),
+                        calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * n_left * n_right),
+                    ) {
+                        let mut y_chunk = vec![0.0f64; q_blk * n_left * n_right];
+                        let mut ok = true;
+                        let mut q0 = 0usize;
+                        while q0 < n_aux {
+                            let q_len = (n_aux - q0).min(q_blk);
+                            let r1 = calchem_cuda::linalg::cublas_dgemm_dev(
+                                q_len * n, n_left, n, 1.0, d_b_full, q0 * nn, false,
+                                &d_cl, 0, false, 0.0, &d_x, 0,
+                            );
+                            if !matches!(r1, Ok(true)) {
+                                ok = false;
+                                break;
+                            }
+                            let r2 = calchem_cuda::linalg::cublas_dgemm_strided_batched_dev(
+                                n_left, n_right, n, 1.0, &d_x, 0, n_left, (n * n_left) as i64, true,
+                                &d_cr, 0, n_right, 0, false, 0.0, &d_y, 0, n_right, (n_left * n_right) as i64,
+                                q_len,
+                            );
+                            if !matches!(r2, Ok(true)) || !d_y.download_slice(0, &mut y_chunk[..q_len * n_left * n_right]) {
+                                ok = false;
+                                break;
+                            }
+                            gpu_k.fetch_add(2, Ordering::Relaxed);
+                            for q_loc in 0..q_len {
+                                let q = q0 + q_loc;
+                                let y_q = &y_chunk[q_loc * n_left * n_right..(q_loc + 1) * n_left * n_right];
+                                for ia in 0..n_left * n_right {
+                                    out[ia * n_aux + q] = y_q[ia];
+                                }
+                            }
+                            q0 += q_len;
+                        }
+                        if ok {
+                            done_gpu = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !done_gpu && gpu_avail && (n * n_left).saturating_mul(n_right) >= 32 * 32 * 16 {
+            let gpu_limit = calchem_cuda::resolve_gpu_memory_limit();
+            let fixed_bytes = (n * n_left + n * n_right).saturating_mul(8);
+            let per_q_bytes = (nn + 2 * n * n_left + n_left * n_right).saturating_mul(8).max(8);
+            let avail_q = gpu_limit
+                .saturating_sub(fixed_bytes.saturating_add(128usize << 20))
+                .min(512usize << 20);
+            let q_blk = (avail_q / per_q_bytes).min(n_aux).min(64);
+            if q_blk >= 1
+                && gpu_limit >= fixed_bytes.saturating_add(per_q_bytes.saturating_mul(q_blk))
+            {
+                if let (Some(d_b), Some(d_cl), Some(d_cr), Some(d_x), Some(d_y)) = (
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * nn),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(c_left),
+                    calchem_cuda::linalg::GpuBuf::upload_f64(c_right),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * n * n_left),
+                    calchem_cuda::linalg::GpuBuf::alloc_f64(q_blk * n_left * n_right),
+                ) {
+                    let mut b_chunk = vec![0.0f64; q_blk * nn];
+                    let mut y_chunk = vec![0.0f64; q_blk * n_left * n_right];
+                    let mut ok = true;
+                    let mut q0 = 0usize;
+                    while q0 < n_aux {
+                        let q_len = (n_aux - q0).min(q_blk);
+                        self.unpack_b_chunk(q0, q_len, &mut b_chunk);
+                        if !d_b.upload_slice(0, &b_chunk[..q_len * nn]) {
+                            ok = false;
+                            break;
+                        }
+                        // X[q_len * n, n_left] = B[q_len * n, n] * C_left[n, n_left]
+                        let r1 = calchem_cuda::linalg::cublas_dgemm_dev(
+                            q_len * n,
+                            n_left,
+                            n,
+                            1.0,
+                            &d_b,
+                            0,
+                            false,
+                            &d_cl,
+                            0,
+                            false,
+                            0.0,
+                            &d_x,
+                            0,
+                        );
+                        if !matches!(r1, Ok(true)) {
+                            ok = false;
+                            break;
+                        }
+                        gpu_k.fetch_add(1, Ordering::Relaxed);
+                        // Batched Y_q[n_left, n_right] = X_q^T[n_left, n] * C_right[n, n_right] in 1 cuBLAS call!
+                        let r2 = calchem_cuda::linalg::cublas_dgemm_strided_batched_dev(
+                            n_left,
+                            n_right,
+                            n,
+                            1.0,
+                            &d_x,
+                            0,
+                            n_left,
+                            (n * n_left) as i64,
+                            true,
+                            &d_cr,
+                            0,
+                            n_right,
+                            0,
+                            false,
+                            0.0,
+                            &d_y,
+                            0,
+                            n_right,
+                            (n_left * n_right) as i64,
+                            q_len,
+                        );
+                        if !matches!(r2, Ok(true)) {
+                            ok = false;
+                            break;
+                        }
+                        gpu_k.fetch_add(1, Ordering::Relaxed);
+                        if !d_y.download_slice(0, &mut y_chunk[..q_len * n_left * n_right]) {
+                            ok = false;
+                            break;
+                        }
+                        for q_loc in 0..q_len {
+                            let q = q0 + q_loc;
+                            let y_q = &y_chunk[q_loc * n_left * n_right..(q_loc + 1) * n_left * n_right];
+                            for ia in 0..n_left * n_right {
+                                out[ia * n_aux + q] = y_q[ia];
+                            }
+                        }
+                        q0 += q_len;
+                    }
+                    if ok {
+                        done_gpu = true;
+                    } else {
+                        gpu_fb.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    gpu_fb.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if gpu_limit < fixed_bytes.saturating_add(per_q_bytes) {
+                gpu_fb.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if self.use_gpu && !calchem_cuda::is_cuda_available() {
+            gpu_fb.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if !done_gpu {
+            let q_blk = 32usize.min(n_aux).max(1);
+            let mut b_chunk = vec![0.0f64; q_blk * nn];
+            let mut x_chunk = vec![0.0f64; q_blk * n * n_left];
+            let mut x_t = vec![0.0f64; n_left * n];
+            let mut y_q = vec![0.0f64; n_left * n_right];
+            let mut q0 = 0usize;
+            while q0 < n_aux {
+                let q_len = (n_aux - q0).min(q_blk);
+                self.unpack_b_chunk(q0, q_len, &mut b_chunk);
+                calchem_tensor::gemm_nn_into(
+                    q_len * n,
+                    n_left,
+                    n,
+                    &b_chunk[..q_len * nn],
+                    c_left,
+                    &mut x_chunk[..q_len * n * n_left],
+                );
+                for q_loc in 0..q_len {
+                    let x_q = &x_chunk[q_loc * n * n_left..(q_loc + 1) * n * n_left];
+                    for mu in 0..n {
+                        for i in 0..n_left {
+                            x_t[i * n + mu] = x_q[mu * n_left + i];
+                        }
+                    }
+                    calchem_tensor::gemm_nn_into(n_left, n_right, n, &x_t, c_right, &mut y_q);
+                    let q = q0 + q_loc;
+                    for ia in 0..n_left * n_right {
+                        out[ia * n_aux + q] = y_q[ia];
+                    }
+                }
+                q0 += q_len;
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5520,7 +6654,7 @@ mod tests {
             let comps = p_sh.components();
             for (pp_i, &gp) in p_sh.exponents.iter().enumerate() {
                 let c_base = p_sh.coeffs[pp_i];
-                let mut cp_norm = [0.0f64; 10];
+                let mut cp_norm = [0.0f64; 15];
                 for (pf, &lmn) in comps.iter().enumerate() {
                     cp_norm[pf] = c_base * primitive_norm(gp, lmn);
                 }
@@ -5542,9 +6676,9 @@ mod tests {
             let ni = bs.shells[i].n_functions();
             let nj = bs.shells[j].n_functions();
             for pp in pps {
-                let mut ci_norm = [0.0f64; 6];
+                let mut ci_norm = [0.0f64; 10];
                 ci_norm[..ni].copy_from_slice(&pp.ci_norm[..ni]);
-                let mut cj_norm = [0.0f64; 6];
+                let mut cj_norm = [0.0f64; 10];
                 cj_norm[..nj].copy_from_slice(&pp.cj_norm[..nj]);
                 gpu_pp.push(calchem_cuda::PrimPair3CGpu {
                     q: pp.q,
@@ -5678,7 +6812,7 @@ mod tests {
             let comps = p_sh.components();
             for (pp_i, &gp) in p_sh.exponents.iter().enumerate() {
                 let c_base = p_sh.coeffs[pp_i];
-                let mut cp_norm = [0.0f64; 10];
+                let mut cp_norm = [0.0f64; 15];
                 for (pf, &lmn) in comps.iter().enumerate() {
                     cp_norm[pf] = c_base * primitive_norm(gp, lmn);
                 }
@@ -5700,9 +6834,9 @@ mod tests {
             let ni = bs.shells[i].n_functions();
             let nj = bs.shells[j].n_functions();
             for pp in pps {
-                let mut ci_norm = [0.0f64; 6];
+                let mut ci_norm = [0.0f64; 10];
                 ci_norm[..ni].copy_from_slice(&pp.ci_norm[..ni]);
-                let mut cj_norm = [0.0f64; 6];
+                let mut cj_norm = [0.0f64; 10];
                 cj_norm[..nj].copy_from_slice(&pp.cj_norm[..nj]);
                 gpu_pp.push(calchem_cuda::PrimPair3CGpu {
                     q: pp.q,
@@ -5837,7 +6971,7 @@ mod tests {
                 let comps = p_sh.components();
                 for (pp_i, &gp) in p_sh.exponents.iter().enumerate() {
                     let c_base = p_sh.coeffs[pp_i];
-                    let mut cp_norm = [0.0f64; 10];
+                    let mut cp_norm = [0.0f64; 15];
                     for (pf, &lmn) in comps.iter().enumerate() {
                         cp_norm[pf] = c_base * primitive_norm(gp, lmn);
                     }
@@ -5859,9 +6993,9 @@ mod tests {
                 let ni = bs.shells[i].n_functions();
                 let nj = bs.shells[j].n_functions();
                 for pp in pps {
-                    let mut ci_norm = [0.0f64; 6];
+                    let mut ci_norm = [0.0f64; 10];
                     ci_norm[..ni].copy_from_slice(&pp.ci_norm[..ni]);
-                    let mut cj_norm = [0.0f64; 6];
+                    let mut cj_norm = [0.0f64; 10];
                     cj_norm[..nj].copy_from_slice(&pp.cj_norm[..nj]);
                     gpu_pp.push(calchem_cuda::PrimPair3CGpu {
                         q: pp.q,
@@ -5941,6 +7075,165 @@ mod tests {
         let k = gpu_stream.gpu_kernel_invocations.load(Ordering::Relaxed);
         let fb = gpu_stream.gpu_fallback_invocations.load(Ordering::Relaxed);
         assert!(k > 0 && fb == 0, "Expected GPU streaming telemetry k>0 fb==0, got k={k} fb={fb}");
+    }
+
+    #[test]
+    fn test_gpu_eri3c_primary_f_and_aux_g_matches_cpu() {
+        let _gpu_guard = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !calchem_cuda::is_cuda_available() {
+            return;
+        }
+        let mol = Molecule::new(
+            vec![
+                Atom::from_bohr("C", [0.0, 0.0, 0.0]).unwrap(),
+                Atom::from_bohr("O", [2.15, 0.1, -0.05]).unwrap(),
+                Atom::from_bohr("H", [-1.1, 1.6, 0.2]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        // Case 1: def2-TZVP (primary L=3 f-shell, aux L=3 f-shell) resident & streaming
+        let bs_tz = BasisSet::from_name("def2-tzvp", &mol).unwrap();
+        assert!(bs_tz.shells.iter().any(|s| s.shell_type.angular_momentum() == 3));
+        let cpu_tz = RiJEngine::with_basis(&mol, &bs_tz, false, calchem_model::JFitBasis::Def2UpToF).unwrap();
+        let gpu_tz = RiJEngine::with_basis(&mol, &bs_tz, true, calchem_model::JFitBasis::Def2UpToF).unwrap();
+        let gpu_tz_stream = RiJEngine::with_cache_limit_gpu(&mol, &bs_tz, 1usize << 20, true).unwrap();
+        let n = bs_tz.n_ao;
+        let mut p = Matrix2D::zeros(n, n);
+        for i in 0..n {
+            for j in 0..=i {
+                let v = 0.03 / (1.0 + (i as f64 - j as f64).abs());
+                p.set(i, j, v);
+                p.set(j, i, v);
+            }
+        }
+        let j_cpu = cpu_tz.build_coulomb(&bs_tz, &p);
+        let j_gpu = gpu_tz.build_coulomb(&bs_tz, &p);
+        let max_err_res = j_cpu.data.iter().zip(j_gpu.data.iter())
+            .map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_err_res < 1e-11, "def2-TZVP resident GPU J max_err={max_err_res:.3e}");
+        assert_eq!(gpu_tz.gpu_fallback_invocations.load(Ordering::Relaxed), 0);
+        assert!(gpu_tz.gpu_kernel_invocations.load(Ordering::Relaxed) > 0);
+
+        let cpu_auto = RiJEngine::with_cache_limit_gpu(&mol, &bs_tz, 4usize << 30, false).unwrap();
+        let j_auto_cpu = cpu_auto.build_coulomb(&bs_tz, &p);
+        let j_stream = gpu_tz_stream.build_coulomb(&bs_tz, &p);
+        let max_err_str = j_auto_cpu.data.iter().zip(j_stream.data.iter())
+            .map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_err_str < 5e-7, "def2-TZVP streaming GPU J max_err={max_err_str:.3e}");
+        assert_eq!(gpu_tz_stream.gpu_fallback_invocations.load(Ordering::Relaxed), 0);
+        assert!(gpu_tz_stream.gpu_kernel_invocations.load(Ordering::Relaxed) > 0);
+
+        // Case 2: cc-pVTZ (primary L=3) + cc-pVTZ-rifit (aux L=4 g-shell!) raw 3c ERI exact parity
+        let bs_cc = BasisSet::from_name("cc-pvtz", &mol).unwrap();
+        let aux_ri = AuxiliaryBasisSet::build_def2_rifit_for_primary(&mol, &bs_cc);
+        assert!(aux_ri.shells.iter().any(|s| s.shell_type.angular_momentum() == 4));
+        let cpu_ri = RiJEngine::with_auxiliary_basis(&bs_cc, aux_ri.clone()).unwrap();
+        let n_aux = aux_ri.n_aux;
+        let primary_bounds = shell_pair_bounds(&bs_cc);
+        let n_sh = bs_cc.shells.len();
+        let max_b = cpu_ri.aux_diag_bounds.iter().copied().fold(0.0_f64, f64::max);
+        let mut sig_ij = Vec::new();
+        let mut col_off = 0usize;
+        for (i, a) in bs_cc.shells.iter().enumerate() {
+            for (j, b) in bs_cc.shells[..=i].iter().enumerate() {
+                let q_ij = primary_bounds[i * n_sh + j];
+                if max_b * q_ij < 1e-12 { continue; }
+                let pps = precompute_prim_pairs_3c(a, b);
+                if pps.is_empty() { continue; }
+                let n_cols = if i == j { a.n_functions() * (a.n_functions() + 1) / 2 } else { a.n_functions() * b.n_functions() };
+                sig_ij.push((i, j, q_ij, col_off, pps));
+                col_off += n_cols;
+            }
+        }
+        let width = col_off;
+        let mut cpu_b = vec![0.0f64; n_aux * width];
+        let mut blk = Vec::new();
+        let mut vrr = Vec::new();
+        for (p_idx, p_sh) in aux_ri.shells.iter().enumerate() {
+            let np = p_sh.n_functions();
+            let pb = cpu_ri.aux_diag_bounds[p_idx];
+            for &(i, j, q_ij, off, ref pps) in &sig_ij {
+                if pb * q_ij < 1e-12 { continue; }
+                let (a, b) = (&bs_cc.shells[i], &bs_cc.shells[j]);
+                let (ni, nj) = (a.n_functions(), b.n_functions());
+                shell_3center_block_precomputed(p_sh, a, b, pps, &mut blk, &mut vrr);
+                for pf in 0..np {
+                    let row = (p_sh.ao_offset + pf) * width + off;
+                    let p_blk = pf * ni * nj;
+                    if i == j {
+                        let mut pos = 0;
+                        for mu in 0..ni {
+                            for nu in 0..=mu {
+                                cpu_b[row + pos] = blk[p_blk + mu * nj + nu];
+                                pos += 1;
+                            }
+                        }
+                    } else {
+                        cpu_b[row..row + ni * nj].copy_from_slice(&blk[p_blk..p_blk + ni * nj]);
+                    }
+                }
+            }
+        }
+        let mut gpu_aux_sh = Vec::new();
+        let mut gpu_aux_pr = Vec::new();
+        for (p_idx, p_sh) in aux_ri.shells.iter().enumerate() {
+            let prim_start = gpu_aux_pr.len() as i32;
+            let comps = p_sh.components();
+            for (pp_i, &gp) in p_sh.exponents.iter().enumerate() {
+                let c_base = p_sh.coeffs[pp_i];
+                let mut cp_norm = [0.0f64; 15];
+                for (pf, &lmn) in comps.iter().enumerate() {
+                    cp_norm[pf] = c_base * primitive_norm(gp, lmn);
+                }
+                gpu_aux_pr.push(calchem_cuda::AuxPrimGpu { gamma_p: gp, cp_norm });
+            }
+            gpu_aux_sh.push(calchem_cuda::AuxShellGpu {
+                center: p_sh.center,
+                bound: cpu_ri.aux_diag_bounds[p_idx],
+                lp: p_sh.shell_type.angular_momentum() as i32,
+                ao_offset: p_sh.ao_offset as i32,
+                prim_start,
+                n_prims: p_sh.exponents.len() as i32,
+            });
+        }
+        let mut gpu_sp = Vec::new();
+        let mut gpu_pp = Vec::new();
+        for &(i, j, q_ij, off, ref pps) in &sig_ij {
+            let prim_start = gpu_pp.len() as i32;
+            let ni = bs_cc.shells[i].n_functions();
+            let nj = bs_cc.shells[j].n_functions();
+            for pp in pps {
+                let mut ci_norm = [0.0f64; 10];
+                ci_norm[..ni].copy_from_slice(&pp.ci_norm[..ni]);
+                let mut cj_norm = [0.0f64; 10];
+                cj_norm[..nj].copy_from_slice(&pp.cj_norm[..nj]);
+                gpu_pp.push(calchem_cuda::PrimPair3CGpu {
+                    q: pp.q,
+                    p_center: pp.p_center,
+                    qc: pp.qc,
+                    qd: pp.qd,
+                    two_pi25_kab_over_q: pp.two_pi25_kab_over_q,
+                    ci_norm,
+                    cj_norm,
+                });
+            }
+            gpu_sp.push(calchem_cuda::ShellPair3CGpu {
+                q_ij,
+                li: bs_cc.shells[i].shell_type.angular_momentum() as i32,
+                lj: bs_cc.shells[j].shell_type.angular_momentum() as i32,
+                same_shell: if i == j { 1 } else { 0 },
+                col_offset: off as i32,
+                prim_start,
+                n_prims: pps.len() as i32,
+            });
+        }
+        let gpu_tensor = calchem_cuda::ResidentRijTensor::build_eri3c_gpu(
+            &gpu_aux_sh, &gpu_aux_pr, &gpu_sp, &gpu_pp, n_aux, width,
+        ).expect("GPU 3c ERI builder should succeed for primary F + aux G");
+        let gpu_b = gpu_tensor.as_slice();
+        let max_err_fg = gpu_b.iter().zip(cpu_b.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_err_fg < 1e-11, "cc-pVTZ primary F + aux G GPU 3c ERI max_err={max_err_fg:.3e}");
     }
 
     #[test]
@@ -6083,7 +7376,11 @@ mod tests {
             .flat_map(|(a, b)| (0..3).map(move |q| (a[q] - b[q]).abs()))
             .fold(0.0f64, f64::max);
         assert!(max_g_err < 1e-11, "Primary F-shell RI-J grad mismatch: {max_g_err:.3e}");
-        assert_eq!(kg, 0);
+        if calchem_cuda::is_cuda_available() {
+            assert!(kg >= 1, "Expected GPU kernel execution for primary F-shell RI-J aux solve, got kg={kg}");
+        } else {
+            assert_eq!(kg, 0);
+        }
         assert_eq!(fbg, 1, "Expected exactly 1 fallback (no double count), got {fbg}");
 
         if calchem_cuda::is_cuda_available() {

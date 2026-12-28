@@ -170,14 +170,12 @@ pub fn uhf_with_guess_and_charges_with_engines(
     let s = compute_overlap(basis);
     let h_core = crate::build_hcore(mol, basis, opts, point_charges)?;
     let cosx_engine = crate::build_cosx_stages_if_needed(mol, basis, opts, true)?;
-    let fock_builder = UksFockBuilder::with_jfit_and_cosx_stages(
+    let fock_builder = UksFockBuilder::with_scf_options(
         mol,
         basis,
         use_direct,
-        opts.density_fitting,
-        opts.use_gpu,
+        opts,
         None,
-        opts.jfit_basis,
         cosx_engine,
     )?;
     let e_nuc = basis.nuclear_repulsion_energy(mol)

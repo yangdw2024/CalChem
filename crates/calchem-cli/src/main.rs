@@ -30,6 +30,8 @@ enum Task {
     Epr,
     CrystalEmbed,
     Conformers,
+    Charges,
+    OpvParams,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +62,7 @@ struct CliArgs {
     aux_basis_file: Option<String>,
     grid: String,
     rij: bool,
+    df_scf: bool,
     cosx: bool,
     cosx_grid: calchem_model::CosxGridLevel,
     jfit_basis: calchem_model::JFitBasis,
@@ -144,6 +147,7 @@ struct CliArgs {
     ewin_kcal: f64,
     rmsd_thresh_ang: f64,
     conformers_xyz: Option<String>,
+    opv_out: Option<String>,
 }
 
 fn print_usage() {
@@ -151,7 +155,7 @@ fn print_usage() {
         "CalChem Native Quantum Chemistry Engine\n\
          Usage: calchem [options] <input.gjf|input.xyz>\n\n\
          Task Selection:\n\
-         \t--task <energy|grad|opt|ts|freq|tddft|coupling|polar|vibronic|nmr|epr|crystal-embed|conformers> (default: energy)\n\n\
+         \t--task <energy|grad|opt|ts|freq|tddft|coupling|polar|vibronic|nmr|epr|crystal-embed|conformers|charges|opv-params> (default: energy)\n\n\
          Electronic Structure Options:\n\
          \t--method <rks|uks|rhf|uhf|rmp2|ump2|ccsd|ccsd(t)|uccsd|uccsd(t)|casscf|nevpt2> (default: rks)\n\
          \t--cas-electrons <uint>               Number of active electrons for CASSCF/SC-NEVPT2\n\
@@ -171,6 +175,7 @@ fn print_usage() {
          \t--grid <coarse|medium|fine|ultrafine> (default: fine)\n\
          \t--rij                                Enable RI-J density fitting\n\
          \t--no-rij                             Disable RI-J density fitting\n\
+         \t--df-scf | --rijk                    Enable fused DF-RHF/RI-JK (shared with RI-MP2/CCSD(T))\n\
          \t--cosx                               Enable COSX semi-numerical exchange (RIJCOSX with --rij)\n\\
          \t--rijcosx                            Shorthand for --rij --cosx (RIJCOSX)\n\
          \t--cosx-grid <coarse|medium|tight>    COSX quadrature grid level (default: medium)\n\
@@ -259,6 +264,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut rij = false;
     let mut rij_set = false;
     let mut no_rij_flag = false;
+    let mut df_scf = false;
     let mut cosx = false;
     let mut cosx_set = false;
     let default_scf = ScfOptions::default();
@@ -359,6 +365,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut ewin_kcal = 6.0_f64;
     let mut rmsd_thresh_ang = 0.25_f64;
     let mut conformers_xyz: Option<String> = None;
+    let mut opv_out: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -393,6 +400,8 @@ fn parse_args() -> Result<CliArgs, String> {
                     "epr" | "esr" => Task::Epr,
                     "crystal-embed" | "crystal_embed" | "crystal" | "mol-crystal-qmmm" => Task::CrystalEmbed,
                     "conformers" | "conformer" | "conf" => Task::Conformers,
+                    "charges" | "resp" | "cm5" => Task::Charges,
+                    "opv-params" | "opv_params" | "opv" => Task::OpvParams,
                     _ => return Err(format!("Unsupported task '{v}'")),
                 };
             }
@@ -525,9 +534,15 @@ fn parse_args() -> Result<CliArgs, String> {
                 rij = true;
                 rij_set = true;
             }
+            "--df-scf" | "--rijk" => {
+                if no_rij_flag {
+                    return Err("--no-rij cannot be combined with --df-scf/--rijk".into());
+                }
+                df_scf = true;
+            }
             "--no-rij" => {
-                if rij_set || aux_basis_set {
-                    return Err("--no-rij cannot be combined with --rij or --aux-basis".into());
+                if rij_set || aux_basis_set || df_scf {
+                    return Err("--no-rij cannot be combined with --rij, --df-scf/--rijk, or --aux-basis".into());
                 }
                 rij = false;
                 no_rij_flag = true;
@@ -803,6 +818,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--temp" => { let v = next_val(&mut i, "--temp")?; temp_k = positive_float(&v, "--temp")?; }
             "--spectrum-csv" => spectrum_csv = Some(next_val(&mut i, "--spectrum-csv")?),
             "--raman" => raman = true,
+            "--opv-out" => opv_out = Some(next_val(&mut i, "--opv-out")?),
             s if s.starts_with('-') => return Err(format!("Unknown option flag '{s}'")),
             pos => {
                 if input_path.is_some() {
@@ -814,8 +830,11 @@ fn parse_args() -> Result<CliArgs, String> {
         i += 1;
     }
 
-    if stored_flag && rij {
-        return Err("--stored cannot be combined with --rij or --aux-basis".into());
+    if stored_flag && (rij || df_scf) {
+        return Err("--stored cannot be combined with --rij, --df-scf/--rijk, or --aux-basis".into());
+    }
+    if df_scf && cosx {
+        return Err("--df-scf/--rijk cannot be combined with --cosx/--rijcosx".into());
     }
     if cosx_grid_set && !cosx {
         return Err("--cosx-grid requires --cosx".into());
@@ -900,11 +919,11 @@ fn parse_args() -> Result<CliArgs, String> {
     if task == Task::Coupling && frag_split.is_none() {
         return Err("--task coupling requires --frag-split <N>".into());
     }
-    if task == Task::Coupling && matches!(method, Method::Uhf | Method::Uks) {
-        return Err("--task coupling currently supports closed-shell restricted references (rhf/rks) only".into());
+    if matches!(task, Task::Coupling | Task::OpvParams) && matches!(method, Method::Uhf | Method::Uks) {
+        return Err("--task coupling/opv-params require a closed-shell restricted neutral reference (rhf/rks)".into());
     }
-    if (frag_split.is_some() || counterpoise) && task != Task::Coupling {
-        return Err("--frag-split/--cp require --task coupling".into());
+    if (frag_split.is_some() || counterpoise) && !matches!(task, Task::Coupling | Task::OpvParams) {
+        return Err("--frag-split/--cp require --task coupling or --task opv-params".into());
     }
     if solv_eq && task != Task::TdDft && root.is_none() {
         return Err("--solv-eq is only supported with --task tddft or excited-state --root grad/opt".into());
@@ -1056,7 +1075,7 @@ fn parse_args() -> Result<CliArgs, String> {
         basis_file,
         aux_basis_file,
         grid,
-        rij, cosx, cosx_grid, jfit_basis, spherical, is_r2scan3c, lindep_thresh,
+        rij, df_scf, cosx, cosx_grid, jfit_basis, spherical, is_r2scan3c, lindep_thresh,
         direct,
         gpu,
         charge_override,
@@ -1112,6 +1131,7 @@ fn parse_args() -> Result<CliArgs, String> {
         ewin_kcal,
         rmsd_thresh_ang,
         conformers_xyz,
+        opv_out,
     })
 }
 
@@ -1216,6 +1236,75 @@ fn load_molecule_with_frame(path_str: &str, frame: Option<XyzFrameSpec>) -> Resu
     let raw = std::fs::read_to_string(p).map_err(|e| format!("Failed to read '{path_str}': {e}"))?;
     let content = strip_utf8_bom(&raw);
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+
+    if ext == "json" {
+        let val: serde_json::Value = serde_json::from_str(content)
+            .map_err(|e| format!("Failed to parse JSON input '{path_str}': {e}"))?;
+        let schema = val.get("schema").and_then(|v| v.as_str()).unwrap_or("");
+        if schema != "opv.molecule.v1" {
+            return Err(format!(
+                "Unsupported JSON input schema '{schema}' in '{path_str}' (expected 'opv.molecule.v1')"
+            ));
+        }
+        let mol_obj = val.get("molecule").ok_or_else(|| {
+            format!("opv.molecule.v1 file '{path_str}' is missing required 'molecule' object")
+        })?;
+        let charge = mol_obj.get("charge").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let mult = mol_obj
+            .get("multiplicity")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as usize;
+        let mut parsed_mol = if let Some(arr) = mol_obj.get("atoms").and_then(|v| v.as_array()) {
+            let mut atoms = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let sym = item
+                    .get("symbol")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("opv.molecule.v1 atom #{idx} missing 'symbol'"))?;
+                let xyz = item
+                    .get("xyz_angstrom")
+                    .or_else(|| item.get("xyz"))
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| format!("opv.molecule.v1 atom #{idx} missing 'xyz_angstrom'"))?;
+                if xyz.len() != 3 {
+                    return Err(format!("opv.molecule.v1 atom #{idx} coordinates must have length 3"));
+                }
+                let x = xyz[0].as_f64().ok_or("Invalid x coordinate")?;
+                let y = xyz[1].as_f64().ok_or("Invalid y coordinate")?;
+                let z = xyz[2].as_f64().ok_or("Invalid z coordinate")?;
+                atoms.push(Atom::from_angstrom(sym, [x, y, z]).map_err(|e| e.to_string())?);
+            }
+            Molecule::new(atoms, charge, mult)
+        } else if let Some(xyz_val) = mol_obj.get("geometry_xyz").and_then(|v| v.as_str()) {
+            if xyz_val.contains('\n') {
+                let frames = parse_xyz_frames(xyz_val)?;
+                frames.into_iter().next().ok_or("Empty inline geometry_xyz in opv.molecule.v1")?
+            } else {
+                let rel = Path::new(xyz_val);
+                let resolved = if rel.is_absolute() {
+                    rel.to_path_buf()
+                } else {
+                    p.parent().unwrap_or_else(|| Path::new(".")).join(rel)
+                };
+                let xyz_text = std::fs::read_to_string(&resolved).map_err(|e| {
+                    format!(
+                        "Failed to read geometry_xyz '{}' referenced by '{}': {e}",
+                        resolved.display(),
+                        path_str
+                    )
+                })?;
+                let frames = parse_xyz_frames(strip_utf8_bom(&xyz_text))?;
+                frames.into_iter().next().ok_or("Empty geometry_xyz file in opv.molecule.v1")?
+            }
+        } else {
+            return Err(format!(
+                "opv.molecule.v1 file '{path_str}' requires 'molecule.geometry_xyz' or 'molecule.atoms'"
+            ));
+        };
+        parsed_mol.charge = charge;
+        parsed_mol.multiplicity = mult;
+        return Ok(parsed_mol);
+    }
 
     if ext == "xyz" {
         let frames = parse_xyz_frames(content)?;
@@ -1772,6 +1861,7 @@ fn run() -> Result<(), String> {
         jfit_basis: cli.jfit_basis,
         spherical: cli.spherical,
         use_cosx: cli.cosx,
+        use_df_jk: cli.df_scf,
         cosx_grid: cli.cosx_grid,
         lindep_thresh: cli.lindep_thresh,
         relativistic: cli.relativistic,
@@ -3027,6 +3117,15 @@ fn run() -> Result<(), String> {
                 } else {
                     None
                 };
+                let shared_df_jk = if custom_aux.is_none() {
+                    match &point {
+                        GasPoint::Restricted(_, _, eng) | GasPoint::Unrestricted(_, _, eng) => {
+                            eng.df_jk.clone()
+                        }
+                    }
+                } else {
+                    None
+                };
                 let ccsd_opts = calchem_scf::RiCcsdOptions {
                     frozen_core: !cli.full_core,
                     use_gpu: opts.use_gpu,
@@ -3037,6 +3136,7 @@ fn run() -> Result<(), String> {
                     diis_max_vecs: cli.diis_max_vecs,
                     heartbeat: true,
                     resume_amps,
+                    shared_df_jk,
                 };
                 let ccsd_res = match &point {
                     GasPoint::Restricted(wfn, _, _) => {
@@ -3128,7 +3228,7 @@ fn run() -> Result<(), String> {
             }
             if (is_mp2 || is_dh) && matches!(cli.task, Task::Energy | Task::Gradient) {
                 let mp2_res = match &point {
-                    GasPoint::Restricted(wfn, _, _) => {
+                    GasPoint::Restricted(wfn, _, eng) => {
                         let stride = wfn.mo_row_stride().unwrap_or(wfn.n_ao);
                         let mut c_mat = calchem_tensor::Matrix2D::zeros(wfn.n_ao, wfn.n_mo);
                         for mu in 0..wfn.n_ao {
@@ -3136,7 +3236,7 @@ fn run() -> Result<(), String> {
                                 c_mat.set(mu, i, wfn.mo_coefficients[mu * stride + i]);
                             }
                         }
-                        calchem_scf::ri_rmp2(
+                        calchem_scf::ri_rmp2_with_df_jk(
                             &mol,
                             &basis,
                             &c_mat,
@@ -3144,9 +3244,10 @@ fn run() -> Result<(), String> {
                             wfn.mo_occupations.iter().filter(|&&occ| occ > 0.5).count(),
                             !cli.full_core,
                             opts.use_gpu,
+                            if custom_aux.is_none() { eng.df_jk.as_deref() } else { None },
                         )
                     }
-                    GasPoint::Unrestricted(wfn, _, _) => {
+                    GasPoint::Unrestricted(wfn, _, eng) => {
                         let n_mo = wfn.n_mo();
                         let stride = wfn.mo_coefficients_alpha.len() / wfn.n_ao.max(1);
                         let mut ca = calchem_tensor::Matrix2D::zeros(wfn.n_ao, n_mo);
@@ -3157,7 +3258,7 @@ fn run() -> Result<(), String> {
                                 cb.set(mu, i, wfn.mo_coefficients_beta[mu * stride + i]);
                             }
                         }
-                        calchem_scf::ri_ump2(
+                        calchem_scf::ri_ump2_with_df_jk(
                             &mol,
                             &basis,
                             &ca,
@@ -3168,6 +3269,7 @@ fn run() -> Result<(), String> {
                             wfn.n_beta,
                             !cli.full_core,
                             opts.use_gpu,
+                            if custom_aux.is_none() { eng.df_jk.as_deref() } else { None },
                         )
                     }
                 }
@@ -4484,6 +4586,286 @@ fn run() -> Result<(), String> {
             total_gpu_fallbacks_override = Some(c_res.gpu_fallback_invocations);
             settings = serde_json::to_value(&c_res).map_err(|e| e.to_string())?;
         }
+        Task::Charges => {
+            let start = Instant::now();
+            let point = GasPoint::solve(&mol, &basis, reference, grid_level, &opts)
+                .map_err(|e| e.to_string())?;
+            scf_time = start.elapsed();
+            scf = point.summary();
+            task_converged = scf.converged;
+            let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            final_energy = point.energy() + corr_tot;
+
+            let p_tot = match &point {
+                GasPoint::Restricted(w, _, _) => w.density_alpha.clone(),
+                GasPoint::Unrestricted(w, _, _) => w.total_density(),
+            };
+            let resp_res = calchem_prop::compute_resp_charges(
+                &mol,
+                &basis,
+                &p_tot,
+                &calchem_prop::RespOptions::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            let cm5_res =
+                calchem_prop::compute_hirshfeld_and_cm5(&mol, &basis, &p_tot, grid_level)
+                    .map_err(|e| e.to_string())?;
+
+            if cli.write_fchk.is_some() {
+                fchk_payload = Some((
+                    mol.clone(),
+                    basis.clone(),
+                    match point {
+                        GasPoint::Restricted(w, _, _) => OwnedFchkWfn::Restricted(w),
+                        GasPoint::Unrestricted(w, _, _) => OwnedFchkWfn::Unrestricted(w),
+                    },
+                ));
+            }
+            settings = serde_json::json!({
+                "resp_charges": resp_res.resp_charges,
+                "stage1_resp_charges": resp_res.stage1_charges,
+                "mk_esp_charges": resp_res.mk_esp_charges,
+                "resp_n_grid_points": resp_res.n_grid_points,
+                "esp_rmse_au": resp_res.esp_rmse_au,
+                "esp_rrms": resp_res.esp_rrms,
+                "resp_charge_sum": resp_res.charge_sum,
+                "resp_stage1_iterations": resp_res.stage1_iterations,
+                "resp_stage2_iterations": resp_res.stage2_iterations,
+                "cm5_charges": cm5_res.cm5_charges,
+                "hirshfeld_charges": cm5_res.hirshfeld_charges,
+                "cm5_charge_sum": cm5_res.charge_sum,
+                "integrated_electrons": cm5_res.integrated_electrons,
+            });
+        }
+        Task::OpvParams => {
+            if cli.basis_file.is_some() {
+                return Err("--task opv-params currently requires a built-in --basis name".into());
+            }
+            let start = Instant::now();
+            let mut total_gk = 0usize;
+            let mut total_gfb = 0usize;
+
+            // Monomer for 4-point internal reorganization energies lambda_h / lambda_e:
+            // if --frag-split <N> is given on a dimer, evaluate monomer reorganization on Fragment A.
+            let monomer = if let Some(split) = cli.frag_split {
+                if split == 0 || split >= mol.atoms.len() {
+                    return Err(format!(
+                        "--frag-split {split} must be in 1..{}",
+                        mol.atoms.len()
+                    ));
+                }
+                Molecule::new(mol.atoms[..split].to_vec(), 0, 1)
+            } else {
+                mol.clone()
+            };
+
+            let u_ref = match reference {
+                Reference::Rhf => Reference::Uhf,
+                Reference::Rks(f) => Reference::Uks(f),
+                other => other,
+            };
+            let mut opt_scf_opts = opts.clone();
+            if !cli.conv_energy_set {
+                opt_scf_opts.conv_energy = opt_scf_opts.conv_energy.min(1e-9);
+            }
+            if !cli.conv_density_set {
+                opt_scf_opts.conv_density = opt_scf_opts.conv_density.min(1e-8);
+            }
+            let make_opt_opts = |r: Reference| OptOptions {
+                max_steps: cli.opt_max_cycles,
+                reference: r,
+                grid_level,
+                dispersion: cli.dispersion.clone(),
+                gcp: cli.is_r2scan3c,
+                solvent: resolved_solvent.as_ref().map(|(n, _)| n.clone()),
+                solvent_model: cli.solv_model.clone(),
+                cav_radii: cli.cav_radii.clone(),
+                scf_options: opt_scf_opts.clone(),
+                ..cli.optimizer.clone()
+            };
+
+            // 1. Optimize neutral (Q0), cation (Q+), and anion (Q-) monomer geometries
+            let opt_0 = calchem_opt::optimize_geometry_with_options(&monomer, &cli.basis, &make_opt_opts(reference))
+                .map_err(|e| format!("OPV neutral monomer opt failed: {e}"))?;
+            total_gk += opt_0.gpu_kernel_invocations;
+            total_gfb += opt_0.gpu_fallback_invocations;
+
+            let mut mono_cat_init = opt_0.molecule.clone();
+            mono_cat_init.charge = monomer.charge + 1;
+            mono_cat_init.multiplicity = monomer.multiplicity + 1;
+            let opt_p = calchem_opt::optimize_geometry_with_options(&mono_cat_init, &cli.basis, &make_opt_opts(u_ref))
+                .map_err(|e| format!("OPV cation monomer opt failed: {e}"))?;
+            total_gk += opt_p.gpu_kernel_invocations;
+            total_gfb += opt_p.gpu_fallback_invocations;
+
+            let mut mono_ani_init = opt_0.molecule.clone();
+            mono_ani_init.charge = monomer.charge - 1;
+            mono_ani_init.multiplicity = monomer.multiplicity + 1;
+            let opt_m = calchem_opt::optimize_geometry_with_options(&mono_ani_init, &cli.basis, &make_opt_opts(u_ref))
+                .map_err(|e| format!("OPV anion monomer opt failed: {e}"))?;
+            total_gk += opt_m.gpu_kernel_invocations;
+            total_gfb += opt_m.gpu_fallback_invocations;
+
+            // Helper for cross single-point energy at given (geom, charge, mult, is_open_shell)
+            let mut eval_sp_e = |geom: &Molecule, chg: i32, mult: usize, open_shell: bool| -> Result<f64, String> {
+                let mut m = geom.clone();
+                m.charge = chg;
+                m.multiplicity = mult;
+                let bs = BasisSet::from_name(&cli.basis, &m).map_err(|e| e.to_string())?;
+                let (_, _, corr) = eval_empirical(&m)?;
+                let e_elec = if open_shell {
+                    let w = if is_dft {
+                        calchem_scf::uks(&m, &bs, xc, grid_level, &opt_scf_opts).map_err(|e| e.to_string())?
+                    } else {
+                        calchem_scf::uhf(&m, &bs, &opt_scf_opts).map_err(|e| e.to_string())?
+                    };
+                    if !w.converged {
+                        return Err("OPV cross single-point (open-shell) did not converge".into());
+                    }
+                    total_gk += w.diagnostics.gpu_kernel_invocations;
+                    total_gfb += w.diagnostics.gpu_fallback_invocations;
+                    w.total_energy_hartree
+                } else {
+                    let w = if is_dft {
+                        calchem_scf::rks(&m, &bs, xc, grid_level, &opt_scf_opts).map_err(|e| e.to_string())?
+                    } else {
+                        calchem_scf::rhf(&m, &bs, &opt_scf_opts).map_err(|e| e.to_string())?
+                    };
+                    if !w.converged {
+                        return Err("OPV cross single-point (closed-shell) did not converge".into());
+                    }
+                    total_gk += w.diagnostics.gpu_kernel_invocations;
+                    total_gfb += w.diagnostics.gpu_fallback_invocations;
+                    w.total_energy_hartree
+                };
+                Ok(e_elec + corr)
+            };
+
+            let e0_q0 = opt_0.energy_hartree;
+            let ep_qp = opt_p.energy_hartree;
+            let em_qm = opt_m.energy_hartree;
+            let ep_q0 = eval_sp_e(&opt_0.molecule, monomer.charge + 1, monomer.multiplicity + 1, true)?;
+            let e0_qp = eval_sp_e(&opt_p.molecule, monomer.charge, monomer.multiplicity, false)?;
+            let em_q0 = eval_sp_e(&opt_0.molecule, monomer.charge - 1, monomer.multiplicity + 1, true)?;
+            let e0_qm = eval_sp_e(&opt_m.molecule, monomer.charge, monomer.multiplicity, false)?;
+
+            const HARTREE_TO_EV: f64 = 27.211_386_245_988;
+            let lambda_h_ev = ((ep_q0 - ep_qp) + (e0_qp - e0_q0)) * HARTREE_TO_EV;
+            let lambda_e_ev = ((em_q0 - em_qm) + (e0_qm - e0_q0)) * HARTREE_TO_EV;
+
+            // 2. Optional dimer hole/electron transfer integrals V_h / V_e (meV)
+            let coupling_res = if let Some(split) = cli.frag_split {
+                let c_opts = calchem_prop::CouplingOptions {
+                    frag_split: split,
+                    charge_a: 0,
+                    charge_b: mol.charge,
+                    basis_name: cli.basis.clone(),
+                    xc: is_dft.then_some(xc),
+                    grid_level,
+                    scf_options: opts.clone(),
+                    counterpoise: cli.counterpoise,
+                };
+                let c_res = calchem_prop::compute_dimer_electronic_coupling(&mol, &c_opts)
+                    .map_err(|e| format!("OPV dimer electronic coupling failed: {e}"))?;
+                total_gk += c_res.gpu_kernel_invocations;
+                total_gfb += c_res.gpu_fallback_invocations;
+                Some(c_res)
+            } else {
+                None
+            };
+
+            // 3. Atomic RESP & CM5 charges on the input neutral geometry
+            let point_in = GasPoint::solve(&mol, &basis, reference, grid_level, &opts)
+                .map_err(|e| e.to_string())?;
+            let scf_in = point_in.summary();
+            total_gk += scf_in.diagnostics.gpu_kernel_invocations;
+            total_gfb += scf_in.diagnostics.gpu_fallback_invocations;
+            let p_tot = match &point_in {
+                GasPoint::Restricted(w, _, _) => w.density_alpha.clone(),
+                GasPoint::Unrestricted(w, _, _) => w.total_density(),
+            };
+            let resp_res = calchem_prop::compute_resp_charges(
+                &mol,
+                &basis,
+                &p_tot,
+                &calchem_prop::RespOptions::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            let cm5_res =
+                calchem_prop::compute_hirshfeld_and_cm5(&mol, &basis, &p_tot, grid_level)
+                    .map_err(|e| e.to_string())?;
+
+            scf_time = start.elapsed();
+            scf = scf_in;
+            task_converged = opt_0.converged && opt_p.converged && opt_m.converged && scf.converged;
+            let (d_val, g_val, corr_tot) = eval_empirical(&mol)?;
+            e_disp = d_val;
+            e_gcp = g_val;
+            final_energy = point_in.energy() + corr_tot;
+            total_gpu_kernels_override = Some(total_gk);
+            total_gpu_fallbacks_override = Some(total_gfb);
+
+            let v_hole_mev = coupling_res.as_ref().map(|c| c.hole_coupling.abs_v_da_mev);
+            let v_electron_mev = coupling_res.as_ref().map(|c| c.electron_coupling.abs_v_da_mev);
+            let method_str = if is_dft {
+                format!("RKS/{}", functional.to_ascii_uppercase())
+            } else {
+                "RHF".to_string()
+            };
+
+            let opv_doc = serde_json::json!({
+                "schema": "opv.qc_couplings.v1",
+                "geometry_sha256": checkpoint::geometry_sha256(&mol),
+                "method": method_str,
+                "basis": cli.basis,
+                "n_atoms": mol.atoms.len(),
+                "frag_split": cli.frag_split,
+                "lambda_h": lambda_h_ev,
+                "lambda_e": lambda_e_ev,
+                "lambda_h_ev": lambda_h_ev,
+                "lambda_e_ev": lambda_e_ev,
+                "v_hole_mev": v_hole_mev,
+                "v_electron_mev": v_electron_mev,
+                "resp_charges": resp_res.resp_charges,
+                "cm5_charges": cm5_res.cm5_charges,
+                "hirshfeld_charges": cm5_res.hirshfeld_charges,
+                "resp_charge_sum": resp_res.charge_sum,
+                "cm5_charge_sum": cm5_res.charge_sum,
+                "esp_rmse_au": resp_res.esp_rmse_au,
+                "esp_rrms": resp_res.esp_rrms,
+                "four_point_energies_hartree": {
+                    "e0_q0": e0_q0,
+                    "ep_qp": ep_qp,
+                    "em_qm": em_qm,
+                    "ep_q0": ep_q0,
+                    "e0_qp": e0_qp,
+                    "em_q0": em_q0,
+                    "e0_qm": e0_qm,
+                },
+                "dimer_coupling": coupling_res,
+                "gpu_kernel_invocations": total_gk,
+                "gpu_fallback_invocations": total_gfb,
+            });
+
+            if let Some(ref opv_path) = cli.opv_out {
+                let payload = serde_json::to_string_pretty(&opv_doc).map_err(|e| e.to_string())?;
+                std::fs::write(opv_path, payload)
+                    .map_err(|e| format!("Failed to write opv.qc_couplings.v1 JSON '{opv_path}': {e}"))?;
+            }
+            if cli.write_fchk.is_some() {
+                fchk_payload = Some((
+                    mol.clone(),
+                    basis.clone(),
+                    match point_in {
+                        GasPoint::Restricted(w, _, _) => OwnedFchkWfn::Restricted(w),
+                        GasPoint::Unrestricted(w, _, _) => OwnedFchkWfn::Unrestricted(w),
+                    },
+                ));
+            }
+            settings = opv_doc;
+        }
 
     }
     let t_post = t_post0.elapsed();
@@ -4513,6 +4895,8 @@ fn run() -> Result<(), String> {
             Task::Epr => "EPR",
             Task::CrystalEmbed => "CrystalEmbed",
             Task::Conformers => "Conformers",
+            Task::Charges => "Charges",
+            Task::OpvParams => "OpvParams",
         };
         let spin_prefix = match cli.method {
             Method::Rhf | Method::Rks | Method::Rmp2 | Method::Rccsd | Method::RccsdT => "R",
@@ -4684,6 +5068,7 @@ fn run_crystal_embed_cli(cli: &CliArgs) -> Result<(), String> {
         jfit_basis: cli.jfit_basis,
         spherical: cli.spherical,
         use_cosx: cli.cosx,
+        use_df_jk: cli.df_scf,
         cosx_grid: cli.cosx_grid,
         lindep_thresh: cli.lindep_thresh,
         relativistic: cli.relativistic,

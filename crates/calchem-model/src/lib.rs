@@ -357,6 +357,9 @@ pub struct ScfOptions {
     /// Opt-in semi-numerical Chain-of-Spheres Exchange (COSX); combines with `--rij` for RIJCOSX.
     #[serde(default)]
     pub use_cosx: bool,
+    /// Opt-in fused Density-Fitted Coulomb + Exact Exchange (`DF-RHF` / `RI-JK`, `--df-scf` / `--rijk`).
+    #[serde(default)]
+    pub use_df_jk: bool,
     /// Quadrature grid density for COSX exchange evaluation.
     #[serde(default)]
     pub cosx_grid: CosxGridLevel,
@@ -386,6 +389,7 @@ impl Default for ScfOptions {
             jfit_basis: JFitBasis::Auto,
             spherical: false,
             use_cosx: false,
+            use_df_jk: false,
             cosx_grid: CosxGridLevel::Medium,
             lindep_thresh: default_lindep_thresh(),
             relativistic: RelativisticMode::None,

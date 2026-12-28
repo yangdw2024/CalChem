@@ -745,6 +745,53 @@ fn build_sad_total_density(
     Ok(p)
 }
 
+/// Returns each atom's spherically averaged neutral-atom UHF density matrix block
+/// `(ao_indices, block_row_major)` in that atom's exact molecular basis subset (with ECPs).
+/// Used by Hirshfeld and Truhlar CM5 population analysis.
+pub fn sad_atomic_density_blocks(
+    mol: &Molecule,
+    basis: &BasisSet,
+) -> Vec<(Vec<usize>, Vec<f64>)> {
+    let mut blocks = Vec::with_capacity(mol.atoms.len());
+    for (atom_idx, atom) in mol.atoms.iter().enumerate() {
+        let atom_shells: Vec<&Shell> = basis
+            .shells
+            .iter()
+            .filter(|sh| sh.atom_index == atom_idx)
+            .collect();
+        let n_core = basis.core_electrons.get(atom_idx).copied().unwrap_or(0);
+        let atom_ecp = basis
+            .ecp_potentials
+            .iter()
+            .find(|e| e.atom_index == atom_idx);
+
+        let mut ao_indices = Vec::new();
+        for sh in &atom_shells {
+            for k in 0..sh.n_functions() {
+                ao_indices.push(sh.ao_offset + k);
+            }
+        }
+        let m_ao = ao_indices.len();
+        if m_ao == 0 {
+            blocks.push((ao_indices, Vec::new()));
+            continue;
+        }
+        if let Some(block) = get_or_solve_atomic_sad_block(atom, &atom_shells, atom_ecp, n_core) {
+            blocks.push((ao_indices, block.as_ref().clone()));
+        } else {
+            // Fallback diagonal atomic density matching fill_diagonal_sad_fallback
+            let mut p_full = Matrix2D::zeros(basis.n_ao, basis.n_ao);
+            fill_diagonal_sad_fallback(&mut p_full, atom.z, n_core, &atom_shells);
+            let mut block = vec![0.0f64; m_ao * m_ao];
+            for (r, &mu) in ao_indices.iter().enumerate() {
+                block[r * m_ao + r] = p_full.get(mu, mu);
+            }
+            blocks.push((ao_indices, block));
+        }
+    }
+    blocks
+}
+
 /// Generates the Superposition of Atomic Densities (SAD) initial density matrix $P^{(0)}$.
 ///
 /// Features:

@@ -118,7 +118,7 @@ fn test_gpu_rij_streamer_pass1_v_nonzero_shell_start_uploads_p_safely() {
             n_prims: 1,
         },
     ];
-    let mut cp0 = [0.0; 10];
+    let mut cp0 = [0.0; 15];
     cp0[0] = 1.0;
     let aux_prims = [
         AuxPrimGpu { gamma_p: 1.0, cp_norm: cp0 },
@@ -133,7 +133,7 @@ fn test_gpu_rij_streamer_pass1_v_nonzero_shell_start_uploads_p_safely() {
         prim_start: 0,
         n_prims: 1,
     }];
-    let mut ci = [0.0; 6];
+    let mut ci = [0.0; 10];
     ci[0] = 1.0;
     let prim_pairs = [PrimPair3CGpu {
         q: 1.0,
@@ -210,7 +210,8 @@ fn test_gpu_rij_streamer_pass1_v_lp3_matches_cpu_reference() {
 
     let r_p = [0.2, 0.7, -0.6];
     let p_exp = 0.85;
-    let cp_f = [0.4, -0.3, 0.2, 0.5, -0.6, 0.7, 0.1, -0.2, 0.35, 0.8];
+    let mut cp_f = [0.0; 15];
+    cp_f[..10].copy_from_slice(&[0.4, -0.3, 0.2, 0.5, -0.6, 0.7, 0.1, -0.2, 0.35, 0.8]);
     let aux_shells = [
         AuxShellGpu {
             center: [0.0, 0.0, 0.0],
@@ -229,7 +230,7 @@ fn test_gpu_rij_streamer_pass1_v_lp3_matches_cpu_reference() {
             n_prims: 1,
         },
     ];
-    let mut cp0 = [0.0; 10];
+    let mut cp0 = [0.0; 15];
     cp0[0] = 1.0;
     let aux_prims = [
         AuxPrimGpu { gamma_p: 1.0, cp_norm: cp0 },
@@ -247,9 +248,9 @@ fn test_gpu_rij_streamer_pass1_v_lp3_matches_cpu_reference() {
     let p_center = [0.3, -0.4, 0.5];
     let q_exp = 1.2;
     let two_pi25_kab_over_q = 29.155697212708104;
-    let mut ci = [0.0; 6];
+    let mut ci = [0.0; 10];
     ci[0] = 0.9;
-    let mut cj = [0.0; 6];
+    let mut cj = [0.0; 10];
     cj[0] = 1.1;
     let prim_pairs = [PrimPair3CGpu {
         q: q_exp,
@@ -403,7 +404,7 @@ fn test_gpu_rij_streamer_pass1_v_after_pass1_begin_updates_density() {
         prim_start: 0,
         n_prims: 1,
     }];
-    let mut cp0 = [0.0; 10];
+    let mut cp0 = [0.0; 15];
     cp0[0] = 1.0;
     let aux_prims = [AuxPrimGpu { gamma_p: 0.5, cp_norm: cp0 }];
     let shell_pairs = [ShellPair3CGpu {
@@ -415,7 +416,7 @@ fn test_gpu_rij_streamer_pass1_v_after_pass1_begin_updates_density() {
         prim_start: 0,
         n_prims: 1,
     }];
-    let mut ci = [0.0; 6];
+    let mut ci = [0.0; 10];
     ci[0] = 1.0;
     let prim_pairs = [PrimPair3CGpu {
         q: 1.0,
@@ -462,7 +463,7 @@ fn test_gpu_rij_streamer_pass2_lp3_and_dd_parity() {
         return;
     }
 
-    let mut cp_f = [0.0; 10];
+    let mut cp_f = [0.0; 15];
     cp_f[0] = 0.5;
     cp_f[4] = -0.35;
     cp_f[9] = 0.7;
@@ -484,8 +485,10 @@ fn test_gpu_rij_streamer_pass2_lp3_and_dd_parity() {
         prim_start: 0,
         n_prims: 1,
     }];
-    let ci = [0.4, 0.7, -0.3, 0.5, 0.2, 0.6];
-    let cj = [0.3, -0.5, 0.4, 0.25, -0.45, 0.55];
+    let mut ci = [0.0; 10];
+    ci[..6].copy_from_slice(&[0.4, 0.7, -0.3, 0.5, 0.2, 0.6]);
+    let mut cj = [0.0; 10];
+    cj[..6].copy_from_slice(&[0.3, -0.5, 0.4, 0.25, -0.45, 0.55]);
     let prim_pairs = [PrimPair3CGpu {
         q: 1.4,
         p_center: [0.1, 0.2, -0.1],
@@ -705,7 +708,7 @@ fn test_gpu_rij_streamer_rejects_mismatched_ao_start() {
         AuxShellGpu { center: [0.0; 3], bound: 1.0, lp: 0, ao_offset: 0, prim_start: 0, n_prims: 1 },
         AuxShellGpu { center: [0.0, 0.0, 1.5], bound: 1.0, lp: 0, ao_offset: 1, prim_start: 1, n_prims: 1 },
     ];
-    let mut cp0 = [0.0; 10];
+    let mut cp0 = [0.0; 15];
     cp0[0] = 1.0;
     let aux_prims = [
         AuxPrimGpu { gamma_p: 1.0, cp_norm: cp0 },
@@ -714,7 +717,7 @@ fn test_gpu_rij_streamer_rejects_mismatched_ao_start() {
     let shell_pairs = [ShellPair3CGpu {
         q_ij: 1.0, li: 0, lj: 0, same_shell: 1, col_offset: 0, prim_start: 0, n_prims: 1,
     }];
-    let mut ci = [0.0; 6];
+    let mut ci = [0.0; 10];
     ci[0] = 1.0;
     let prim_pairs = [PrimPair3CGpu {
         q: 1.0, p_center: [0.0; 3], qc: [0.0; 3], qd: [0.0; 3],

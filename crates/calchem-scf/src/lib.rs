@@ -22,8 +22,11 @@ pub use fci::{compute_rdm1, compute_rdm12, compute_rdm3, natural_orbitals, valid
 pub use fock_builder::{
     CosxStageEngines, RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder,
 };
-pub use guess::{sad_guess, sad_guess_uhf, InitialGuess};
-pub use mp2::{default_frozen_core_orbitals, ri_rmp2, ri_ump2, RiMp2Result};
+pub use guess::{sad_atomic_density_blocks, sad_guess, sad_guess_uhf, InitialGuess};
+pub use mp2::{
+    default_frozen_core_orbitals, ri_rmp2, ri_rmp2_with_df_jk, ri_ump2, ri_ump2_with_df_jk,
+    RiMp2Result,
+};
 pub use nevpt2::{run_sc_nevpt2, Nevpt2Result, Nevpt2StateResult, Nevpt2Subspaces};
 pub use rhf::{rhf, rhf_with_guess, rhf_with_guess_and_charges_with_engines, rhf_with_guess_with_engines};
 pub use rks::{
@@ -89,6 +92,7 @@ pub fn should_use_direct(
                 .and_then(|v| v.parse::<u128>().ok()).unwrap_or(4 << 30);
             opts.density_fitting
                 || opts.use_cosx
+                || opts.use_df_jk
                 || (opts.use_gpu && calchem_int::is_cuda_available())
                 || stored_eri_estimate(basis).max((basis.n_ao as u128).pow(4) * 8) > budget
         }
@@ -629,6 +633,7 @@ pub struct ScfReusableEngines {
     pub cosx: Option<std::sync::Arc<calchem_int::CosxEngine>>,
     pub cosx_coarse: Option<std::sync::Arc<calchem_int::CosxEngine>>,
     pub rij: Option<std::sync::Arc<calchem_int::RiJEngine>>,
+    pub df_jk: Option<std::sync::Arc<calchem_int::DfJkEngine>>,
 }
 
 #[cfg(test)]

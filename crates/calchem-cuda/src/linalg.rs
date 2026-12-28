@@ -26,6 +26,13 @@ mod gpu {
         fn calchem_cuda_mem_zero(dev_ptr: u64, bytes: usize) -> i32;
         fn calchem_cuda_memcpy_htod(dst: u64, src: *const c_void, bytes: usize) -> i32;
         fn calchem_cuda_memcpy_dtoh(dst: *mut c_void, src: u64, bytes: usize) -> i32;
+        fn calchem_cuda_transpose_qnf_to_nqf(
+            d_in: u64,
+            d_out: u64,
+            q_len: i32,
+            n: i32,
+            nf: i32,
+        ) -> i32;
     }
 
     type FnCublasCreate = unsafe extern "C" fn(*mut *mut c_void) -> i32;
@@ -1286,6 +1293,37 @@ mod gpu {
         });
         Ok(res)
     }
+
+    /// Transposes a GPU-resident `f64` tensor from `(q_len, n, nf)` to `(n, q_len, nf)` row-major.
+    pub fn transpose_qnf_to_nqf_dev(
+        src: &GpuBuf,
+        dst: &GpuBuf,
+        q_len: usize,
+        n: usize,
+        nf: usize,
+    ) -> bool {
+        let Some(need) = q_len.checked_mul(n).and_then(|v| v.checked_mul(nf)) else {
+            return false;
+        };
+        if need == 0
+            || src.len() < need
+            || dst.len() < need
+            || q_len > i32::MAX as usize
+            || n > i32::MAX as usize
+            || nf > i32::MAX as usize
+        {
+            return false;
+        }
+        unsafe {
+            calchem_cuda_transpose_qnf_to_nqf(
+                src.as_dev_ptr(),
+                dst.as_dev_ptr(),
+                q_len as i32,
+                n as i32,
+                nf as i32,
+            ) == 0
+        }
+    }
 }
 
 #[cfg(no_cuda)]
@@ -1399,12 +1437,23 @@ mod gpu {
     ) -> Result<Option<(Vec<f64>, Vec<f64>)>, CalcError> {
         Ok(None)
     }
+
+    pub fn transpose_qnf_to_nqf_dev(
+        _src: &GpuBuf,
+        _dst: &GpuBuf,
+        _q_len: usize,
+        _n: usize,
+        _nf: usize,
+    ) -> bool {
+        false
+    }
 }
 
 pub use gpu::{
     cublas_dgemm_dev, cublas_dgemm_row_major, cublas_dgemm_strided_batched_dev,
     cublas_sgemm_dev, cublas_sgemm_row_major, cublas_sgemm_strided_batched_dev,
-    cusolver_dsyevd, cusolver_dsygvd, is_gpu_linalg_available, GpuBuf, GpuBufF32,
+    cusolver_dsyevd, cusolver_dsygvd, is_gpu_linalg_available, transpose_qnf_to_nqf_dev,
+    GpuBuf, GpuBufF32,
 };
 
 #[cfg(test)]

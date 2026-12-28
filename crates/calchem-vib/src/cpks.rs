@@ -831,6 +831,7 @@ pub(crate) fn solve_closed_shell_cpks(input: CpksInput<'_>) -> Result<CpksResult
                     .or_else(|| input.engines.cosx.clone()),
                 cosx_coarse: None,
                 rij: input.engines.rij.clone(),
+                df_jk: None,
             };
             let mut op_coarse = HessResponseOp::build(
                 mol,

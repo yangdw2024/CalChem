@@ -176,14 +176,12 @@ pub fn uks_with_grid_and_guess_and_charges_with_engines(
     let h_core = crate::build_hcore(mol, basis, opts, point_charges)?;
     let need_exx = xc.exact_exchange_fraction().abs() >= 1e-15 || xc.range_separated_params().is_some();
     let cosx_engine = crate::build_cosx_stages_if_needed(mol, basis, opts, need_exx)?;
-    let fock_builder = UksFockBuilder::with_jfit_and_cosx_stages(
+    let fock_builder = UksFockBuilder::with_scf_options(
         mol,
         basis,
         use_direct,
-        opts.density_fitting,
-        opts.use_gpu,
+        opts,
         xc.range_separated_params(),
-        opts.jfit_basis,
         cosx_engine,
     )?;
     let vxc_engine = UksVxcEngine::new_with_gpu(basis, grid, opts.use_gpu);

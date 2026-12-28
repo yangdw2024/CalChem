@@ -20,10 +20,11 @@ pub use boys::{boys, boys_batch, boys_batch_16, erf_approx};
 pub use calchem_cuda::is_cuda_available;
 pub use cosx::{eval_3c1e_shell_pair, eval_md_r0, hermite_tuv_idx, n_hermite_terms, CosxEngine, CosxGridPoint};
 pub use density_fitting::{
-    compute_2center_coulomb_metric, contract_2c_metric_gradient_matrix, contract_3c_gradient_dense,
-    eri_2center_primitive, eri_3center_primitive, invert_coulomb_metric,
-    project_aux_metric_to_spherical, shell_2center_block, shell_3center_block,
-    shell_3center_block_into, AuxiliaryBasisSet, AuxiliaryShell, RiJEngine,
+    build_spherical_metric_inv_sqrt, compute_2center_coulomb_metric,
+    contract_2c_metric_gradient_matrix, contract_3c_gradient_dense, eri_2center_primitive,
+    eri_3center_primitive, invert_coulomb_metric, project_aux_metric_to_spherical,
+    shell_2center_block, shell_3center_block, shell_3center_block_into, AuxiliaryBasisSet,
+    AuxiliaryShell, DfJkEngine, RiJEngine,
 };
 pub use direct_fock::{
     compute_shell_pair_l1_density, compute_shell_pair_max_density, contract_quartet_k,
@@ -40,12 +41,14 @@ pub use eri::{
 };
 pub use giao::{
     compute_angular_momentum_ao, compute_dipole_ao, compute_giao_2e_jk_ao,
-    compute_giao_diamagnetic_ao, compute_giao_hcore_ao, compute_giao_overlap_ao,
-    compute_giao_pso_ao, compute_giao_pso_phase_ao, compute_k_antisym_ao, compute_nabla_ao,
+    compute_giao_2e_jk_ao_with_gpu, compute_giao_diamagnetic_ao, compute_giao_hcore_ao,
+    compute_giao_overlap_ao, compute_giao_pso_ao, compute_giao_pso_phase_ao, compute_k_antisym_ao,
+    compute_nabla_ao,
 };
 pub use one_electron::{
     compute_cross_overlap, compute_kinetic, compute_nuclear, compute_overlap,
-    compute_point_charge_potential, compute_somf_spin_orbit_ao, compute_spin_orbit_1e_with_charges,
+    compute_point_charge_potential, compute_somf_spin_orbit_ao,
+    compute_somf_spin_orbit_ao_with_gpu, compute_spin_orbit_1e_with_charges,
     nuclear_point_charge_energy, shell_kinetic_block, shell_nuclear_block,
     shell_nuclear_block_with_charges, shell_overlap_block, shell_point_charge_block,
     validate_point_charges, ALPHA_FS_SQ_HALF,
