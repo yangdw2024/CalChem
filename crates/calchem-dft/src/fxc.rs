@@ -364,10 +364,13 @@ impl<'a> FxcBatchWorkspace<'a> {
             );
         }
         #[cfg(not(target_arch = "x86_64"))]
-        eval_fxc_z_batch_core(
-            b_c, m, g_len, mg, is_gga, is_mgga, triplet, phi, dphi_x, dphi_y, dphi_z, pts,
-            &t_all[..b_mg], theta_all, &mut z_all[..b_mg], qtau_all, eta, gx, gy, gz, half_wdv, wu_x, wu_y, wu_z,
-        );
+        {
+            let _ = use_avx512;
+            eval_fxc_z_batch_core(
+                b_c, m, g_len, mg, is_gga, is_mgga, triplet, phi, dphi_x, dphi_y, dphi_z, pts,
+                &t_all[..b_mg], theta_all, &mut z_all[..b_mg], qtau_all, eta, gx, gy, gz, half_wdv, wu_x, wu_y, wu_z,
+            );
+        }
         gemm_nt_into(b_c * m, m, g_len, &z_all[..b_mg], phi, &mut v_sub_all[..b_mm]);
         if is_mgga {
             accum_mgga_tau_gemm_nt(

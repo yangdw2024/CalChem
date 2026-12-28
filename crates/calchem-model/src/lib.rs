@@ -587,6 +587,80 @@ impl Molecule {
     }
 }
 
+/// External classical point charge for electrostatic-embedding QM/MM calculations.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PointCharge {
+    pub position_bohr: [f64; 3],
+    pub charge: f64,
+}
+
+impl PointCharge {
+    pub fn from_bohr(pos_bohr: [f64; 3], charge: f64) -> Result<Self, CalcError> {
+        if !pos_bohr.iter().all(|v| v.is_finite()) || !charge.is_finite() {
+            return Err(CalcError::InvalidMolecule(
+                "Point charge position and charge must be finite".into(),
+            ));
+        }
+        Ok(Self {
+            position_bohr: pos_bohr,
+            charge,
+        })
+    }
+
+    pub fn from_angstrom(pos_ang: [f64; 3], charge: f64) -> Result<Self, CalcError> {
+        if !pos_ang.iter().all(|v| v.is_finite()) || !charge.is_finite() {
+            return Err(CalcError::InvalidMolecule(
+                "Point charge position and charge must be finite".into(),
+            ));
+        }
+        Ok(Self {
+            position_bohr: [
+                pos_ang[0] * ANGSTROM_TO_BOHR,
+                pos_ang[1] * ANGSTROM_TO_BOHR,
+                pos_ang[2] * ANGSTROM_TO_BOHR,
+            ],
+            charge,
+        })
+    }
+}
+
+/// Scalars and convergence diagnostics for a single converged geometry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScfSummary {
+    pub converged: bool,
+    pub iterations: usize,
+    pub total_energy_hartree: f64,
+    pub electronic_energy_hartree: f64,
+    pub nuclear_repulsion_hartree: f64,
+    pub homo_hartree: Option<f64>,
+    pub lumo_hartree: Option<f64>,
+    pub diagnostics: ScfDiagnostics,
+}
+
+impl From<&ScfWavefunction> for ScfSummary {
+    fn from(w: &ScfWavefunction) -> Self {
+        let occupied = w.mo_occupations.iter().take_while(|&&v| v > 0.0).count();
+        Self {
+            converged: w.converged, iterations: w.iterations,
+            total_energy_hartree: w.total_energy_hartree, electronic_energy_hartree: w.electronic_energy_hartree,
+            nuclear_repulsion_hartree: w.nuclear_repulsion_hartree,
+            homo_hartree: occupied.checked_sub(1).and_then(|i| w.mo_energies.get(i)).copied(),
+            lumo_hartree: w.mo_energies.get(occupied).copied(), diagnostics: w.diagnostics.clone(),
+        }
+    }
+}
+
+impl From<&UhfWavefunction> for ScfSummary {
+    fn from(w: &UhfWavefunction) -> Self {
+        Self {
+            converged: w.converged, iterations: w.iterations,
+            total_energy_hartree: w.total_energy_hartree, electronic_energy_hartree: w.electronic_energy_hartree,
+            nuclear_repulsion_hartree: w.nuclear_repulsion_hartree,
+            homo_hartree: w.homo_energy(), lumo_hartree: w.lumo_energy(), diagnostics: w.diagnostics.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,79 +751,5 @@ mod tests {
             1,
         );
         assert_eq!(h2o.validate_rhf().unwrap(), (5, 5));
-    }
-}
-
-/// External classical point charge for electrostatic-embedding QM/MM calculations.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct PointCharge {
-    pub position_bohr: [f64; 3],
-    pub charge: f64,
-}
-
-impl PointCharge {
-    pub fn from_bohr(pos_bohr: [f64; 3], charge: f64) -> Result<Self, CalcError> {
-        if !pos_bohr.iter().all(|v| v.is_finite()) || !charge.is_finite() {
-            return Err(CalcError::InvalidMolecule(
-                "Point charge position and charge must be finite".into(),
-            ));
-        }
-        Ok(Self {
-            position_bohr: pos_bohr,
-            charge,
-        })
-    }
-
-    pub fn from_angstrom(pos_ang: [f64; 3], charge: f64) -> Result<Self, CalcError> {
-        if !pos_ang.iter().all(|v| v.is_finite()) || !charge.is_finite() {
-            return Err(CalcError::InvalidMolecule(
-                "Point charge position and charge must be finite".into(),
-            ));
-        }
-        Ok(Self {
-            position_bohr: [
-                pos_ang[0] * ANGSTROM_TO_BOHR,
-                pos_ang[1] * ANGSTROM_TO_BOHR,
-                pos_ang[2] * ANGSTROM_TO_BOHR,
-            ],
-            charge,
-        })
-    }
-}
-
-/// Scalars and convergence diagnostics for a single converged geometry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScfSummary {
-    pub converged: bool,
-    pub iterations: usize,
-    pub total_energy_hartree: f64,
-    pub electronic_energy_hartree: f64,
-    pub nuclear_repulsion_hartree: f64,
-    pub homo_hartree: Option<f64>,
-    pub lumo_hartree: Option<f64>,
-    pub diagnostics: ScfDiagnostics,
-}
-
-impl From<&ScfWavefunction> for ScfSummary {
-    fn from(w: &ScfWavefunction) -> Self {
-        let occupied = w.mo_occupations.iter().take_while(|&&v| v > 0.0).count();
-        Self {
-            converged: w.converged, iterations: w.iterations,
-            total_energy_hartree: w.total_energy_hartree, electronic_energy_hartree: w.electronic_energy_hartree,
-            nuclear_repulsion_hartree: w.nuclear_repulsion_hartree,
-            homo_hartree: occupied.checked_sub(1).and_then(|i| w.mo_energies.get(i)).copied(),
-            lumo_hartree: w.mo_energies.get(occupied).copied(), diagnostics: w.diagnostics.clone(),
-        }
-    }
-}
-
-impl From<&UhfWavefunction> for ScfSummary {
-    fn from(w: &UhfWavefunction) -> Self {
-        Self {
-            converged: w.converged, iterations: w.iterations,
-            total_energy_hartree: w.total_energy_hartree, electronic_energy_hartree: w.electronic_energy_hartree,
-            nuclear_repulsion_hartree: w.nuclear_repulsion_hartree,
-            homo_hartree: w.homo_energy(), lumo_hartree: w.lumo_energy(), diagnostics: w.diagnostics.clone(),
-        }
     }
 }

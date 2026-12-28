@@ -2277,8 +2277,7 @@ impl DirectRijCache {
         #[cfg(target_arch = "x86_64")]
         let use_avx512 =
             std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx512 = false;
+        #[cfg(target_arch = "x86_64")]
         let boys_tbl = crate::boys::boys_table_16_ref();
 
         // 1. Pass 1: v_P = sum_{ij} (P|ij) D_ij (parallel over auxiliary shells)

@@ -3098,6 +3098,7 @@ impl CosxEngine {
         let use_avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma");
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = !use_avx512 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "x86_64")]
         let boys_tbl = crate::boys::boys_table_16_ref();
         let prof_fmax_ns = t_fmax0.map(|t| t.elapsed().as_nanos() as u64).unwrap_or(0);
 
@@ -5847,6 +5848,7 @@ impl CosxEngine {
                                     let use_avx2 = !use_avx512
                                         && std::is_x86_feature_detected!("avx2")
                                         && std::is_x86_feature_detected!("fma");
+                                    #[cfg(target_arch = "x86_64")]
                                     let boys_tbl = crate::boys::boys_table_16_ref();
 
                                     let n_blocks = n_act.div_ceil(16);

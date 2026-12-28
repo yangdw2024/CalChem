@@ -1,3 +1,5 @@
+#![cfg_attr(no_cuda, allow(dead_code, unused_variables, unused_mut))]
+
 use calchem_model::CalcError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
