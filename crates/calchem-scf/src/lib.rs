@@ -13,7 +13,10 @@ pub mod stability;
 pub mod uhf;
 pub mod uks;
 
-pub use casscf::{run_casscf, run_casscf_with_relativistic, CasscfOptions, CasscfResult, CasscfStateSummary};
+pub use casscf::{
+    build_rot_pairs, run_casscf, run_casscf_with_options, run_casscf_with_relativistic,
+    CasscfOptions, CasscfResult, CasscfStateSummary, MacroIntegrals, MoIntEngine,
+};
 pub use ccsd::{
     ri_rccsd_t, ri_uccsd_t, CcsdCheckpointData, DominantT1, DominantT2, RiCcsdOptions, RiCcsdResult,
 };

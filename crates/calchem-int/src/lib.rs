@@ -61,8 +61,9 @@ pub use ris_aux::{
 pub use screening::{shell_pair_bounds, SchwarzScreening};
 pub use symmetry::{eri_permutations, unique_shell_quartets};
 pub use x2c::{
-    compute_sfx2c1e_hcore, compute_sfx2c1e_hcore_full, compute_sfx2c1e_hcore_with_c,
-    compute_w_nuc, decontract_basis, UncontractedBasis, SPEED_OF_LIGHT_AU,
+    compute_sfx2c1e_adjoint_weights, compute_sfx2c1e_gradient, compute_sfx2c1e_hcore,
+    compute_sfx2c1e_hcore_full, compute_sfx2c1e_hcore_with_c, compute_w_nuc, decontract_basis,
+    UncontractedBasis, SPEED_OF_LIGHT_AU,
 };
 
 /// Options controlling electron repulsion integral evaluation (screening, parallelism).

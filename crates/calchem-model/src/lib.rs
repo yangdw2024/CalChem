@@ -429,6 +429,12 @@ pub struct ScfWavefunction {
     /// COSX quadrature grid density used during SCF (meaningful when `use_cosx` is true).
     #[serde(default)]
     pub cosx_grid: CosxGridLevel,
+    /// Scalar relativistic Hamiltonian used during SCF (`None` or `Sfx2c1e`).
+    #[serde(default)]
+    pub relativistic: RelativisticMode,
+    /// Spherical harmonic AO projection (`5D/7F/9G`) flag used during SCF.
+    #[serde(default)]
+    pub spherical: bool,
     pub converged: bool,
     pub iterations: usize,
     pub total_energy_hartree: f64,
@@ -482,6 +488,12 @@ pub struct UhfWavefunction {
     pub use_cosx: bool,
     #[serde(default)]
     pub cosx_grid: CosxGridLevel,
+    /// Scalar relativistic Hamiltonian used during SCF (`None` or `Sfx2c1e`).
+    #[serde(default)]
+    pub relativistic: RelativisticMode,
+    /// Spherical harmonic AO projection (`5D/7F/9G`) flag used during SCF.
+    #[serde(default)]
+    pub spherical: bool,
     pub converged: bool,
     pub iterations: usize,
     pub total_energy_hartree: f64,

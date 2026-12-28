@@ -8,6 +8,7 @@ pub mod aimd;
 pub mod conformers;
 pub mod dlc;
 pub mod irc;
+pub mod mecp;
 pub mod neb;
 pub mod prfo;
 pub mod scan;
@@ -20,6 +21,10 @@ pub use conformers::{
 };
 pub use dlc::{build_primitive_ics, eval_primitives_and_b, DlcSubspace, PrimitiveIc};
 pub use irc::{run_irc, IrcBranch, IrcDirection, IrcOptions, IrcPoint, IrcResult};
+pub use mecp::{
+    optimize_casscf_geometry, optimize_mecp, write_mol_xyz, CasscfOptResult, CasscfOptStepRecord,
+    MecpCheckpoint, MecpOptions, MecpResult, MecpStates, MecpStepRecord,
+};
 pub use neb::{
     interpolate_idpp_path, kabsch_align, run_neb, write_neb_path_xyz, NebCheckpoint,
     NebImageSummary, NebIterRecord, NebOptions, NebResult,
@@ -170,6 +175,9 @@ pub struct OptOptions {
     /// Include core orbitals in the MP2 / double-hybrid correlation space (`false` = Frozen-Core).
     #[serde(default)]
     pub full_core: bool,
+    /// Optional external Gaussian94 `.gbs` basis set file path (overrides `basis_name` lookup).
+    #[serde(default)]
+    pub basis_file: Option<String>,
 }
 
 fn default_use_dlc() -> bool {
@@ -227,6 +235,7 @@ impl Default for OptOptions {
             mp2_corr: false,
             scs_mp2: false,
             full_core: false,
+            basis_file: None,
         }
     }
 }
@@ -979,7 +988,12 @@ impl TrialPoint {
         guess: Option<&calchem_scf::InitialGuess>,
         tracked_ref: Option<&TrackedExcitedRef>,
     ) -> Result<Self, CalcError> {
-        let basis = BasisSet::from_name(basis_name, mol)?;
+        let basis = if let Some(ref bf) = opts.basis_file {
+            let (bs, _) = BasisSet::from_external_file(std::path::Path::new(bf), mol)?;
+            bs
+        } else {
+            BasisSet::from_name(basis_name, mol)?
+        };
         if let Some(root) = opts.excited_root {
             if root == 0 {
                 return Err(CalcError::InvalidMolecule(

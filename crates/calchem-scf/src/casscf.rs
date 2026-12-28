@@ -135,6 +135,10 @@ pub struct CasscfResult {
     pub h1_act_final: Vec<f64>,
     /// Active-space 2e integrals `(tu|vw)` in final active orbital basis.
     pub eri_act_final: Vec<f64>,
+    /// Scalar relativistic Hamiltonian mode used during CASSCF.
+    pub relativistic: calchem_model::RelativisticMode,
+    /// Spherical harmonic AO projection (`5D/7F/9G`) flag used during CASSCF.
+    pub spherical: bool,
     pub gpu_kernel_invocations: usize,
     pub gpu_fallback_invocations: usize,
 }
@@ -151,6 +155,10 @@ pub struct MoIntEngine {
     pub n_aux_eff: usize,
     /// Cached RI tensor `B^Q_{mu,nu}` of shape `(n_aux_eff, n_ao * n_ao)` when `use_ri == true`.
     b_ao: Option<Vec<f64>>,
+    /// Cached RI auxiliary basis set when `use_ri == true`.
+    pub aux_basis: Option<AuxiliaryBasisSet>,
+    /// Cached RI spherical metric factor `M = V^{-1/2}` of shape `(n_aux_eff, n_aux_cart)`.
+    pub m_inv_sqrt: Option<Vec<f64>>,
     /// Active shell pairs with Schwarz bound >= 1e-12 for exact 4c transformation.
     shell_pairs: Vec<(usize, usize)>,
     pair_bounds: Vec<f64>,
@@ -230,9 +238,11 @@ impl MoIntEngine {
                 use_gpu,
                 gpu_k,
                 gpu_fb,
-                aux_basis_name: aux.name,
+                aux_basis_name: aux.name.clone(),
                 n_aux_eff,
                 b_ao: Some(b_ao),
+                aux_basis: Some(aux),
+                m_inv_sqrt: Some(m_inv_sqrt),
                 shell_pairs,
                 pair_bounds,
                 n_sh,
@@ -247,11 +257,18 @@ impl MoIntEngine {
                 aux_basis_name: "exact-4c".into(),
                 n_aux_eff: 0,
                 b_ao: None,
+                aux_basis: None,
+                m_inv_sqrt: None,
                 shell_pairs,
                 pair_bounds,
                 n_sh,
             })
         }
+    }
+
+    /// Exposes the cached RI tensor `B^Q_{mu,nu}` (shape `n_aux_eff x n_ao^2`) when `use_ri == true`.
+    pub fn b_ao(&self) -> Option<&[f64]> {
+        self.b_ao.as_deref()
     }
 
     pub fn telemetry(&self) -> (usize, usize) {
@@ -841,32 +858,33 @@ fn reorder_active_orbitals(
 
 /// Cached per-macro-iteration MO integrals needed for FCI, generalized Fock, Q-matrix,
 /// and exact analytic orbital Hessian-vector products `H_orb * x`.
-struct MacroIntegrals {
-    f_inact: Matrix2D,       // (n_mo, n_mo)
-    f_act: Matrix2D,         // (n_mo, n_mo)
-    f_gen: Matrix2D,         // (n_mo, n_mo)
-    q_mat: Vec<f64>,         // (n_mo, n_act)
-    h1_act: Vec<f64>,        // (n_act, n_act)
-    eri_act: Vec<f64>,       // (n_act^4)
+pub struct MacroIntegrals {
+    pub f_inact: Matrix2D,       // (n_mo, n_mo)
+    pub f_act: Matrix2D,         // (n_mo, n_mo)
+    pub f_gen: Matrix2D,         // (n_mo, n_mo)
+    pub q_mat: Vec<f64>,         // (n_mo, n_act)
+    pub h1_act: Vec<f64>,        // (n_act, n_act)
+    pub eri_act: Vec<f64>,       // (n_act^4)
     /// `(p, q | t, u)` indexed as `((t*n_act + u)*n_mo + p)*n_mo + q`
-    j_act: Vec<f64>,
+    pub j_act: Vec<f64>,
     /// `(p, t | q, u)` indexed as `((t*n_act + u)*n_mo + p)*n_mo + q`
-    k_act: Vec<f64>,
+    pub k_act: Vec<f64>,
     /// `(p, q | i, j)` for `i, j in 0..n_inact` (only built when needed for exact AH Hessian)
-    j_inact: Option<Vec<f64>>,
+    pub j_inact: Option<Vec<f64>>,
     /// `(p, i | q, j)` for `i, j in 0..n_inact` (only built when needed for exact AH Hessian)
-    k_inact: Option<Vec<f64>>,
+    pub k_inact: Option<Vec<f64>>,
     /// `(p, q | i, t)` for `i in 0..n_inact, t in 0..n_act`
-    j_ia: Option<Vec<f64>>,
+    pub j_ia: Option<Vec<f64>>,
     /// `(p, i | q, t)` for `i in 0..n_inact, t in 0..n_act`
-    k_ia: Option<Vec<f64>>,
-    e_core: f64,
+    pub k_ia: Option<Vec<f64>>,
+    pub e_core: f64,
     /// Cached RI tensor `B_{pq}^Q` (`n_mo * n_mo, n_aux_eff`) when RI mode is active.
-    b_mo_all: Option<Vec<f64>>,
+    pub b_mo_all: Option<Vec<f64>>,
 }
 
 impl MacroIntegrals {
-    fn build_active_and_fock(
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_active_and_fock(
         eng: &MoIntEngine,
         basis: &BasisSet,
         h_core: &Matrix2D,
@@ -1280,7 +1298,8 @@ impl MacroIntegrals {
 
     /// Exact analytic MO orbital Hessian-vector product `hv = H_orb * x`
     /// where `x` packs the non-redundant antisymmetric rotation pairs `rot_pairs`.
-    fn hessian_vec(
+    #[allow(clippy::too_many_arguments)]
+    pub fn hessian_vec(
         &self,
         eng: &MoIntEngine,
         n_mo: usize,
@@ -1291,13 +1310,49 @@ impl MacroIntegrals {
         rot_pairs: &[(usize, usize)],
         x: &[f64],
     ) -> Vec<f64> {
-        let mm = n_mo * n_mo;
         let mut kappa = Matrix2D::zeros(n_mo, n_mo);
         for (&(p, q), &val) in rot_pairs.iter().zip(x.iter()) {
             kappa.set(p, q, val);
             kappa.set(q, p, -val);
         }
-        let kappa_t = transpose(&kappa);
+        let (_df_inact, df_gen) =
+            self.eval_df_inact_and_df_gen(eng, n_mo, n_inact, n_act, rdm1, rdm2, &kappa);
+
+        // Full antisymmetric gradient matrix g_full[p, q] = 2 * (F_gen[p, q] - F_gen[q, p])
+        let mut g_full = Matrix2D::zeros(n_mo, n_mo);
+        for p in 0..n_mo {
+            for q in 0..n_mo {
+                g_full.set(p, q, 2.0 * (self.f_gen.get(p, q) - self.f_gen.get(q, p)));
+            }
+        }
+        let comm = matmul(&g_full, &kappa);
+        let comm2 = matmul(&kappa, &g_full);
+
+        let mut hv = Vec::with_capacity(rot_pairs.len());
+        for &(p, q) in rot_pairs {
+            let val = 2.0 * (df_gen.get(p, q) - df_gen.get(q, p))
+                - 0.5 * (comm.get(p, q) - comm2.get(p, q));
+            hv.push(val);
+        }
+        hv
+    }
+
+    /// Evaluates the exact one-index orbital-rotation response `(df_inact, df_gen)` for any
+    /// skew-symmetric rotation matrix `kappa` (`n_mo x n_mo`), reused by both the trust-region
+    /// orbital Hessian and CP-MCSCF SA-CASSCF analytical nuclear gradients.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_df_inact_and_df_gen(
+        &self,
+        eng: &MoIntEngine,
+        n_mo: usize,
+        n_inact: usize,
+        n_act: usize,
+        rdm1: &[f64],
+        rdm2: &[f64],
+        kappa: &Matrix2D,
+    ) -> (Vec<f64>, Matrix2D) {
+        let mm = n_mo * n_mo;
+        let kappa_t = transpose(kappa);
 
         // Density perturbations in MO basis: dD = [kappa, D] = kappa * D - D * kappa
         let mut d_inact = vec![0.0f64; mm];
@@ -1438,9 +1493,9 @@ impl MacroIntegrals {
 
         // One-index rotated F^I and F^A: dF = kappa^T F + F kappa + G_mo[dD]
         let kt_fi = matmul(&kappa_t, &self.f_inact);
-        let fi_k = matmul(&self.f_inact, &kappa);
+        let fi_k = matmul(&self.f_inact, kappa);
         let kt_fa = matmul(&kappa_t, &self.f_act);
-        let fa_k = matmul(&self.f_act, &kappa);
+        let fa_k = matmul(&self.f_act, kappa);
         let mut df_inact = vec![0.0f64; mm];
         let mut df_act = vec![0.0f64; mm];
         for i in 0..mm {
@@ -1578,27 +1633,11 @@ impl MacroIntegrals {
             }
         }
 
-        // Full antisymmetric gradient matrix g_full[p, q] = 2 * (F_gen[p, q] - F_gen[q, p])
-        let mut g_full = Matrix2D::zeros(n_mo, n_mo);
-        for p in 0..n_mo {
-            for q in 0..n_mo {
-                g_full.set(p, q, 2.0 * (self.f_gen.get(p, q) - self.f_gen.get(q, p)));
-            }
-        }
-        let comm = matmul(&g_full, &kappa);
-        let comm2 = matmul(&kappa, &g_full);
-
-        let mut hv = Vec::with_capacity(rot_pairs.len());
-        for &(p, q) in rot_pairs {
-            let val = 2.0 * (df_gen.get(p, q) - df_gen.get(q, p))
-                - 0.5 * (comm.get(p, q) - comm2.get(p, q));
-            hv.push(val);
-        }
-        hv
+        (df_inact, df_gen)
     }
 
     /// Computes positive-floored diagonal orbital Hessian preconditioner `H_{pq,pq}`.
-    fn hessian_diag(
+    pub fn hessian_diag(
         &self,
         n_mo: usize,
         n_inact: usize,
@@ -1643,7 +1682,7 @@ impl MacroIntegrals {
 
 /// Builds the list of all non-redundant orbital rotation pairs `(p, q)` (`p > q`):
 /// `(active, inactive)`, `(virtual, inactive)`, `(virtual, active)`.
-fn build_rot_pairs(n_inact: usize, n_act: usize, n_vir: usize) -> Vec<(usize, usize)> {
+pub fn build_rot_pairs(n_inact: usize, n_act: usize, n_vir: usize) -> Vec<(usize, usize)> {
     let mut pairs = Vec::with_capacity(n_inact * n_act + n_inact * n_vir + n_act * n_vir);
     let act_start = n_inact;
     let vir_start = n_inact + n_act;
@@ -1702,7 +1741,7 @@ fn solve_augmented_hessian_step(
     }
     normalize(&mut b1);
 
-    let max_krylov = 24usize.min(dim);
+    let max_krylov = 48usize.min(dim);
     let mut basis: Vec<Vec<f64>> = vec![b0, b1];
     let mut h_basis: Vec<Vec<f64>> = Vec::with_capacity(max_krylov);
 
@@ -1877,7 +1916,7 @@ pub fn run_casscf(
 }
 
 /// Runs a full `CASSCF` or equal-weight `SA-CASSCF` calculation with an explicit scalar
-/// relativistic one-electron Hamiltonian mode (`None` or `Sfx2c1e`).
+/// relativistic one-electron Hamiltonian mode (`None` or `Sfx2c1e`), using Cartesian uncontracted X2C.
 pub fn run_casscf_with_relativistic(
     mol: &Molecule,
     basis: &BasisSet,
@@ -1885,6 +1924,28 @@ pub fn run_casscf_with_relativistic(
     n_total_elec: usize,
     opts: &CasscfOptions,
     relativistic: calchem_model::RelativisticMode,
+) -> Result<CasscfResult, CalcError> {
+    run_casscf_with_options(
+        mol,
+        basis,
+        mo_init,
+        n_total_elec,
+        opts,
+        relativistic,
+        false,
+    )
+}
+
+/// Runs a full `CASSCF` or equal-weight `SA-CASSCF` calculation with explicit scalar
+/// relativistic mode and spherical harmonic projection (`5D/7F/9G`).
+pub fn run_casscf_with_options(
+    mol: &Molecule,
+    basis: &BasisSet,
+    mo_init: &Matrix2D,
+    n_total_elec: usize,
+    opts: &CasscfOptions,
+    relativistic: calchem_model::RelativisticMode,
+    spherical: bool,
 ) -> Result<CasscfResult, CalcError> {
     let n_ao = basis.n_ao;
     let n_mo = mo_init.cols;
@@ -1938,7 +1999,12 @@ pub fn run_casscf_with_relativistic(
             h
         }
         calchem_model::RelativisticMode::Sfx2c1e => {
-            calchem_int::compute_sfx2c1e_hcore(basis, mol)?
+            calchem_int::compute_sfx2c1e_hcore_full(
+                basis,
+                mol,
+                calchem_int::SPEED_OF_LIGHT_AU,
+                spherical,
+            )?
         }
     };
     let e_nuc = basis.nuclear_repulsion_energy(mol);
@@ -2050,6 +2116,8 @@ pub fn run_casscf_with_relativistic(
             overlap_ao: s_ao,
             h1_act_final: Vec::new(),
             eri_act_final: Vec::new(),
+            relativistic,
+            spherical,
             gpu_kernel_invocations: gk,
             gpu_fallback_invocations: gfb,
         });
@@ -2179,7 +2247,7 @@ pub fn run_casscf_with_relativistic(
                     .sum::<f64>();
             let e_try = mac_try.e_core + e1_try + e2_try;
             let actual_de = e_try - e_sa;
-            let rho = if pred_de < -1e-14 {
+            let rho = if pred_de < -1e-11 {
                 actual_de / pred_de
             } else {
                 1.0
@@ -2355,6 +2423,8 @@ pub fn run_casscf_with_relativistic(
         overlap_ao: s_ao,
         h1_act_final: mac_fin0.h1_act,
         eri_act_final: mac_fin0.eri_act,
+        relativistic,
+        spherical,
         gpu_kernel_invocations: gk,
         gpu_fallback_invocations: gfb,
     })

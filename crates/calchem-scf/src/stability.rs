@@ -502,6 +502,8 @@ mod tests {
             density_fitting: false,
             use_cosx: false,
             cosx_grid: Default::default(),
+            relativistic: rhf_wf.relativistic,
+            spherical: rhf_wf.spherical,
             converged: true,
             iterations: rhf_wf.iterations,
             total_energy_hartree: rhf_wf.total_energy_hartree,

@@ -23403,7 +23403,7 @@ int calchem_cuda_grad4c_contract(
                 qi_e = (next_e < (int64_t)total_ket_end) ? (int)next_e : total_ket_end;
             }
 
-            double grad_fp32_cut = (thresh > 0.0) ? fmin(thresh * 1e9, 2e-3) : 0.0;
+            double grad_fp32_cut = (thresh > 0.0) ? fmin(thresh * 1e6, 1e-6) : 0.0;
             char env_g32[64];
             if (calchem_env_get("CALCHEM_GRAD4C_FP32_THRESH", env_g32, sizeof(env_g32))) {
                 char* endp = nullptr;

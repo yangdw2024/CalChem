@@ -1,8 +1,12 @@
+pub mod casscf_grad;
 pub mod derivatives;
 pub mod hessian_derivs;
 pub mod mp2_grad;
 pub mod tddft_grad;
 
+pub use casscf_grad::{
+    casscf_gradient_result, casscf_nuclear_gradient, CasscfGradOptions, CasscfGradResult,
+};
 pub use derivatives::point_charge_gradients;
 pub use hessian_derivs::{
     dipole_deriv_explicit, eri_4c_skeleton_and_hessian, eri_4c_skeleton_and_hessian_uhf,
@@ -366,6 +370,49 @@ fn scf_gradient_core(
     reused_cosx: Option<&Arc<calchem_int::CosxEngine>>,
     reused_rij: Option<&Arc<calchem_int::RiJEngine>>,
 ) -> Result<(Vec<[f64; 3]>, usize, usize), CalcError> {
+    scf_gradient_core_rel(
+        mol,
+        basis,
+        pt,
+        pa,
+        pb,
+        w,
+        is_closed_shell,
+        exx_fraction,
+        range_sep,
+        density_fitting,
+        jfit_basis,
+        use_cosx,
+        cosx_grid,
+        use_gpu,
+        reused_cosx,
+        reused_rij,
+        calchem_model::RelativisticMode::None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scf_gradient_core_rel(
+    mol: &Molecule,
+    basis: &BasisSet,
+    pt: &Matrix2D,
+    pa: &Matrix2D,
+    pb: &Matrix2D,
+    w: &Matrix2D,
+    is_closed_shell: bool,
+    exx_fraction: f64,
+    range_sep: Option<(f64, f64, f64)>,
+    density_fitting: bool,
+    jfit_basis: calchem_model::JFitBasis,
+    use_cosx: bool,
+    cosx_grid: calchem_model::CosxGridLevel,
+    use_gpu: bool,
+    reused_cosx: Option<&Arc<calchem_int::CosxEngine>>,
+    reused_rij: Option<&Arc<calchem_int::RiJEngine>>,
+    relativistic: calchem_model::RelativisticMode,
+    spherical: bool,
+) -> Result<(Vec<[f64; 3]>, usize, usize), CalcError> {
     let n_atoms = mol.atoms.len();
     let mut gpu_kernel_invocations = 0usize;
     let mut gpu_fallback_invocations = 0usize;
@@ -710,7 +757,28 @@ fn scf_gradient_core(
         w.clone()
     };
     let t_1e_0 = std::time::Instant::now();
-    let mut grad = contract_one_electron_gradient(mol, basis, pt, &w_eff);
+    let mut grad = match relativistic {
+        calchem_model::RelativisticMode::None => {
+            contract_one_electron_gradient(mol, basis, pt, &w_eff)
+        }
+        calchem_model::RelativisticMode::Sfx2c1e => {
+            let zero_pt = Matrix2D::zeros(basis.n_ao, basis.n_ao);
+            let mut g_nn_s = contract_one_electron_gradient(mol, basis, &zero_pt, &w_eff);
+            let g_x2c = calchem_int::compute_sfx2c1e_gradient(
+                basis,
+                mol,
+                pt,
+                calchem_int::SPEED_OF_LIGHT_AU,
+                spherical,
+            )?;
+            for a in 0..n_atoms {
+                for q in 0..3 {
+                    g_nn_s[a][q] += g_x2c[a][q];
+                }
+            }
+            g_nn_s
+        }
+    };
     if std::env::var_os("CALCHEM_PROFILE").is_some() {
         eprintln!(
             "[grad_profile] rij={:.3}s 1e={:.3}s",
@@ -807,7 +875,7 @@ pub fn rhf_gradient_with_engines(
         2.0,
     );
 
-    let (gradient, gpu_kernel_invocations, gpu_fallback_invocations) = scf_gradient_core(
+    let (gradient, gpu_kernel_invocations, gpu_fallback_invocations) = scf_gradient_core_rel(
         mol,
         basis,
         &pt,
@@ -824,6 +892,8 @@ pub fn rhf_gradient_with_engines(
         use_gpu,
         reused_cosx,
         reused_rij,
+        wf.relativistic,
+        wf.spherical,
     )?;
     Ok(GradientResult {
         gradient,
@@ -913,7 +983,7 @@ pub fn uhf_gradient_with_engines(
         *t += b;
     }
 
-    let (gradient, gpu_kernel_invocations, gpu_fallback_invocations) = scf_gradient_core(
+    let (gradient, gpu_kernel_invocations, gpu_fallback_invocations) = scf_gradient_core_rel(
         mol,
         basis,
         &pt,
@@ -930,6 +1000,8 @@ pub fn uhf_gradient_with_engines(
         use_gpu,
         reused_cosx,
         reused_rij,
+        wf.relativistic,
+        wf.spherical,
     )?;
     Ok(GradientResult {
         gradient,
@@ -1045,7 +1117,7 @@ pub fn rks_gradient_with_grid_and_engines(
         2.0,
     );
 
-    let (mut grad, mut gpu_kernel_invocations, mut gpu_fallback_invocations) = scf_gradient_core(
+    let (mut grad, mut gpu_kernel_invocations, mut gpu_fallback_invocations) = scf_gradient_core_rel(
         mol,
         basis,
         &pt,
@@ -1062,6 +1134,8 @@ pub fn rks_gradient_with_grid_and_engines(
         use_gpu,
         reused_cosx,
         reused_rij,
+        wf.relativistic,
+        wf.spherical,
     )?;
     let t_xc_0 = std::time::Instant::now();
     let (g_xc, xc_k, xc_fb) =
@@ -1204,7 +1278,7 @@ pub fn uks_gradient_with_grid_and_engines(
         *t += b;
     }
 
-    let (mut grad, mut gpu_kernel_invocations, mut gpu_fallback_invocations) = scf_gradient_core(
+    let (mut grad, mut gpu_kernel_invocations, mut gpu_fallback_invocations) = scf_gradient_core_rel(
         mol,
         basis,
         &pt,
@@ -1221,6 +1295,8 @@ pub fn uks_gradient_with_grid_and_engines(
         use_gpu,
         reused_cosx,
         reused_rij,
+        wf.relativistic,
+        wf.spherical,
     )?;
     let (g_xc, xc_k, xc_fb) =
         xc_nuclear_gradient_with_gpu(mol, basis, grid, xc, &pa, &pb, use_gpu);

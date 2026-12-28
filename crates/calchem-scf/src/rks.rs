@@ -551,6 +551,8 @@ pub fn rks_with_grid_and_guess_and_charges_with_engines(
         density_fitting: opts.density_fitting,
         use_cosx: opts.use_cosx,
         cosx_grid: opts.cosx_grid,
+        relativistic: opts.relativistic,
+        spherical: opts.spherical,
         converged,
         iterations: used_iter,
         total_energy_hartree: e_tot_final,

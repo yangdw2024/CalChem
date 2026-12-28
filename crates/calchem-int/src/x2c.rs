@@ -580,6 +580,825 @@ pub fn compute_sfx2c1e_hcore(basis: &BasisSet, mol: &Molecule) -> Result<Matrix2
     compute_sfx2c1e_hcore_with_c(basis, mol, SPEED_OF_LIGHT_AU)
 }
 
+#[inline]
+fn prim_overlap_deriv_a(
+    ca: [u8; 3],
+    cb: [u8; 3],
+    alpha: f64,
+    axis: usize,
+    pair: &GaussianPair,
+) -> f64 {
+    let mut ca_plus = ca.map(|v| v as i32);
+    ca_plus[axis] += 1;
+    let b_i32 = cb.map(|v| v as i32);
+    let mut val = 2.0 * alpha * crate::primitive::overlap_primitive(ca_plus, b_i32, pair);
+    if ca[axis] > 0 {
+        let mut ca_minus = ca.map(|v| v as i32);
+        ca_minus[axis] -= 1;
+        val -= (ca[axis] as f64) * crate::primitive::overlap_primitive(ca_minus, b_i32, pair);
+    }
+    val
+}
+
+#[inline]
+fn prim_kinetic_deriv_a(
+    ca: [u8; 3],
+    cb: [u8; 3],
+    alpha: f64,
+    beta: f64,
+    axis: usize,
+    pair: &GaussianPair,
+) -> f64 {
+    let mut ca_plus = ca.map(|v| v as i32);
+    ca_plus[axis] += 1;
+    let b_i32 = cb.map(|v| v as i32);
+    let mut val = 2.0 * alpha * crate::primitive::kinetic_primitive(ca_plus, b_i32, beta, pair);
+    if ca[axis] > 0 {
+        let mut ca_minus = ca.map(|v| v as i32);
+        ca_minus[axis] -= 1;
+        val -= (ca[axis] as f64) * crate::primitive::kinetic_primitive(ca_minus, b_i32, beta, pair);
+    }
+    val
+}
+
+#[inline]
+fn prim_nuclear_deriv_a(
+    ca: [u8; 3],
+    cb: [u8; 3],
+    alpha: f64,
+    axis: usize,
+    pair: &GaussianPair,
+    c_k: [f64; 3],
+    boys_vals: &[f64],
+) -> f64 {
+    let mut ca_plus = ca;
+    ca_plus[axis] += 1;
+    let mut val = 2.0 * alpha * crate::primitive::nuclear_vrr(ca_plus, cb, 0, pair, c_k, boys_vals);
+    if ca[axis] > 0 {
+        let mut ca_minus = ca;
+        ca_minus[axis] -= 1;
+        val -= (ca[axis] as f64)
+            * crate::primitive::nuclear_vrr(ca_minus, cb, 0, pair, c_k, boys_vals);
+    }
+    val
+}
+
+#[inline]
+fn prim_nuclear_deriv_b(
+    ca: [u8; 3],
+    cb: [u8; 3],
+    beta: f64,
+    axis: usize,
+    pair: &GaussianPair,
+    c_k: [f64; 3],
+    boys_vals: &[f64],
+) -> f64 {
+    let mut cb_plus = cb;
+    cb_plus[axis] += 1;
+    let mut val = 2.0 * beta * crate::primitive::nuclear_vrr(ca, cb_plus, 0, pair, c_k, boys_vals);
+    if cb[axis] > 0 {
+        let mut cb_minus = cb;
+        cb_minus[axis] -= 1;
+        val -= (cb[axis] as f64)
+            * crate::primitive::nuclear_vrr(ca, cb_minus, 0, pair, c_k, boys_vals);
+    }
+    val
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn prim_w_sum(
+    ca: [u8; 3],
+    cb: [u8; 3],
+    alpha: f64,
+    beta: f64,
+    pair: &GaussianPair,
+    c_k: [f64; 3],
+    boys_vals: &[f64],
+) -> f64 {
+    prim_grad_nuclear_grad(ca, cb, alpha, beta, 0, 0, pair, c_k, boys_vals)
+        + prim_grad_nuclear_grad(ca, cb, alpha, beta, 1, 1, pair, c_k, boys_vals)
+        + prim_grad_nuclear_grad(ca, cb, alpha, beta, 2, 2, pair, c_k, boys_vals)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn prim_w_deriv_a(
+    ca: [u8; 3],
+    cb: [u8; 3],
+    alpha: f64,
+    beta: f64,
+    axis: usize,
+    pair: &GaussianPair,
+    c_k: [f64; 3],
+    boys_vals: &[f64],
+) -> f64 {
+    let mut ca_plus = ca;
+    ca_plus[axis] += 1;
+    let mut val = 2.0 * alpha * prim_w_sum(ca_plus, cb, alpha, beta, pair, c_k, boys_vals);
+    if ca[axis] > 0 {
+        let mut ca_minus = ca;
+        ca_minus[axis] -= 1;
+        val -= (ca[axis] as f64) * prim_w_sum(ca_minus, cb, alpha, beta, pair, c_k, boys_vals);
+    }
+    val
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn prim_w_deriv_b(
+    ca: [u8; 3],
+    cb: [u8; 3],
+    alpha: f64,
+    beta: f64,
+    axis: usize,
+    pair: &GaussianPair,
+    c_k: [f64; 3],
+    boys_vals: &[f64],
+) -> f64 {
+    let mut cb_plus = cb;
+    cb_plus[axis] += 1;
+    let mut val = 2.0 * beta * prim_w_sum(ca, cb_plus, alpha, beta, pair, c_k, boys_vals);
+    if cb[axis] > 0 {
+        let mut cb_minus = cb;
+        cb_minus[axis] -= 1;
+        val -= (cb[axis] as f64) * prim_w_sum(ca, cb_minus, alpha, beta, pair, c_k, boys_vals);
+    }
+    val
+}
+
+#[inline]
+fn sym_copy(m: &Matrix2D) -> Matrix2D {
+    let mut out = m.clone();
+    symmetrize(&mut out);
+    out
+}
+
+/// Computes `M^{-T}` (inverse transpose) for a square matrix `M` via solving `M^T X = I`.
+/// Reuses `right_divide_matrix`: for `Y = M^{-1}`, `right_divide_matrix(&I, &M)` computes `I * M^{-1}`.
+fn inv_matrix(m: &Matrix2D) -> Result<Matrix2D, CalcError> {
+    let eye = Matrix2D::identity(m.rows);
+    right_divide_matrix(&eye, m)
+}
+
+/// Exact adjoint (reverse-mode) weights `(s_bar_u, t_bar_u, v_bar_u, w_bar_u)` in the
+/// **uncontracted Cartesian** AO space of `decontract_basis(basis)` such that for every
+/// nuclear perturbation `xi`:
+/// $$\mathrm{Tr}\!\left(P_{\text{AO}} \frac{\partial h_c^{\text{SFX2C-1e}}}{\partial \xi}\right)
+///   = \mathrm{Tr}\!\left(\bar{S}_u S_{u,\text{cart}}^{(\xi)} + \bar{T}_u T_{u,\text{cart}}^{(\xi)}
+///     + \bar{V}_u V_{u,\text{cart}}^{(\xi)} + \bar{W}_u W_{u,\text{cart}}^{(\xi)}\right).$$
+///
+/// Follows the exact gauge-invariant Cheng–Gauss (JCP 2011, 135, 084114) adjoint formulation,
+/// exploiting the $2c^2$ gap between positive- and negative-energy modified Dirac manifolds
+/// and the closed-form Loewner Fréchet derivative of $\tilde{s}^{-1/2}$.
+pub fn compute_sfx2c1e_adjoint_weights(
+    basis: &BasisSet,
+    mol: &Molecule,
+    p_ao: &Matrix2D,
+    c_light: f64,
+    spherical: bool,
+) -> Result<(BasisSet, Matrix2D, Matrix2D, Matrix2D, Matrix2D), CalcError> {
+    if !basis.ecp_potentials.is_empty() || basis.core_electrons.iter().any(|&c| c > 0) {
+        return Err(CalcError::UnsupportedMethod(
+            "SFX2C-1e all-electron relativity cannot be combined with ECP basis sets; \
+             select an all-electron basis (e.g. cc-pVDZ, cc-pVTZ, def2-SVP/TZVP, or --basis-file)."
+                .into(),
+        ));
+    }
+    if !c_light.is_finite() || c_light <= 0.0 {
+        return Err(CalcError::InvalidMolecule(format!(
+            "Speed of light must be finite and positive, got {c_light}"
+        )));
+    }
+    if p_ao.rows != basis.n_ao || p_ao.cols != basis.n_ao {
+        return Err(CalcError::InvalidMolecule(format!(
+            "SFX2C-1e gradient density shape ({}x{}) does not match basis n_ao={}",
+            p_ao.rows, p_ao.cols, basis.n_ao
+        )));
+    }
+    let p_sym = sym_copy(p_ao);
+
+    let decont = decontract_basis(basis);
+    let u_bs = decont.basis;
+    let c_mat = decont.contraction;
+    let n_uc = u_bs.n_ao;
+
+    let s_u_cart = compute_overlap(&u_bs);
+    let t_u_cart = compute_kinetic(&u_bs);
+    let v_u_cart = compute_nuclear(&u_bs, mol);
+    let w_u_cart = compute_w_nuc(&u_bs, mol);
+
+    // Optional Cartesian -> spherical projection in uncontracted space
+    let (s_u, t_u, v_u, w_u, u_sph_opt) = if spherical {
+        let (n_us, u_data) = calchem_basis::spherical::basis_cart_to_sph(&u_bs);
+        if n_us == n_uc {
+            (s_u_cart.clone(), t_u_cart.clone(), v_u_cart.clone(), w_u_cart.clone(), None)
+        } else {
+            let u_mat = Matrix2D {
+                rows: n_uc,
+                cols: n_us,
+                data: u_data,
+            };
+            let ut = transpose(&u_mat);
+            let s_s = matmul(&matmul(&ut, &s_u_cart), &u_mat);
+            let t_s = matmul(&matmul(&ut, &t_u_cart), &u_mat);
+            let v_s = matmul(&matmul(&ut, &v_u_cart), &u_mat);
+            let w_s = matmul(&matmul(&ut, &w_u_cart), &u_mat);
+            (s_s, t_s, v_s, w_s, Some(u_mat))
+        }
+    } else {
+        (s_u_cart.clone(), t_u_cart.clone(), v_u_cart.clone(), w_u_cart.clone(), None)
+    };
+
+    let a_l = build_preconditioned_ortho(&s_u, X2C_LINDEP_THRESH)?;
+    let a_s = build_preconditioned_ortho(&t_u, X2C_LINDEP_THRESH)?;
+    let m_l = a_l.cols;
+    let m_s = a_s.cols;
+    let a_l_t = transpose(&a_l);
+    let a_s_t = transpose(&a_s);
+
+    let mut v_o = matmul(&matmul(&a_l_t, &v_u), &a_l);
+    symmetrize(&mut v_o);
+    let mut t_o = matmul(&matmul(&a_l_t, &t_u), &a_l);
+    symmetrize(&mut t_o);
+    let t_ls = matmul(&matmul(&a_l_t, &t_u), &a_s);
+    let t_sl = transpose(&t_ls);
+    let mut w_o = matmul(&matmul(&a_s_t, &w_u), &a_s);
+    symmetrize(&mut w_o);
+
+    let two_c2 = 2.0 * c_light * c_light;
+    let inv_2c2 = 1.0 / two_c2;
+    let inv_4c2 = 0.5 * inv_2c2;
+    let inv_c2 = 2.0 * inv_2c2;
+    let sqrt2_c = std::f64::consts::SQRT_2 * c_light;
+
+    let tau_max = (0..m_l).map(|i| t_o.get(i, i).abs()).fold(0.0f64, f64::max);
+    if c_light >= 1.0e5 && (tau_max * inv_2c2) < 1e-6 {
+        // Non-relativistic limit: exact h_c = T_c + V_c, so d(E_1)/dR = Tr(P_u (T_u^R + V_u^R))
+        let p_u = matmul(&matmul(&c_mat, &p_sym), &transpose(&c_mat));
+        let z_mat = Matrix2D::zeros(n_uc, n_uc);
+        return Ok((u_bs, z_mat.clone(), p_u.clone(), p_u, z_mat));
+    }
+
+    // Forward pass: exact modified 1e Dirac matrix
+    let dim = m_l + m_s;
+    let mut h_d = Matrix2D::zeros(dim, dim);
+    for r in 0..m_l {
+        for c in 0..m_l {
+            h_d.set(r, c, v_o.get(r, c));
+        }
+    }
+    for r in 0..m_l {
+        for c in 0..m_s {
+            let val = sqrt2_c * t_ls.get(r, c);
+            h_d.set(r, m_l + c, val);
+            h_d.set(m_l + c, r, val);
+        }
+    }
+    for r in 0..m_s {
+        for c in 0..m_s {
+            let shift = if r == c { -two_c2 } else { 0.0 };
+            h_d.set(m_l + r, m_l + c, 0.5 * w_o.get(r, c) + shift);
+        }
+    }
+    symmetrize(&mut h_d);
+
+    let eig_d = eigh_symmetric(&h_d)?;
+    let mut z_l = Matrix2D::zeros(m_l, m_l);
+    let mut z_s_scaled = Matrix2D::zeros(m_s, m_l);
+    let mut z_neg = Matrix2D::zeros(dim, m_s);
+    let mut z_pos = Matrix2D::zeros(dim, m_l);
+    for j in 0..m_s {
+        for r in 0..dim {
+            z_neg.set(r, j, eig_d.eigenvectors.get(r, j));
+        }
+    }
+    for j in 0..m_l {
+        let col = m_s + j;
+        for r in 0..dim {
+            z_pos.set(r, j, eig_d.eigenvectors.get(r, col));
+        }
+        for r in 0..m_l {
+            z_l.set(r, j, eig_d.eigenvectors.get(r, col));
+        }
+        for r in 0..m_s {
+            z_s_scaled.set(r, j, sqrt2_c * eig_d.eigenvectors.get(m_l + r, col));
+        }
+    }
+    let x_tilde = right_divide_matrix(&z_s_scaled, &z_l)?;
+    let x_t = transpose(&x_tilde);
+    let xx = matmul(&x_t, &x_tilde);
+
+    let mut s_tilde = Matrix2D::identity(m_l);
+    for i in 0..m_l * m_l {
+        s_tilde.data[i] += inv_2c2 * xx.data[i];
+    }
+    symmetrize(&mut s_tilde);
+    let eig_s = eigh_symmetric(&s_tilde)?;
+    let q_s = &eig_s.eigenvectors;
+    let q_s_t = transpose(q_s);
+    let mut r_o = Matrix2D::zeros(m_l, m_l);
+    let mut inv_sqrt_lam = vec![0.0f64; m_l];
+    let mut sqrt_lam = vec![0.0f64; m_l];
+    for k in 0..m_l {
+        let ev = eig_s.eigenvalues[k];
+        if !ev.is_finite() || ev <= 0.0 {
+            return Err(CalcError::LinearAlgebra(format!(
+                "Non-positive eigenvalue ({ev:.3e}) in X2C renormalization metric S_tilde"
+            )));
+        }
+        sqrt_lam[k] = ev.sqrt();
+        inv_sqrt_lam[k] = 1.0 / sqrt_lam[k];
+        for r in 0..m_l {
+            let vr = q_s.get(r, k) * inv_sqrt_lam[k];
+            for c in r..m_l {
+                r_o.add_assign_at(r, c, vr * q_s.get(c, k));
+            }
+        }
+    }
+    for r in 0..m_l {
+        for c in (r + 1)..m_l {
+            r_o.set(c, r, r_o.get(r, c));
+        }
+    }
+
+    let tx = matmul(&t_ls, &x_tilde);
+    let xt_t = transpose(&tx);
+    let w_x = matmul(&w_o, &x_tilde);
+    let xwx = matmul(&x_t, &w_x);
+    let mut f_o = Matrix2D::zeros(m_l, m_l);
+    for i in 0..m_l * m_l {
+        f_o.data[i] = v_o.data[i] + tx.data[i] + xt_t.data[i] - xx.data[i] + inv_4c2 * xwx.data[i];
+    }
+    symmetrize(&mut f_o);
+    let mut h_o = matmul(&matmul(&r_o, &f_o), &r_o);
+    symmetrize(&mut h_o);
+
+    // Projection matrix P_c = A_L^T (U^T) S_u_cart C
+    let s_uc_c = matmul(&s_u_cart, &c_mat); // (n_uc x n_c)
+    let us_uc_c = if let Some(ref u_mat) = u_sph_opt {
+        matmul(&transpose(u_mat), &s_uc_c) // (n_us x n_c)
+    } else {
+        s_uc_c.clone()
+    };
+    let p_c = matmul(&a_l_t, &us_uc_c); // (m_l x n_c)
+
+    // Reverse pass:
+    // 1. E_1 = Tr(P_sym * P_c^T h_o P_c) = Tr((P_c P_sym P_c^T) * h_o)
+    let p_c_p = matmul(&p_c, &p_sym); // (m_l x n_c)
+    let mut h_o_bar = matmul(&p_c_p, &transpose(&p_c));
+    symmetrize(&mut h_o_bar);
+    let p_c_bar = {
+        let mut m = matmul(&h_o, &p_c_p);
+        for v in &mut m.data {
+            *v *= 2.0;
+        }
+        m
+    };
+
+    // 2. h_o = r_o f_o r_o
+    let mut f_o_bar = matmul(&matmul(&r_o, &h_o_bar), &r_o);
+    symmetrize(&mut f_o_bar);
+    let mut r_o_bar = matmul(&matmul(&h_o_bar, &r_o), &f_o);
+    for v in &mut r_o_bar.data {
+        *v *= 2.0;
+    }
+    symmetrize(&mut r_o_bar);
+
+    // 3. r_o = s_tilde^{-1/2} using exact Loewner Fréchet derivative:
+    //    L_{pq} = -1 / (sqrt(lam_p) * sqrt(lam_q) * (sqrt(lam_p) + sqrt(lam_q)))
+    let mut r_bar_eig = matmul(&matmul(&q_s_t, &r_o_bar), q_s);
+    for p in 0..m_l {
+        for q in 0..m_l {
+            let l_pq = -1.0 / (sqrt_lam[p] * sqrt_lam[q] * (sqrt_lam[p] + sqrt_lam[q]));
+            r_bar_eig.set(p, q, r_bar_eig.get(p, q) * l_pq);
+        }
+    }
+    let mut s_tilde_bar = matmul(&matmul(q_s, &r_bar_eig), &q_s_t);
+    symmetrize(&mut s_tilde_bar);
+
+    // 4. f_o and s_tilde -> V_o, T_LS, W_o, X_tilde
+    let mut v_o_bar = f_o_bar.clone();
+    let mut t_ls_bar = matmul(&f_o_bar, &x_t);
+    for v in &mut t_ls_bar.data {
+        *v *= 2.0;
+    }
+    let mut w_o_bar = matmul(&matmul(&x_tilde, &f_o_bar), &x_t);
+    for v in &mut w_o_bar.data {
+        *v *= inv_4c2;
+    }
+    symmetrize(&mut w_o_bar);
+
+    let x_sbar = matmul(&x_tilde, &s_tilde_bar);
+    let tsl_fbar = matmul(&t_sl, &f_o_bar);
+    let x_fbar = matmul(&x_tilde, &f_o_bar);
+    let wx_fbar = matmul(&w_x, &f_o_bar);
+    let mut x_bar = Matrix2D::zeros(m_s, m_l);
+    for i in 0..m_s * m_l {
+        x_bar.data[i] = inv_c2 * x_sbar.data[i] + 2.0 * tsl_fbar.data[i] - 2.0 * x_fbar.data[i]
+            + inv_2c2 * wx_fbar.data[i];
+    }
+
+    // 5. X_tilde = (sqrt2_c * Z_S) * Z_L^{-1}
+    let zl_inv = inv_matrix(&z_l)?;
+    let zs_sc_bar = matmul(&x_bar, &transpose(&zl_inv)); // (m_s x m_l)
+    let mut zl_bar = matmul(&x_t, &zs_sc_bar); // (m_l x m_l)
+    for v in &mut zl_bar.data {
+        *v = -*v;
+    }
+    let mut z_pos_bar = Matrix2D::zeros(dim, m_l);
+    for r in 0..m_l {
+        for j in 0..m_l {
+            z_pos_bar.set(r, j, zl_bar.get(r, j));
+        }
+    }
+    for r in 0..m_s {
+        for j in 0..m_l {
+            z_pos_bar.set(m_l + r, j, sqrt2_c * zs_sc_bar.get(r, j));
+        }
+    }
+
+    // 6. Positive-energy Dirac eigenvectors -> H_D_bar (only neg-pos block couples!)
+    let mut k_np = matmul(&transpose(&z_neg), &z_pos_bar); // (m_s x m_l)
+    for a in 0..m_s {
+        let ea = eig_d.eigenvalues[a];
+        for j in 0..m_l {
+            let ej = eig_d.eigenvalues[m_s + j];
+            k_np.set(a, j, k_np.get(a, j) / (ej - ea));
+        }
+    }
+    let mut h_d_bar = matmul(&matmul(&z_neg, &k_np), &transpose(&z_pos));
+    symmetrize(&mut h_d_bar);
+
+    for r in 0..m_l {
+        for c in 0..m_l {
+            v_o_bar.add_assign_at(r, c, h_d_bar.get(r, c));
+        }
+    }
+    symmetrize(&mut v_o_bar);
+    for r in 0..m_l {
+        for c in 0..m_s {
+            t_ls_bar.add_assign_at(r, c, 2.0 * sqrt2_c * h_d_bar.get(r, m_l + c));
+        }
+    }
+    for r in 0..m_s {
+        for c in 0..m_s {
+            w_o_bar.add_assign_at(r, c, 0.5 * h_d_bar.get(m_l + r, m_l + c));
+        }
+    }
+    symmetrize(&mut w_o_bar);
+
+    // 7. Backprop through V_o = A_L^T V_u A_L, T_LS = A_L^T T_u A_S, W_o = A_S^T W_u A_S, P_c
+    let mut v_u_bar = matmul(&matmul(&a_l, &v_o_bar), &a_l_t);
+    symmetrize(&mut v_u_bar);
+    let mut t_u_bar = matmul(&matmul(&a_l, &t_ls_bar), &a_s_t);
+    symmetrize(&mut t_u_bar);
+    let mut w_u_bar = matmul(&matmul(&a_s, &w_o_bar), &a_s_t);
+    symmetrize(&mut w_u_bar);
+
+    // Accumulate A_L_bar and A_S_bar
+    let v_al_vb = matmul(&matmul(&v_u, &a_l), &v_o_bar);
+    let t_as_tlst = matmul(&matmul(&t_u, &a_s), &transpose(&t_ls_bar));
+    let pc_term = matmul(&us_uc_c, &transpose(&p_c_bar));
+    let mut a_l_bar = Matrix2D::zeros(a_l.rows, m_l);
+    for i in 0..a_l.rows * m_l {
+        a_l_bar.data[i] = 2.0 * v_al_vb.data[i] + t_as_tlst.data[i] + pc_term.data[i];
+    }
+    let t_al_tls = matmul(&matmul(&t_u, &a_l), &t_ls_bar);
+    let w_as_wb = matmul(&matmul(&w_u, &a_s), &w_o_bar);
+    let mut a_s_bar = Matrix2D::zeros(a_s.rows, m_s);
+    for i in 0..a_s.rows * m_s {
+        a_s_bar.data[i] = t_al_tls.data[i] + 2.0 * w_as_wb.data[i];
+    }
+
+    // Exact gauge-fixed orthonormalization adjoints:
+    //   dA_L = -0.5 * A_L * (A_L^T dS_u A_L)
+    //   dA_S = -0.5 * A_S * (A_S^T dT_u A_S)
+    let mut m_al = matmul(&a_l_t, &a_l_bar);
+    symmetrize(&mut m_al);
+    let s_al_term = matmul(&matmul(&a_l, &m_al), &a_l_t);
+    let mut s_u_bar = Matrix2D::zeros(a_l.rows, a_l.rows);
+    for i in 0..s_u_bar.data.len() {
+        s_u_bar.data[i] = -0.5 * s_al_term.data[i];
+    }
+    symmetrize(&mut s_u_bar);
+
+    let mut m_as = matmul(&a_s_t, &a_s_bar);
+    symmetrize(&mut m_as);
+    let t_as_term = matmul(&matmul(&a_s, &m_as), &a_s_t);
+    for i in 0..t_u_bar.data.len() {
+        t_u_bar.data[i] -= 0.5 * t_as_term.data[i];
+    }
+    symmetrize(&mut t_u_bar);
+
+    // Map adjoints back to uncontracted Cartesian space (and add direct S_u_cart term from P_c)
+    let a_l_p_c_bar = matmul(&a_l, &p_c_bar); // (n_us_or_nc x n_c)
+    let (mut s_cart_bar, t_cart_bar, v_cart_bar, w_cart_bar) = if let Some(ref u_mat) = u_sph_opt {
+        let ut = transpose(u_mat);
+        let s_direct = matmul(&matmul(u_mat, &a_l_p_c_bar), &transpose(&c_mat));
+        let mut s_cb = matmul(&matmul(u_mat, &s_u_bar), &ut);
+        for i in 0..s_cb.data.len() {
+            s_cb.data[i] += s_direct.data[i];
+        }
+        symmetrize(&mut s_cb);
+        let mut t_cb = matmul(&matmul(u_mat, &t_u_bar), &ut);
+        symmetrize(&mut t_cb);
+        let mut v_cb = matmul(&matmul(u_mat, &v_u_bar), &ut);
+        symmetrize(&mut v_cb);
+        let mut w_cb = matmul(&matmul(u_mat, &w_u_bar), &ut);
+        symmetrize(&mut w_cb);
+        (s_cb, t_cb, v_cb, w_cb)
+    } else {
+        let s_direct = matmul(&a_l_p_c_bar, &transpose(&c_mat));
+        for i in 0..s_u_bar.data.len() {
+            s_u_bar.data[i] += s_direct.data[i];
+        }
+        symmetrize(&mut s_u_bar);
+        (s_u_bar, t_u_bar, v_u_bar, w_u_bar)
+    };
+    symmetrize(&mut s_cart_bar);
+
+    Ok((u_bs, s_cart_bar, t_cart_bar, v_cart_bar, w_cart_bar))
+}
+
+/// Evaluates the exact all-electron `SFX2C-1e` one-electron nuclear energy gradient
+/// `d/dR_A Tr(P_AO * h^{SFX2C-1e})` (Eh/Bohr) using a single $O(1)$ adjoint pass followed
+/// by a Rayon-parallel shell-pair contraction over `(S_u^R, T_u^R, V_u^R, W_u^R)`.
+pub fn compute_sfx2c1e_gradient(
+    basis: &BasisSet,
+    mol: &Molecule,
+    p_ao: &Matrix2D,
+    c_light: f64,
+    spherical: bool,
+) -> Result<Vec<[f64; 3]>, CalcError> {
+    let n_atoms = mol.atoms.len();
+    if n_atoms <= 1 {
+        return Ok(vec![[0.0; 3]; n_atoms]);
+    }
+
+    let (u_bs, s_bar, t_bar, v_bar, w_bar) =
+        compute_sfx2c1e_adjoint_weights(basis, mol, p_ao, c_light, spherical)?;
+
+    let n_shells = u_bs.shells.len();
+    let pairs: Vec<(usize, usize)> = (0..n_shells)
+        .flat_map(|a| (0..=a).map(move |b| (a, b)))
+        .collect();
+    let charges: Vec<f64> = mol.atoms.iter().map(|a| a.z as f64).collect();
+
+    let grad = pairs
+        .into_par_iter()
+        .fold(
+            || vec![[0.0f64; 3]; n_atoms],
+            |mut local_grad, (a_sh, b_sh)| {
+                let sh_a = &u_bs.shells[a_sh];
+                let sh_b = &u_bs.shells[b_sh];
+                let comps_a = sh_a.components();
+                let comps_b = sh_b.components();
+                let na = comps_a.len();
+                let nb = comps_b.len();
+                let off_a = sh_a.ao_offset;
+                let off_b = sh_b.ao_offset;
+                let deg = if a_sh == b_sh { 1.0 } else { 2.0 };
+                let nab = na * nb;
+
+                let mut s_blk = [0.0f64; 225];
+                let mut t_blk = [0.0f64; 225];
+                let mut v_blk = [0.0f64; 225];
+                let mut w_blk = [0.0f64; 225];
+                let mut s_max = 0.0f64;
+                let mut t_max = 0.0f64;
+                let mut v_max = 0.0f64;
+                let mut w_max = 0.0f64;
+
+                for ia in 0..na {
+                    let mu = off_a + ia;
+                    for ib in 0..nb {
+                        let nu = off_b + ib;
+                        let idx = ia * nb + ib;
+                        let sv = deg * s_bar.get(mu, nu);
+                        let tv = deg * t_bar.get(mu, nu);
+                        let vv = deg * v_bar.get(mu, nu);
+                        let wv = deg * w_bar.get(mu, nu);
+                        s_blk[idx] = sv;
+                        t_blk[idx] = tv;
+                        v_blk[idx] = vv;
+                        w_blk[idx] = wv;
+                        s_max = s_max.max(sv.abs());
+                        t_max = t_max.max(tv.abs());
+                        v_max = v_max.max(vv.abs());
+                        w_max = w_max.max(wv.abs());
+                    }
+                }
+                if s_max < 1e-22 && t_max < 1e-22 && v_max < 1e-22 && w_max < 1e-22 {
+                    return local_grad;
+                }
+
+                let atom_a = sh_a.atom_index;
+                let atom_b = sh_b.atom_index;
+                let same_ab = atom_a == atom_b;
+                let max_m_v = (sh_a.shell_type.angular_momentum()
+                    + sh_b.shell_type.angular_momentum()
+                    + 1) as usize;
+                let max_m_w = (sh_a.shell_type.angular_momentum()
+                    + sh_b.shell_type.angular_momentum()
+                    + 3) as usize;
+                let mut boys_vals = [0.0f64; 20];
+
+                let pa = &sh_a.primitives[0];
+                let pb = &sh_b.primitives[0];
+                let pair = GaussianPair::new(pa.exponent, sh_a.center, pb.exponent, sh_b.center);
+                if pair.kab < 1e-20 {
+                    return local_grad;
+                }
+
+                let mut wa = [0.0f64; 15];
+                let mut wb = [0.0f64; 15];
+                for (ia, &ca) in comps_a.iter().enumerate() {
+                    wa[ia] = pa.coeff * sh_a.primitive_norm_for(0, ca);
+                }
+                for (ib, &cb) in comps_b.iter().enumerate() {
+                    wb[ib] = pb.coeff * sh_b.primitive_norm_for(0, cb);
+                }
+
+                if !same_ab && (s_max >= 1e-22 || t_max >= 1e-22) {
+                    for (ia, &ca) in comps_a.iter().enumerate() {
+                        for (ib, &cb) in comps_b.iter().enumerate() {
+                            let idx = ia * nb + ib;
+                            let norm_ab = wa[ia] * wb[ib];
+                            let sw = s_blk[idx] * norm_ab;
+                            let tw = t_blk[idx] * norm_ab;
+                            if sw.abs() < 1e-22 && tw.abs() < 1e-22 {
+                                continue;
+                            }
+                            for axis in 0..3 {
+                                let mut f = 0.0;
+                                if sw.abs() >= 1e-22 {
+                                    f += sw
+                                        * prim_overlap_deriv_a(ca, cb, pa.exponent, axis, &pair);
+                                }
+                                if tw.abs() >= 1e-22 {
+                                    f += tw
+                                        * prim_kinetic_deriv_a(
+                                            ca,
+                                            cb,
+                                            pa.exponent,
+                                            pb.exponent,
+                                            axis,
+                                            &pair,
+                                        );
+                                }
+                                local_grad[atom_a][axis] += f;
+                                local_grad[atom_b][axis] -= f;
+                            }
+                        }
+                    }
+                }
+
+                if (v_max >= 1e-22 || w_max >= 1e-22) && nab > 0 {
+                    let need_w = w_max >= 1e-22;
+                    let max_m = if need_w { max_m_w } else { max_m_v };
+                    for (k_idx, (nuc, &z_k)) in mol.atoms.iter().zip(charges.iter()).enumerate() {
+                        if z_k == 0.0 || (same_ab && atom_a == k_idx) {
+                            continue;
+                        }
+                        let c_k = nuc.position_bohr;
+                        let dx = pair.p[0] - c_k[0];
+                        let dy = pair.p[1] - c_k[1];
+                        let dz = pair.p[2] - c_k[2];
+                        boys_batch(
+                            max_m,
+                            pair.gamma * (dx * dx + dy * dy + dz * dz),
+                            &mut boys_vals[..=max_m],
+                        );
+                        let bv = &boys_vals[..=max_m];
+
+                        for (ia, &ca) in comps_a.iter().enumerate() {
+                            for (ib, &cb) in comps_b.iter().enumerate() {
+                                let idx = ia * nb + ib;
+                                let n_z = wa[ia] * wb[ib] * z_k;
+                                let vw = v_blk[idx] * n_z;
+                                let ww = w_blk[idx] * n_z;
+                                if vw.abs() < 1e-22 && ww.abs() < 1e-22 {
+                                    continue;
+                                }
+                                let do_v = vw.abs() >= 1e-22;
+                                let do_w = ww.abs() >= 1e-22;
+                                if same_ab {
+                                    for axis in 0..3 {
+                                        let mut f = 0.0;
+                                        if do_v {
+                                            let da = prim_nuclear_deriv_a(
+                                                ca, cb, pa.exponent, axis, &pair, c_k, bv,
+                                            );
+                                            let db = prim_nuclear_deriv_b(
+                                                ca, cb, pb.exponent, axis, &pair, c_k, bv,
+                                            );
+                                            f += vw * (da + db);
+                                        }
+                                        if do_w {
+                                            let da = prim_w_deriv_a(
+                                                ca, cb, pa.exponent, pb.exponent, axis, &pair, c_k,
+                                                bv,
+                                            );
+                                            let db = prim_w_deriv_b(
+                                                ca, cb, pa.exponent, pb.exponent, axis, &pair, c_k,
+                                                bv,
+                                            );
+                                            f += ww * (da + db);
+                                        }
+                                        local_grad[atom_a][axis] -= f;
+                                        local_grad[k_idx][axis] += f;
+                                    }
+                                } else if atom_a == k_idx {
+                                    for axis in 0..3 {
+                                        let mut fb = 0.0;
+                                        if do_v {
+                                            fb += vw
+                                                * prim_nuclear_deriv_b(
+                                                    ca, cb, pb.exponent, axis, &pair, c_k, bv,
+                                                );
+                                        }
+                                        if do_w {
+                                            fb += ww
+                                                * prim_w_deriv_b(
+                                                    ca, cb, pa.exponent, pb.exponent, axis, &pair,
+                                                    c_k, bv,
+                                                );
+                                        }
+                                        local_grad[atom_b][axis] -= fb;
+                                        local_grad[k_idx][axis] += fb;
+                                    }
+                                } else if atom_b == k_idx {
+                                    for axis in 0..3 {
+                                        let mut fa = 0.0;
+                                        if do_v {
+                                            fa += vw
+                                                * prim_nuclear_deriv_a(
+                                                    ca, cb, pa.exponent, axis, &pair, c_k, bv,
+                                                );
+                                        }
+                                        if do_w {
+                                            fa += ww
+                                                * prim_w_deriv_a(
+                                                    ca, cb, pa.exponent, pb.exponent, axis, &pair,
+                                                    c_k, bv,
+                                                );
+                                        }
+                                        local_grad[atom_a][axis] -= fa;
+                                        local_grad[k_idx][axis] += fa;
+                                    }
+                                } else {
+                                    for axis in 0..3 {
+                                        let mut fa = 0.0;
+                                        let mut fb = 0.0;
+                                        if do_v {
+                                            fa -= vw
+                                                * prim_nuclear_deriv_a(
+                                                    ca, cb, pa.exponent, axis, &pair, c_k, bv,
+                                                );
+                                            fb -= vw
+                                                * prim_nuclear_deriv_b(
+                                                    ca, cb, pb.exponent, axis, &pair, c_k, bv,
+                                                );
+                                        }
+                                        if do_w {
+                                            fa -= ww
+                                                * prim_w_deriv_a(
+                                                    ca, cb, pa.exponent, pb.exponent, axis, &pair,
+                                                    c_k, bv,
+                                                );
+                                            fb -= ww
+                                                * prim_w_deriv_b(
+                                                    ca, cb, pa.exponent, pb.exponent, axis, &pair,
+                                                    c_k, bv,
+                                                );
+                                        }
+                                        local_grad[atom_a][axis] += fa;
+                                        local_grad[atom_b][axis] += fb;
+                                        local_grad[k_idx][axis] -= fa + fb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                local_grad
+            },
+        )
+        .reduce(
+            || vec![[0.0f64; 3]; n_atoms],
+            |mut a, b| {
+                for i in 0..n_atoms {
+                    for q in 0..3 {
+                        a[i][q] += b[i][q];
+                    }
+                }
+                a
+            },
+        );
+    Ok(grad)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +1585,68 @@ mod tests {
         );
         let bs = BasisSet::from_name("lanl2dz", &hbr).unwrap();
         assert!(compute_sfx2c1e_hcore(&bs, &hbr).is_err());
+        let p = Matrix2D::identity(bs.n_ao);
+        assert!(compute_sfx2c1e_gradient(&bs, &hbr, &p, SPEED_OF_LIGHT_AU, false).is_err());
+    }
+
+    #[test]
+    fn test_sfx2c1e_adjoint_gradient_vs_4pt_fd() {
+        let mol = Molecule::new(
+            vec![
+                Atom::from_angstrom("O", [0.0, 0.0, 0.1173]).unwrap(),
+                Atom::from_angstrom("H", [0.0, 0.7572, -0.4692]).unwrap(),
+                Atom::from_angstrom("H", [0.0, -0.7572, -0.4692]).unwrap(),
+            ],
+            0,
+            1,
+        );
+        let bs = BasisSet::from_name("def2-svp", &mol).unwrap();
+        let n = bs.n_ao;
+        let mut p_ao = Matrix2D::zeros(n, n);
+        for r in 0..n {
+            p_ao.set(r, r, 0.8 + 0.05 * ((r % 5) as f64));
+            for c in (r + 1)..n {
+                let v = 0.04 * ((r * 7 + c * 3) as f64).sin();
+                p_ao.set(r, c, v);
+                p_ao.set(c, r, v);
+            }
+        }
+        let h_step = 2.0e-3_f64;
+
+        for &spherical in &[false, true] {
+            let g_ana =
+                compute_sfx2c1e_gradient(&bs, &mol, &p_ao, SPEED_OF_LIGHT_AU, spherical).unwrap();
+            let eval_e = |atom_idx: usize, axis: usize, delta: f64| -> f64 {
+                let mut atoms = mol.atoms.clone();
+                atoms[atom_idx].position_bohr[axis] += delta;
+                let m = Molecule::new(atoms, mol.charge, mol.multiplicity);
+                let b = BasisSet::from_name("def2-svp", &m).unwrap();
+                let h = compute_sfx2c1e_hcore_full(&b, &m, SPEED_OF_LIGHT_AU, spherical).unwrap();
+                let mut tr = 0.0;
+                for i in 0..n * n {
+                    tr += p_ao.data[i] * h.data[i];
+                }
+                tr
+            };
+            let mut max_err = 0.0f64;
+            for a in 0..mol.atoms.len() {
+                for q in 0..3 {
+                    let ep1 = eval_e(a, q, h_step);
+                    let em1 = eval_e(a, q, -h_step);
+                    let ep2 = eval_e(a, q, 2.0 * h_step);
+                    let em2 = eval_e(a, q, -2.0 * h_step);
+                    let g_fd = (-ep2 + 8.0 * ep1 - 8.0 * em1 + em2) / (12.0 * h_step);
+                    let err = (g_ana[a][q] - g_fd).abs();
+                    if err > max_err {
+                        max_err = err;
+                    }
+                }
+            }
+            eprintln!("[SFX2C-1e 1e grad FD] H2O def2-SVP spherical={spherical} max_err={max_err:.3e}");
+            assert!(
+                max_err < 1e-8,
+                "SFX2C-1e adjoint grad vs 4pt FD failed (spherical={spherical}): max_err={max_err:.3e}"
+            );
+        }
     }
 }
