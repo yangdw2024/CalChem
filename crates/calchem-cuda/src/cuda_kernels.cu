@@ -16982,6 +16982,35 @@ extern "C" __global__ void df_transpose_qnf_to_nqf_kernel(
     dst[dst_idx] = src[idx];
 }
 
+// Gathers symmetric submatrices raw_out[cl, r, c] = pao_pao[fit_ids[cl], sym(dom_ids[r], dom_ids[c])]
+// directly inside GDDR7 VRAM so DLPNO-CCSD(T0) incurs zero per-triple PCIe traffic.
+extern "C" __global__ void dlpno_gather_sym_submatrix_batch_kernel(
+    const double* __restrict__ pao_pao,
+    const int* __restrict__ fit_ids,
+    const int* __restrict__ dom_ids,
+    double* __restrict__ raw_out,
+    unsigned long long n_pao_sym,
+    int cq_len,
+    int n_dom
+) {
+    const int cl = (int)blockIdx.y;
+    const int r = (int)blockIdx.x;
+    if (cl >= cq_len || r >= n_dom) return;
+    const int gq = fit_ids[cl];
+    const int pr = dom_ids[r];
+    const double* __restrict__ src = pao_pao + (size_t)gq * (size_t)n_pao_sym;
+    double* __restrict__ dst_row =
+        raw_out + ((size_t)cl * (size_t)n_dom + (size_t)r) * (size_t)n_dom;
+    const size_t pr_base = (size_t)pr * (size_t)(pr + 1) / 2;
+    for (int c = (int)threadIdx.x; c < n_dom; c += (int)blockDim.x) {
+        const int pc = dom_ids[c];
+        const size_t off = (pr >= pc)
+            ? (pr_base + (size_t)pc)
+            : ((size_t)pc * (size_t)(pc + 1) / 2 + (size_t)pr);
+        dst_row[c] = src[off];
+    }
+}
+
 static constexpr int WL_GIAO_SP    = 0;
 static constexpr int WL_GIAO_SP_32 = 1;
 static constexpr int WL_GIAO_D     = 2;
@@ -18537,6 +18566,7 @@ struct CudaDriverApi {
     void* fn_grad4c_d_f32 = nullptr;
     void* fn_grad4c_f = nullptr;
     void* fn_df_transpose_qnf = nullptr;
+    void* fn_dlpno_gather_sym_batch = nullptr;
     void* fn_giao_2e_filter = nullptr;
     void* fn_giao_2e_sp = nullptr;
     void* fn_giao_2e_sp_f32 = nullptr;
@@ -18704,6 +18734,7 @@ struct CudaDriverApi {
         fn_vxc_grad_force = fn_vxc_grad_force_mgga = fn_rij_grad_v = fn_rij_grad_3c = nullptr;
         fn_grad4c_filter = fn_grad4c_ssss = fn_grad4c_sp = fn_grad4c_sp_f32 = fn_grad4c_d = fn_grad4c_d_f32 = fn_grad4c_f = nullptr;
         fn_df_transpose_qnf = nullptr;
+        fn_dlpno_gather_sym_batch = nullptr;
         fn_giao_2e_filter = fn_giao_2e_sp = fn_giao_2e_sp_f32 = fn_giao_2e_d = fn_giao_2e_d_f32 = fn_giao_2e_f = nullptr;
         fn_somf_2e_filter = fn_somf_2e_sp = fn_somf_2e_d = nullptr;
         fn_cosx_contract_sp = fn_cosx_contract_d = fn_cosx_contract_f = nullptr;
@@ -18958,6 +18989,7 @@ struct CudaDriverApi {
         cuModuleGetFunction(&fn_grad4c_d_f32, rij_mod, "grad4c_eval_d_f32_kernel");
         cuModuleGetFunction(&fn_grad4c_f, rij_mod, "grad4c_eval_f_f64_kernel");
         cuModuleGetFunction(&fn_df_transpose_qnf, rij_mod, "df_transpose_qnf_to_nqf_kernel");
+        cuModuleGetFunction(&fn_dlpno_gather_sym_batch, rij_mod, "dlpno_gather_sym_submatrix_batch_kernel");
         cuModuleGetFunction(&fn_giao_2e_filter, rij_mod, "giao_2e_filter_kernel");
         cuModuleGetFunction(&fn_giao_2e_sp, rij_mod, "giao_2e_sp_f64_kernel");
         cuModuleGetFunction(&fn_giao_2e_sp_f32, rij_mod, "giao_2e_sp_f32_kernel");
@@ -26303,6 +26335,43 @@ extern "C" int calchem_cuda_transpose_qnf_to_nqf(
     unsigned int grid = (unsigned int)((total + block - 1) / block);
     void* params[5] = { &d_in, &d_out, &q_len, &n, &nf };
     if (g_drv.cuLaunchKernel(g_drv.fn_df_transpose_qnf, grid, 1, 1, block, 1, 1, 0, nullptr, params, nullptr) != 0) {
+        return -5;
+    }
+    return 0;
+}
+
+extern "C" int calchem_cuda_gather_sym_submatrix_batch(
+    uint64_t d_pao_pao,
+    uint64_t d_fit_ids,
+    uint64_t d_dom_ids,
+    uint64_t d_raw_out,
+    uint64_t n_pao_sym,
+    int cq_len,
+    int n_dom
+) {
+    if (!d_pao_pao || !d_fit_ids || !d_dom_ids || !d_raw_out) return -1;
+    if (n_pao_sym == 0 || cq_len <= 0 || n_dom <= 0) return -1;
+    if (cq_len > 65535 || n_dom > 65535) return -2;
+    if (!g_drv.bind_context()) return -3;
+    if (!g_drv.ensure_kernels() || !g_drv.fn_dlpno_gather_sym_batch) return -5;
+    const unsigned int block = (n_dom <= 128) ? 128 : 256;
+    unsigned long long n_sym_ull = (unsigned long long)n_pao_sym;
+    void* params[7] = {
+        &d_pao_pao, &d_fit_ids, &d_dom_ids, &d_raw_out, &n_sym_ull, &cq_len, &n_dom
+    };
+    if (g_drv.cuLaunchKernel(
+            g_drv.fn_dlpno_gather_sym_batch,
+            (unsigned int)n_dom,
+            (unsigned int)cq_len,
+            1,
+            block,
+            1,
+            1,
+            0,
+            nullptr,
+            params,
+            nullptr
+        ) != 0) {
         return -5;
     }
     return 0;

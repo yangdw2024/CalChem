@@ -151,6 +151,7 @@ fn test_df_rhf_and_shared_ri_mp2_parity() {
         conv_density: 1e-9,
         spherical: true,
         use_df_jk: true,
+        jk_aux_basis: Some("rifit".into()),
         use_gpu: false,
         ..Default::default()
     };

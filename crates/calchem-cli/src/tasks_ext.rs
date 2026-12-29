@@ -920,6 +920,7 @@ pub(crate) fn run_crystal_embed_cli(cli: &CliArgs) -> Result<(), String> {
         spherical: cli.spherical,
         use_cosx: cli.cosx,
         use_df_jk: cli.df_scf,
+        jk_aux_basis: cli.jk_aux_basis.clone(),
         cosx_grid: cli.cosx_grid,
         lindep_thresh: cli.lindep_thresh,
         relativistic: cli.relativistic,

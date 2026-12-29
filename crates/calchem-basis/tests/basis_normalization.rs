@@ -210,6 +210,50 @@ fn test_load_def2_jfit_elements_and_out_of_range() {
 }
 
 #[test]
+fn test_load_def2_jkfit_and_tzvp_rifit_g_shells_and_orca_counts() {
+    use calchem_basis::{load_def2_jkfit_for_element, load_def2_tzvp_rifit_for_element, ShellType};
+
+    let sph_count = |loader: fn(u8) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>>,
+                     atoms: &[(u8, usize)]|
+     -> usize {
+        atoms
+            .iter()
+            .map(|&(z, n)| {
+                let sh = loader(z).expect("element missing");
+                let per_atom: usize = sh.iter().map(|(st, _, _)| st.n_ao_spherical()).sum();
+                per_atom * n
+            })
+            .sum()
+    };
+
+    // Exact ORCA 6.1.1 def2/JK and def2-TZVP/C spherical counts
+    assert_eq!(sph_count(load_def2_jkfit_for_element, &[(8, 2), (1, 4)]), 226);
+    assert_eq!(sph_count(load_def2_tzvp_rifit_for_element, &[(8, 2), (1, 4)]), 212);
+    assert_eq!(sph_count(load_def2_jkfit_for_element, &[(6, 12), (1, 12)]), 1116);
+    assert_eq!(sph_count(load_def2_tzvp_rifit_for_element, &[(6, 12), (1, 12)]), 1092);
+    assert_eq!(
+        sph_count(load_def2_jkfit_for_element, &[(6, 8), (7, 4), (8, 2), (1, 10)]),
+        1242
+    );
+    assert_eq!(
+        sph_count(load_def2_tzvp_rifit_for_element, &[(6, 8), (7, 4), (8, 2), (1, 10)]),
+        1214
+    );
+    assert_eq!(
+        sph_count(load_def2_jkfit_for_element, &[(6, 22), (16, 2), (1, 12)]),
+        2122
+    );
+
+    // G-shells (L=4) must be present for heavy elements in both JKFIT and TZVP/C
+    for z in [6u8, 7, 8, 16] {
+        let jk = load_def2_jkfit_for_element(z).unwrap();
+        let ri = load_def2_tzvp_rifit_for_element(z).unwrap();
+        assert!(jk.iter().any(|(st, _, _)| *st == ShellType::G));
+        assert!(ri.iter().any(|(st, _, _)| *st == ShellType::G));
+    }
+}
+
+#[test]
 fn test_valence_ecp_and_geometry_validation_errors() {
     let empty_mol = Molecule::new(vec![], 0, 1);
     assert!(matches!(

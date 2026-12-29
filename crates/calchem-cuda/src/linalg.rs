@@ -33,6 +33,15 @@ mod gpu {
             n: i32,
             nf: i32,
         ) -> i32;
+        fn calchem_cuda_gather_sym_submatrix_batch(
+            d_pao_pao: u64,
+            d_fit_ids: u64,
+            d_dom_ids: u64,
+            d_raw_out: u64,
+            n_pao_sym: u64,
+            cq_len: i32,
+            n_dom: i32,
+        ) -> i32;
     }
 
     type FnCublasCreate = unsafe extern "C" fn(*mut *mut c_void) -> i32;
@@ -1324,6 +1333,109 @@ mod gpu {
             ) == 0
         }
     }
+
+    /// Persistent GPU buffer of `i32` elements (for VRAM-resident gather index arrays).
+    pub struct GpuBufI32 {
+        ptr: u64,
+        len: usize,
+    }
+
+    impl GpuBufI32 {
+        pub fn alloc(len: usize) -> Option<Self> {
+            let bytes = len.checked_mul(4)?;
+            if bytes == 0 {
+                return Some(Self { ptr: 0, len: 0 });
+            }
+            if !fits_gpu_budget(bytes) {
+                return None;
+            }
+            let mut ptr = 0u64;
+            let rc = unsafe { calchem_cuda_mem_alloc(&mut ptr, bytes) };
+            if rc != 0 || ptr == 0 {
+                return None;
+            }
+            Some(Self { ptr, len })
+        }
+
+        pub fn upload_slice(&self, offset: usize, src: &[i32]) -> bool {
+            if src.is_empty() {
+                return true;
+            }
+            if offset.saturating_add(src.len()) > self.len {
+                return false;
+            }
+            let Some(byte_off) = offset.checked_mul(4) else {
+                return false;
+            };
+            let Some(bytes) = src.len().checked_mul(4) else {
+                return false;
+            };
+            unsafe {
+                calchem_cuda_memcpy_htod(
+                    self.ptr.wrapping_add(byte_off as u64),
+                    src.as_ptr() as *const c_void,
+                    bytes,
+                ) == 0
+            }
+        }
+
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+    }
+
+    impl Drop for GpuBufI32 {
+        fn drop(&mut self) {
+            if self.ptr != 0 {
+                unsafe {
+                    let _ = calchem_cuda_mem_free(self.ptr);
+                }
+            }
+        }
+    }
+
+    /// Gathers `cq_len` symmetric `(n_dom, n_dom)` submatrices from VRAM-resident packed
+    /// lower-triangular `pao_pao` (`n_aux_sph * n_pao_sym`) with zero PCIe traffic.
+    pub fn gather_sym_submatrix_batch_dev(
+        pao_pao: &GpuBuf,
+        fit_ids: &GpuBufI32,
+        dom_ids: &GpuBufI32,
+        raw_out: &GpuBuf,
+        n_pao_sym: usize,
+        cq_len: usize,
+        n_dom: usize,
+    ) -> bool {
+        let Some(out_need) = cq_len.checked_mul(n_dom).and_then(|v| v.checked_mul(n_dom)) else {
+            return false;
+        };
+        if out_need == 0
+            || n_pao_sym == 0
+            || fit_ids.len() < cq_len
+            || dom_ids.len() < n_dom
+            || raw_out.len() < out_need
+            || cq_len > 65535
+            || n_dom > 65535
+        {
+            return false;
+        }
+        unsafe {
+            calchem_cuda_gather_sym_submatrix_batch(
+                pao_pao.as_dev_ptr(),
+                fit_ids.ptr,
+                dom_ids.ptr,
+                raw_out.as_dev_ptr(),
+                n_pao_sym as u64,
+                cq_len as i32,
+                n_dom as i32,
+            ) == 0
+        }
+    }
 }
 
 #[cfg(no_cuda)]
@@ -1447,13 +1559,47 @@ mod gpu {
     ) -> bool {
         false
     }
+
+    pub struct GpuBufI32;
+
+    impl GpuBufI32 {
+        pub fn alloc(_len: usize) -> Option<Self> {
+            None
+        }
+
+        pub fn upload_slice(&self, _offset: usize, _src: &[i32]) -> bool {
+            false
+        }
+
+        #[inline]
+        pub fn len(&self) -> usize {
+            0
+        }
+
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            true
+        }
+    }
+
+    pub fn gather_sym_submatrix_batch_dev(
+        _pao_pao: &GpuBuf,
+        _fit_ids: &GpuBufI32,
+        _dom_ids: &GpuBufI32,
+        _raw_out: &GpuBuf,
+        _n_pao_sym: usize,
+        _cq_len: usize,
+        _n_dom: usize,
+    ) -> bool {
+        false
+    }
 }
 
 pub use gpu::{
     cublas_dgemm_dev, cublas_dgemm_row_major, cublas_dgemm_strided_batched_dev,
     cublas_sgemm_dev, cublas_sgemm_row_major, cublas_sgemm_strided_batched_dev,
-    cusolver_dsyevd, cusolver_dsygvd, is_gpu_linalg_available, transpose_qnf_to_nqf_dev,
-    GpuBuf, GpuBufF32,
+    cusolver_dsyevd, cusolver_dsygvd, gather_sym_submatrix_batch_dev, is_gpu_linalg_available,
+    transpose_qnf_to_nqf_dev, GpuBuf, GpuBufF32, GpuBufI32,
 };
 
 #[cfg(test)]

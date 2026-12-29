@@ -167,6 +167,7 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
         spherical: cli.spherical,
         use_cosx: cli.cosx,
         use_df_jk: cli.df_scf,
+        jk_aux_basis: cli.jk_aux_basis.clone(),
         cosx_grid: cli.cosx_grid,
         lindep_thresh: cli.lindep_thresh,
         relativistic: cli.relativistic,
@@ -1714,10 +1715,14 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
                 }
             }
             if is_dlpno && cli.task == Task::Energy {
+                // Reuse SCF DF-JK tensor only if it was built with a correlation (/C) rifit basis;
+                // otherwise DLPNO builds the proper /C auxiliary basis (keeping /JK and /C separated).
                 let shared_df_jk = if custom_aux.is_none() {
                     match &point {
                         GasPoint::Restricted(_, _, eng) | GasPoint::Unrestricted(_, _, eng) => {
-                            eng.df_jk.clone()
+                            eng.df_jk.clone().filter(|df| {
+                                df.aux_basis.name.to_ascii_lowercase().contains("rifit")
+                            })
                         }
                     }
                 } else {
@@ -1830,7 +1835,9 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
                 let shared_df_jk = if custom_aux.is_none() {
                     match &point {
                         GasPoint::Restricted(_, _, eng) | GasPoint::Unrestricted(_, _, eng) => {
-                            eng.df_jk.clone()
+                            eng.df_jk.clone().filter(|df| {
+                                df.aux_basis.name.to_ascii_lowercase().contains("rifit")
+                            })
                         }
                     }
                 } else {
@@ -1959,7 +1966,9 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
                             !cli.full_core,
                             opts.use_gpu,
                             if custom_aux.is_none() {
-                                eng.df_jk.as_deref()
+                                eng.df_jk.as_deref().filter(|df| {
+                                    df.aux_basis.name.to_ascii_lowercase().contains("rifit")
+                                })
                             } else {
                                 None
                             },
@@ -1988,7 +1997,9 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
                             !cli.full_core,
                             opts.use_gpu,
                             if custom_aux.is_none() {
-                                eng.df_jk.as_deref()
+                                eng.df_jk.as_deref().filter(|df| {
+                                    df.aux_basis.name.to_ascii_lowercase().contains("rifit")
+                                })
                             } else {
                                 None
                             },

@@ -144,7 +144,12 @@ impl RksFockBuilder {
                     "DF-JK (--df-scf/--rijk) cannot be combined with --cosx/--rijcosx".into(),
                 ));
             }
-            let df = DfJkEngine::new(mol, basis, opts.use_gpu)?;
+            let df = DfJkEngine::new_with_jk_aux(
+                mol,
+                basis,
+                opts.jk_aux_basis.as_deref(),
+                opts.use_gpu,
+            )?;
             return Ok(Self::DfJk(Arc::new(df)));
         }
         Self::with_jfit_and_cosx_stages(
@@ -692,7 +697,12 @@ impl UksFockBuilder {
                     "DF-JK (--df-scf/--rijk) cannot be combined with --cosx/--rijcosx".into(),
                 ));
             }
-            let df = DfJkEngine::new(mol, basis, opts.use_gpu)?;
+            let df = DfJkEngine::new_with_jk_aux(
+                mol,
+                basis,
+                opts.jk_aux_basis.as_deref(),
+                opts.use_gpu,
+            )?;
             return Ok(Self::DfJk(Arc::new(df)));
         }
         Self::with_jfit_and_cosx_stages(

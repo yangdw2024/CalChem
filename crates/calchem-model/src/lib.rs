@@ -360,6 +360,10 @@ pub struct ScfOptions {
     /// Opt-in fused Density-Fitted Coulomb + Exact Exchange (`DF-RHF` / `RI-JK`, `--df-scf` / `--rijk`).
     #[serde(default)]
     pub use_df_jk: bool,
+    /// Optional explicit auxiliary basis override for DF-JK SCF (`--jk-aux-basis`).
+    /// When `None`, defaults to `def2-universal-jkfit` (`def2/JK`, Weigend 2008).
+    #[serde(default)]
+    pub jk_aux_basis: Option<String>,
     /// Quadrature grid density for COSX exchange evaluation.
     #[serde(default)]
     pub cosx_grid: CosxGridLevel,
@@ -390,6 +394,7 @@ impl Default for ScfOptions {
             spherical: false,
             use_cosx: false,
             use_df_jk: false,
+            jk_aux_basis: None,
             cosx_grid: CosxGridLevel::Medium,
             lindep_thresh: default_lindep_thresh(),
             relativistic: RelativisticMode::None,

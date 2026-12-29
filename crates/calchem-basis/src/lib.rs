@@ -24,6 +24,7 @@ const DEF2_MTZVPP_JSON: &str = include_str!("../data/def2-mtzvpp.json");
 const LANL2DZ_JSON: &str = include_str!("../data/lanl2dz.json");
 const LANL2DZDP_JSON: &str = include_str!("../data/lanl2dzdp.json");
 const DEF2_UNIVERSAL_JFIT_JSON: &str = include_str!("../data/def2-universal-jfit.json");
+const DEF2_UNIVERSAL_JKFIT_JSON: &str = include_str!("../data/def2-universal-jkfit.json");
 const DEF2_MTZVPP_J_JSON: &str = include_str!("../data/def2-mtzvpp-j.json");
 const DEF2_SVP_RIFIT_JSON: &str = include_str!("../data/def2-svp-rifit.json");
 const DEF2_TZVP_RIFIT_JSON: &str = include_str!("../data/def2-tzvp-rifit.json");
@@ -73,6 +74,22 @@ pub fn load_def2_jfit_for_element(atomic_number: u8) -> Option<Vec<(ShellType, V
     });
     lookup_aux_shells(map, atomic_number)
         .map(|shells| shells.into_iter().filter(|(st, _, _)| st.angular_momentum() <= 3).collect())
+}
+
+/// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from
+/// MolSSI BSE `def2-universal-jkfit` (`def2/JK`, Weigend 2008, *J. Comput. Chem.* 29, 167)
+/// up to G-shells (`l <= 4`), matching ORCA `def2/JK`.
+pub fn load_def2_jkfit_for_element(
+    atomic_number: u8,
+) -> Option<Vec<(ShellType, Vec<f64>, Vec<f64>)>> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<String, Vec<RawAuxShellData>>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let parsed: RawAuxBasisFile = serde_json::from_str(DEF2_UNIVERSAL_JKFIT_JSON)
+            .expect("valid def2-universal-jkfit.json");
+        parsed.elements
+    });
+    lookup_aux_shells(map, atomic_number)
 }
 
 /// Returns contracted `(ShellType, exponents, raw_coefficients)` shells from

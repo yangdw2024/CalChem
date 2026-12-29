@@ -123,6 +123,33 @@ pub fn matmul(a: &Matrix2D, b: &Matrix2D) -> Matrix2D {
     out
 }
 
+/// Single-threaded zero-allocation row-major GEMM: `out(m x n) = alpha * a(m x k) * b(k x n) + beta * out`.
+/// Uses `faer` AVX2/AVX-512 microkernels with `Parallelism::None` so callers can parallelize externally.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_nn_beta_into(
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: &[f64],
+    b: &[f64],
+    beta: f64,
+    out: &mut [f64],
+) {
+    let a_mat = faer::mat::from_row_major_slice::<f64, _, _>(a, m, k);
+    let b_mat = faer::mat::from_row_major_slice::<f64, _, _>(b, k, n);
+    let out_mat = faer::mat::from_row_major_slice_mut::<f64, _, _>(out, m, n);
+    faer::linalg::matmul::matmul(
+        out_mat,
+        a_mat,
+        b_mat,
+        if beta == 0.0 { None } else { Some(beta) },
+        alpha,
+        faer::Parallelism::None,
+    );
+}
+
 /// Single-threaded zero-allocation row-major GEMM: `out(m x n) = a(m x k) * b(k x n)`.
 /// Uses `faer` AVX2 microkernels with `Parallelism::None` so callers can parallelize externally.
 #[inline]
@@ -271,6 +298,69 @@ pub struct SymmetricEigen {
 
 pub fn eigh_symmetric(a: &Matrix2D) -> Result<SymmetricEigen, CalcError> {
     let (eigenvalues, eigenvectors) = eigh_sym(a, 100, 1e-14)?;
+    Ok(SymmetricEigen {
+        eigenvalues,
+        eigenvectors,
+    })
+}
+
+/// Single-threaded symmetric eigensolver using `faer` Householder/tridiagonal EVD with
+/// `Parallelism::None`. Safe to call inside Rayon `par_iter()` loops without nested thread
+/// contention and avoids cyclic Jacobi overhead for small/medium matrices (`n < 96`).
+pub fn eigh_symmetric_seq(a: &Matrix2D) -> Result<SymmetricEigen, CalcError> {
+    if a.rows != a.cols {
+        return Err(CalcError::LinearAlgebra(
+            "Matrix must be square for eigh_symmetric_seq".into(),
+        ));
+    }
+    let n = a.rows;
+    if n == 0 {
+        return Ok(SymmetricEigen {
+            eigenvalues: Vec::new(),
+            eigenvectors: Matrix2D::zeros(0, 0),
+        });
+    }
+    if a.data.iter().any(|v| !v.is_finite()) {
+        return Err(CalcError::LinearAlgebra(
+            "Matrix contains NaN or infinite entries".into(),
+        ));
+    }
+    let mut sym = faer::Mat::<f64>::zeros(n, n);
+    for i in 0..n {
+        let a_row_i = &a.data[i * n..(i + 1) * n];
+        for j in 0..=i {
+            let v = 0.5 * (a_row_i[j] + a.data[j * n + i]);
+            sym[(i, j)] = v;
+            sym[(j, i)] = v;
+        }
+    }
+    let mut s = faer::Col::<f64>::zeros(n);
+    let mut u = faer::Mat::<f64>::zeros(n, n);
+    let req = faer::linalg::evd::compute_hermitian_evd_req::<f64>(
+        n,
+        faer::linalg::evd::ComputeVectors::Yes,
+        faer::Parallelism::None,
+        Default::default(),
+    )
+    .map_err(|_| CalcError::LinearAlgebra("eigh_symmetric_seq scratch size overflow".into()))?;
+    let mut buf = faer::dyn_stack::GlobalPodBuffer::new(req);
+    let stack = faer::dyn_stack::PodStack::new(&mut buf);
+    faer::linalg::evd::compute_hermitian_evd(
+        sym.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        faer::Parallelism::None,
+        stack,
+        Default::default(),
+    );
+    let eigenvalues: Vec<f64> = (0..n).map(|i| s[i]).collect();
+    let mut eigenvectors = Matrix2D::zeros(n, n);
+    for i in 0..n {
+        let row = &mut eigenvectors.data[i * n..(i + 1) * n];
+        for j in 0..n {
+            row[j] = u[(i, j)];
+        }
+    }
     Ok(SymmetricEigen {
         eigenvalues,
         eigenvectors,

@@ -105,6 +105,7 @@ pub(crate) struct CliArgs {
     pub(crate) basis: String,
     pub(crate) basis_file: Option<String>,
     pub(crate) aux_basis_file: Option<String>,
+    pub(crate) jk_aux_basis: Option<String>,
     pub(crate) grid: String,
     pub(crate) rij: bool,
     pub(crate) df_scf: bool,
@@ -214,6 +215,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "--basis-file",
     "--aux-basis",
     "--aux-basis-file",
+    "--jk-aux-basis",
     "--grid",
     "--rij",
     "--no-rij",
@@ -411,6 +413,7 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
     let mut basis = "sto-3g".to_string();
     let mut basis_file: Option<String> = None;
     let mut aux_basis_file: Option<String> = None;
+    let mut jk_aux_basis: Option<String> = None;
     let mut grid = "fine".to_string();
     let mut jfit_basis = calchem_model::JFitBasis::Auto;
     let mut basis_set = false;
@@ -469,7 +472,7 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
     let mut full_core = false;
     let mut pno_tier = calchem_scf::PnoTier::Normal;
     let mut pno_tier_set = false;
-    let mut localize = calchem_scf::LocalizationMethod::PipekMezey;
+    let mut localize = calchem_scf::LocalizationMethod::FosterBoys;
     let mut localize_set = false;
     let mut cas_electrons: Option<usize> = None;
     let mut cas_orbitals: Option<usize> = None;
@@ -737,6 +740,12 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
             "--aux-basis-file" => {
                 aux_basis_file = Some(next_val(&mut i, "--aux-basis-file")?);
             }
+            "--jk-aux-basis" => {
+                if no_rij_flag {
+                    return Err("--no-rij cannot be combined with --jk-aux-basis".into());
+                }
+                jk_aux_basis = Some(next_val(&mut i, "--jk-aux-basis")?);
+            }
             "--grid" => {
                 grid = next_val(&mut i, "--grid")?;
                 grid_set = true;
@@ -756,9 +765,9 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
                 df_scf_set = true;
             }
             "--no-rij" => {
-                if rij_set || aux_basis_set || df_scf {
+                if rij_set || aux_basis_set || df_scf || jk_aux_basis.is_some() {
                     return Err(
-                        "--no-rij cannot be combined with --rij, --df-scf/--rijk, or --aux-basis"
+                        "--no-rij cannot be combined with --rij, --df-scf/--rijk, --aux-basis, or --jk-aux-basis"
                             .into(),
                     );
                 }
@@ -1664,6 +1673,7 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
         basis,
         basis_file,
         aux_basis_file,
+        jk_aux_basis,
         grid,
         rij,
         df_scf,
@@ -2111,7 +2121,7 @@ mod dlpno_args_tests {
         let b = parse(&["mol.xyz", "--method", "dlpno-mp2", "--basis", "def2-SVP"]).unwrap();
         assert_eq!(b.method, Method::DlpnoMp2);
         assert_eq!(b.pno_tier, calchem_scf::PnoTier::Normal);
-        assert_eq!(b.localize, calchem_scf::LocalizationMethod::PipekMezey);
+        assert_eq!(b.localize, calchem_scf::LocalizationMethod::FosterBoys);
     }
 
     #[test]

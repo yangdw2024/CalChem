@@ -17,7 +17,8 @@ use crate::screening::shell_pair_bounds;
 use calchem_basis::spherical::shell_cart_to_sph;
 use calchem_basis::{
     load_aug_cc_pvdz_rifit_for_element, load_cc_pvdz_rifit_for_element,
-    load_cc_pvtz_rifit_for_element, load_def2_jfit_for_element, load_def2_mtzvpp_jfit_for_element,
+    load_cc_pvtz_rifit_for_element, load_def2_jfit_for_element, load_def2_jkfit_for_element,
+    load_def2_mtzvpp_jfit_for_element,
     load_def2_svp_rifit_for_element, load_def2_tzvp_rifit_for_element, primitive_norm, BasisSet,
     ExternalBasisData, Shell, ShellType,
 };
@@ -353,6 +354,18 @@ impl AuxiliaryBasisSet {
         Self::build_from_loader(mol, primary, "def2-mtzvpp-j", load_def2_mtzvpp_jfit_for_element)
     }
 
+    /// Constructs the contracted MolSSI BSE `def2-universal-jkfit` (`def2/JK`, Weigend 2008)
+    /// auxiliary basis set up to G-shells (`l <= 4`), falling back to `auto-jfit` if missing.
+    pub fn build_def2_jkfit(mol: &Molecule, primary: &BasisSet) -> Self {
+        Self::build_from_loader(mol, primary, "def2-jkfit", load_def2_jkfit_for_element)
+    }
+
+    /// Auto-selects the DF-SCF / RI-JK auxiliary basis matching `primary.name`
+    /// (defaulting to `def2-universal-jkfit`, keeping `/JK` separated from `/C`).
+    pub fn build_jkfit_for_primary(mol: &Molecule, primary: &BasisSet) -> Self {
+        Self::build_def2_jkfit(mol, primary)
+    }
+
     /// Constructs the contracted MolSSI BSE `def2-SVP-RIFIT` (`def2-SVP/C`) auxiliary basis set
     /// up to F-shells (`l <= 3`), falling back to `auto-jfit` for unsupported elements.
     pub fn build_def2_svp_rifit(mol: &Molecule, primary: &BasisSet) -> Self {
@@ -360,7 +373,7 @@ impl AuxiliaryBasisSet {
     }
 
     /// Constructs the contracted MolSSI BSE `def2-TZVP-RIFIT` (`def2-TZVP/C`) auxiliary basis set
-    /// up to F-shells (`l <= 3`), falling back to `def2-svp-rifit` / `auto-jfit` if missing.
+    /// up to G-shells (`l <= 4`), falling back to `def2-svp-rifit` / `auto-jfit` if missing.
     pub fn build_def2_tzvp_rifit(mol: &Molecule, primary: &BasisSet) -> Self {
         Self::build_from_loader(mol, primary, "def2-tzvp-rifit", load_def2_tzvp_rifit_for_element)
     }
@@ -5442,14 +5455,52 @@ pub struct DfJkEngine {
 }
 
 impl DfJkEngine {
-    /// Builds a `DfJkEngine` using the RIFIT/JKFIT auxiliary basis matched to `primary`
-    /// (`cc-pVTZ-rifit`, `def2-TZVP-rifit`, `cc-pVDZ-rifit`, `def2-SVP-rifit`, or `auto-jfit`).
+    /// Builds a `DfJkEngine` using the `/JK` auxiliary basis matched to `primary`
+    /// (`def2-universal-jkfit`, Weigend 2008), keeping `/JK` strictly separate from `/C`.
     pub fn new(
         mol: &Molecule,
         primary: &BasisSet,
         use_gpu: bool,
     ) -> Result<Self, CalcError> {
-        let aux = AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary);
+        let aux = AuxiliaryBasisSet::build_jkfit_for_primary(mol, primary);
+        Self::with_auxiliary_basis(primary, aux, use_gpu)
+    }
+
+    /// Builds a `DfJkEngine` with an optional `--jk-aux-basis` override name or external file path.
+    pub fn new_with_jk_aux(
+        mol: &Molecule,
+        primary: &BasisSet,
+        jk_aux_override: Option<&str>,
+        use_gpu: bool,
+    ) -> Result<Self, CalcError> {
+        let aux = match jk_aux_override.map(str::trim).filter(|s| !s.is_empty()) {
+            None => AuxiliaryBasisSet::build_jkfit_for_primary(mol, primary),
+            Some(spec) => {
+                let norm = spec.to_ascii_lowercase().replace(['/', '_'], "-");
+                match norm.as_str() {
+                    "def2-universal-jkfit" | "def2-jkfit" | "def2-jk" | "jkfit" | "auto" => {
+                        AuxiliaryBasisSet::build_def2_jkfit(mol, primary)
+                    }
+                    "def2-svp-rifit" | "def2-svp-c" => {
+                        AuxiliaryBasisSet::build_def2_svp_rifit(mol, primary)
+                    }
+                    "def2-tzvp-rifit" | "def2-tzvp-c" => {
+                        AuxiliaryBasisSet::build_def2_tzvp_rifit(mol, primary)
+                    }
+                    "rifit" => AuxiliaryBasisSet::build_def2_rifit_for_primary(mol, primary),
+                    _ => {
+                        let p = std::path::Path::new(spec);
+                        if p.exists() {
+                            AuxiliaryBasisSet::from_external_file(p, mol)?
+                        } else {
+                            return Err(CalcError::UnsupportedBasis(format!(
+                                "Unknown --jk-aux-basis '{spec}'; expected def2-universal-jkfit (def2/JK), def2-svp-rifit, def2-tzvp-rifit, or a valid basis file path"
+                            )));
+                        }
+                    }
+                }
+            }
+        };
         Self::with_auxiliary_basis(primary, aux, use_gpu)
     }
 
