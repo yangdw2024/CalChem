@@ -2,9 +2,11 @@ pub mod casscf;
 pub mod ccsd;
 pub mod ccsd_t;
 pub mod diis;
+pub mod dlpno;
 pub mod fci;
 pub mod fock_builder;
 pub mod guess;
+pub mod localize;
 pub mod mp2;
 pub mod nevpt2;
 pub mod rhf;
@@ -21,11 +23,18 @@ pub use ccsd::{
     ri_rccsd_t, ri_uccsd_t, CcsdCheckpointData, DominantT1, DominantT2, RiCcsdOptions, RiCcsdResult,
 };
 pub use diis::DiisState;
+pub use dlpno::{
+    current_peak_ram_mib, run_dlpno, DlpnoLevel, DlpnoOptions, DlpnoResult, DlpnoThresholds,
+    PnoTier,
+};
 pub use fci::{compute_rdm1, compute_rdm12, compute_rdm3, natural_orbitals, validate_cas_spin, FciRoot, FciSolver, FciSpace};
 pub use fock_builder::{
     CosxStageEngines, RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder,
 };
 pub use guess::{sad_atomic_density_blocks, sad_guess, sad_guess_uhf, InitialGuess};
+pub use localize::{
+    compute_overlap_sqrt, localize_occupied_orbitals, LocalizationMethod, LocalizationResult,
+};
 pub use mp2::{
     default_frozen_core_orbitals, ri_rmp2, ri_rmp2_with_df_jk, ri_ump2, ri_ump2_with_df_jk,
     RiMp2Result,

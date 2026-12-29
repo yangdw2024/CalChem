@@ -150,6 +150,23 @@ pub fn gemm_nt_into(m: usize, n: usize, k: usize, a: &[f64], b: &[f64], out: &mu
     );
 }
 
+/// Single-threaded zero-allocation row-major GEMM: `out(m x n) = a(k x m)^T * b(k x n)`.
+/// Uses `faer` AVX2 microkernels with `Parallelism::None` so callers can parallelize externally.
+#[inline]
+pub fn gemm_tn_into(m: usize, n: usize, k: usize, a: &[f64], b: &[f64], out: &mut [f64]) {
+    let a_mat = faer::mat::from_row_major_slice::<f64, _, _>(a, k, m);
+    let b_mat = faer::mat::from_row_major_slice::<f64, _, _>(b, k, n);
+    let out_mat = faer::mat::from_row_major_slice_mut::<f64, _, _>(out, m, n);
+    faer::linalg::matmul::matmul(
+        out_mat,
+        a_mat.transpose(),
+        b_mat,
+        None,
+        1.0,
+        faer::Parallelism::None,
+    );
+}
+
 /// Single-threaded zero-allocation row-major FP32 GEMM: `out(m x n) = a(m x k) * b(n x k)^T`.
 #[inline]
 pub fn gemm_nt_into_f32(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], out: &mut [f32]) {

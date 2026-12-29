@@ -228,7 +228,13 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
         }
     }
     let reference = match cli.method {
-        Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => Reference::Rhf,
+        Method::Rhf
+        | Method::Rmp2
+        | Method::Rccsd
+        | Method::RccsdT
+        | Method::DlpnoMp2
+        | Method::DlpnoCcsd
+        | Method::DlpnoCcsdT => Reference::Rhf,
         Method::Uhf | Method::Ump2 | Method::Uccsd | Method::UccsdT => Reference::Uhf,
         Method::Casscf | Method::Nevpt2 => {
             if mol.multiplicity == 1 {
@@ -247,6 +253,24 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
         Method::Rccsd | Method::RccsdT | Method::Uccsd | Method::UccsdT
     );
     let is_ccsd_triples = matches!(cli.method, Method::RccsdT | Method::UccsdT);
+    let is_dlpno = matches!(
+        cli.method,
+        Method::DlpnoMp2 | Method::DlpnoCcsd | Method::DlpnoCcsdT
+    );
+    if is_dlpno {
+        if cli.task != Task::Energy {
+            return Err(format!(
+                "Method '{:?}' currently supports single-point energy (--task energy) only",
+                cli.method
+            ));
+        }
+        if mol.multiplicity > 1 || mol.nelectron().is_ok_and(|ne| ne % 2 == 1) {
+            return Err(format!(
+                "DLPNO-MP2 / DLPNO-CCSD / DLPNO-CCSD(T0) currently supports closed-shell singlet references only (got charge={}, mult={})",
+                mol.charge, mol.multiplicity
+            ));
+        }
+    }
     let is_dh = is_dft && xc.is_double_hybrid();
     if is_ccsd && cli.task != Task::Energy {
         return Err(format!(
@@ -841,7 +865,13 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
                 return Err("Internal solvation resolution mismatch".into());
             };
             let method_str = match cli.method {
-                Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => "rhf",
+                Method::Rhf
+                | Method::Rmp2
+                | Method::Rccsd
+                | Method::RccsdT
+                | Method::DlpnoMp2
+                | Method::DlpnoCcsd
+                | Method::DlpnoCcsdT => "rhf",
                 Method::Uhf | Method::Ump2 | Method::Uccsd | Method::UccsdT => "uhf",
                 Method::Casscf => "casscf",
                 Method::Nevpt2 => "nevpt2",
@@ -1682,6 +1712,109 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
                         "cas_gpu_fallback_invocations": cas_res.gpu_fallback_invocations
                     });
                 }
+            }
+            if is_dlpno && cli.task == Task::Energy {
+                let shared_df_jk = if custom_aux.is_none() {
+                    match &point {
+                        GasPoint::Restricted(_, _, eng) | GasPoint::Unrestricted(_, _, eng) => {
+                            eng.df_jk.clone()
+                        }
+                    }
+                } else {
+                    None
+                };
+                let dlpno_level = match cli.method {
+                    Method::DlpnoMp2 => calchem_scf::DlpnoLevel::Mp2,
+                    Method::DlpnoCcsd => calchem_scf::DlpnoLevel::Ccsd,
+                    Method::DlpnoCcsdT => calchem_scf::DlpnoLevel::CcsdT0,
+                    _ => unreachable!(),
+                };
+                let dlpno_opts = calchem_scf::DlpnoOptions {
+                    level: dlpno_level,
+                    tier: cli.pno_tier,
+                    localize: cli.localize,
+                    frozen_core: !cli.full_core,
+                    use_gpu: opts.use_gpu,
+                    max_iter: cli.max_iter.min(200),
+                    conv_energy: if cli.conv_energy_set {
+                        cli.conv_energy
+                    } else {
+                        1e-8
+                    },
+                    conv_amp: 1e-6,
+                    diis_max_vecs: cli.diis_max_vecs,
+                    heartbeat: true,
+                    shared_df_jk,
+                    skip_localization: false,
+                };
+                let dlpno_res = match &point {
+                    GasPoint::Restricted(wfn, _, _) => {
+                        let stride = wfn.mo_row_stride().unwrap_or(wfn.n_ao);
+                        let mut c_mat = calchem_tensor::Matrix2D::zeros(wfn.n_ao, wfn.n_mo);
+                        for mu in 0..wfn.n_ao {
+                            for i in 0..wfn.n_mo {
+                                c_mat.set(mu, i, wfn.mo_coefficients[mu * stride + i]);
+                            }
+                        }
+                        calchem_scf::run_dlpno(
+                            &mol,
+                            &basis,
+                            &c_mat,
+                            &wfn.mo_energies,
+                            wfn.mo_occupations.iter().filter(|&&occ| occ > 0.5).count(),
+                            custom_aux.as_ref(),
+                            &dlpno_opts,
+                        )
+                    }
+                    GasPoint::Unrestricted(_, _, _) => {
+                        return Err(
+                            "DLPNO currently supports closed-shell singlet references only".into(),
+                        );
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+                let e_scf_only = point.energy();
+                final_energy = e_scf_only + dlpno_res.e_corr_eh + corr_tot;
+                task_converged = scf.converged && dlpno_res.converged;
+                extra_gpu_kernels += dlpno_res.gpu_kernel_invocations;
+                extra_gpu_fallbacks += dlpno_res.gpu_fallback_invocations;
+                settings = serde_json::json!({
+                    "correlation": dlpno_level.as_str(),
+                    "pno_tier": cli.pno_tier.as_str(),
+                    "localize": cli.localize.as_str(),
+                    "converged": dlpno_res.converged,
+                    "iterations": dlpno_res.iterations,
+                    "lmp2_iterations": dlpno_res.lmp2_iterations,
+                    "frozen_core": !cli.full_core,
+                    "n_core": dlpno_res.n_core,
+                    "n_occ_corr": dlpno_res.n_occ_corr,
+                    "n_vir": dlpno_res.n_vir,
+                    "n_pairs_total": dlpno_res.n_pairs_total,
+                    "n_pairs_strong": dlpno_res.n_pairs_strong,
+                    "n_pairs_weak": dlpno_res.n_pairs_weak,
+                    "n_triples": dlpno_res.n_triples,
+                    "avg_pnos_per_pair": dlpno_res.avg_pnos_per_pair,
+                    "max_pnos_per_pair": dlpno_res.max_pnos_per_pair,
+                    "pno_compression_ratio": dlpno_res.pno_compression_ratio,
+                    "pno_fraction_retained": dlpno_res.pno_fraction_retained,
+                    "lmo_unitarity_err": dlpno_res.lmo_unitarity_err,
+                    "lmo_avg_atoms": dlpno_res.lmo_avg_atoms,
+                    "lmo_avg_spread_bohr": dlpno_res.lmo_avg_spread_bohr,
+                    "lmo_sweeps": dlpno_res.lmo_sweeps,
+                    "e_scf_hartree": e_scf_only,
+                    "e_lmp2_eh": dlpno_res.e_lmp2_eh,
+                    "e_strong_ccsd_eh": dlpno_res.e_strong_ccsd_eh,
+                    "e_weak_mp2_eh": dlpno_res.e_weak_mp2_eh,
+                    "e_pno_corr_eh": dlpno_res.e_pno_corr_eh,
+                    "e_t0_eh": dlpno_res.e_t0_eh,
+                    "e_corr_eh": dlpno_res.e_corr_eh,
+                    "aux_basis": dlpno_res.aux_basis_name,
+                    "n_aux_cart": dlpno_res.n_aux_cart,
+                    "n_aux_sph": dlpno_res.n_aux_sph,
+                    "gpu_kernel_invocations": dlpno_res.gpu_kernel_invocations,
+                    "gpu_fallback_invocations": dlpno_res.gpu_fallback_invocations,
+                    "peak_ram_mib": dlpno_res.peak_ram_mib
+                });
             }
             if is_ccsd && cli.task == Task::Energy {
                 let resume_amps = if let Some(ref rpath) = cli.resume {
@@ -2826,7 +2959,13 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
             };
             let vib_method = match cli.method {
                 Method::Rks => calchem_vib::VibMethod::Rks(xc),
-                Method::Rhf | Method::Rmp2 | Method::Rccsd | Method::RccsdT => {
+                Method::Rhf
+                | Method::Rmp2
+                | Method::Rccsd
+                | Method::RccsdT
+                | Method::DlpnoMp2
+                | Method::DlpnoCcsd
+                | Method::DlpnoCcsdT => {
                     calchem_vib::VibMethod::Rhf
                 }
                 Method::Uks => calchem_vib::VibMethod::Uks(xc),
@@ -3499,7 +3638,14 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
             Task::OpvParams => "OpvParams",
         };
         let spin_prefix = match cli.method {
-            Method::Rhf | Method::Rks | Method::Rmp2 | Method::Rccsd | Method::RccsdT => "R",
+            Method::Rhf
+            | Method::Rks
+            | Method::Rmp2
+            | Method::Rccsd
+            | Method::RccsdT
+            | Method::DlpnoMp2
+            | Method::DlpnoCcsd
+            | Method::DlpnoCcsdT => "R",
             Method::Uhf | Method::Uks | Method::Ump2 | Method::Uccsd | Method::UccsdT => "U",
             Method::Casscf | Method::Nevpt2 => "CAS",
         };

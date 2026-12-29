@@ -80,6 +80,9 @@ pub(crate) enum Method {
     RccsdT,
     Uccsd,
     UccsdT,
+    DlpnoMp2,
+    DlpnoCcsd,
+    DlpnoCcsdT,
     Casscf,
     Nevpt2,
 }
@@ -138,6 +141,8 @@ pub(crate) struct CliArgs {
     pub(crate) hole_electron: bool,
     pub(crate) scs_mp2: bool,
     pub(crate) full_core: bool,
+    pub(crate) pno_tier: calchem_scf::PnoTier,
+    pub(crate) localize: calchem_scf::LocalizationMethod,
     pub(crate) cas_electrons: Option<usize>,
     pub(crate) cas_orbitals: Option<usize>,
     pub(crate) sa_states: usize,
@@ -250,6 +255,8 @@ const KNOWN_FLAGS: &[&str] = &[
     "--scs-mp2",
     "--frozen-core",
     "--full-core",
+    "--pno-tier",
+    "--localize",
     "--cas-electrons",
     "--cas-orbitals",
     "--sa-states",
@@ -460,6 +467,10 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
     let mut hole_electron = false;
     let mut scs_mp2 = false;
     let mut full_core = false;
+    let mut pno_tier = calchem_scf::PnoTier::Normal;
+    let mut pno_tier_set = false;
+    let mut localize = calchem_scf::LocalizationMethod::PipekMezey;
+    let mut localize_set = false;
     let mut cas_electrons: Option<usize> = None;
     let mut cas_orbitals: Option<usize> = None;
     let mut sa_states = 1usize;
@@ -599,11 +610,14 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
                     "ccsd(t)" | "rccsd(t)" | "ri-ccsd(t)" | "ri-rccsd(t)" => Method::RccsdT,
                     "uccsd" | "ri-uccsd" => Method::Uccsd,
                     "uccsd(t)" | "ri-uccsd(t)" => Method::UccsdT,
+                    "dlpno-mp2" | "dlpno_mp2" | "dlpnomp2" => Method::DlpnoMp2,
+                    "dlpno-ccsd" | "dlpno_ccsd" | "dlpnoccsd" => Method::DlpnoCcsd,
+                    "dlpno-ccsd(t)" | "dlpno-ccsd(t0)" | "dlpno_ccsd_t" | "dlpno-ccsd-t" | "dlpno-ccsd-t0" => Method::DlpnoCcsdT,
                     "casscf" | "sa-casscf" | "cas" => Method::Casscf,
                     "nevpt2" | "sc-nevpt2" | "scnevpt2" => Method::Nevpt2,
                     _ => {
                         return Err(format!(
-                            "Unsupported --method '{v}' (expected rks, uks, rhf, uhf, rmp2, ump2, ccsd, ccsd(t), uccsd, uccsd(t), casscf, or nevpt2; note: DFT functionals like b3lyp/r2scan belong in --xc)"
+                            "Unsupported --method '{v}' (expected rks, uks, rhf, uhf, rmp2, ump2, ccsd, ccsd(t), uccsd, uccsd(t), dlpno-mp2, dlpno-ccsd, dlpno-ccsd(t), casscf, or nevpt2; note: DFT functionals like b3lyp/r2scan belong in --xc)"
                         ))
                     }
                 };
@@ -1007,6 +1021,15 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
             "--hole-electron" => hole_electron = true,
             "--scs-mp2" => scs_mp2 = true,
             "--full-core" => full_core = true,
+            "--pno-tier" => {
+                pno_tier = calchem_scf::PnoTier::from_name(&next_val(&mut i, "--pno-tier")?)?;
+                pno_tier_set = true;
+            }
+            "--localize" => {
+                localize =
+                    calchem_scf::LocalizationMethod::from_name(&next_val(&mut i, "--localize")?)?;
+                localize_set = true;
+            }
             "--cas-electrons" | "--cas-ne" => {
                 cas_electrons = Some(
                     next_val(&mut i, "--cas-electrons")?
@@ -1393,8 +1416,33 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
     if write_fchk.is_some() && task == Task::Freq {
         return Err("--write-fchk is supported for energy, grad, opt, and tddft tasks".into());
     }
+    let is_dlpno_cli = matches!(
+        method,
+        Method::DlpnoMp2 | Method::DlpnoCcsd | Method::DlpnoCcsdT
+    );
+    if !is_dlpno_cli && (pno_tier_set || localize_set) {
+        return Err(
+            "--pno-tier and --localize require --method dlpno-mp2, dlpno-ccsd, or dlpno-ccsd(t)"
+                .into(),
+        );
+    }
+    if is_dlpno_cli && task != Task::Energy {
+        return Err(format!(
+            "Method '{:?}' currently supports single-point energy (--task energy) only; gradients, optimization, frequencies, and TD-DFT are not supported for DLPNO",
+            method
+        ));
+    }
+    if is_dlpno_cli && solv_model.is_some() {
+        return Err(
+            "DLPNO-MP2 / DLPNO-CCSD / DLPNO-CCSD(T0) does not currently support implicit solvation (--solv)"
+                .into(),
+        );
+    }
     if matches!(method, Method::Rhf | Method::Uhf) && (xc_set || grid_set) {
         return Err("--xc/--grid cannot be used with Hartree-Fock methods (rhf/uhf)".into());
+    }
+    if is_dlpno_cli && (xc_set || grid_set) {
+        return Err("--xc/--grid cannot be used with DLPNO methods".into());
     }
     if adc2_mode_requested {
         if matches!(task, Task::Gradient | Task::Opt | Task::Ts | Task::Freq) {
@@ -1652,6 +1700,8 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
         hole_electron,
         scs_mp2,
         full_core,
+        pno_tier,
+        localize,
         cas_electrons,
         cas_orbitals,
         sa_states,
@@ -2028,5 +2078,73 @@ pub(crate) fn parse_grid_level(s: &str) -> Result<GridLevel, String> {
         other => Err(format!(
             "Unknown grid level '{other}' (expected coarse, medium, fine, or ultrafine)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod dlpno_args_tests {
+    use super::*;
+
+    fn parse(tokens: &[&str]) -> Result<CliArgs, String> {
+        let v: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+        parse_args_from(&v)
+    }
+
+    #[test]
+    fn test_dlpno_flags_and_aliases() {
+        let a = parse(&[
+            "mol.xyz",
+            "--method",
+            "dlpno-ccsd(t0)",
+            "--basis",
+            "def2-SVP",
+            "--pno-tier",
+            "tight",
+            "--localize",
+            "boys",
+        ])
+        .unwrap();
+        assert_eq!(a.method, Method::DlpnoCcsdT);
+        assert_eq!(a.pno_tier, calchem_scf::PnoTier::Tight);
+        assert_eq!(a.localize, calchem_scf::LocalizationMethod::FosterBoys);
+
+        let b = parse(&["mol.xyz", "--method", "dlpno-mp2", "--basis", "def2-SVP"]).unwrap();
+        assert_eq!(b.method, Method::DlpnoMp2);
+        assert_eq!(b.pno_tier, calchem_scf::PnoTier::Normal);
+        assert_eq!(b.localize, calchem_scf::LocalizationMethod::PipekMezey);
+    }
+
+    #[test]
+    fn test_dlpno_rejects_invalid_combinations() {
+        assert!(parse(&[
+            "mol.xyz",
+            "--method",
+            "dlpno-ccsd(t)",
+            "--basis",
+            "def2-SVP",
+            "--task",
+            "grad"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "mol.xyz",
+            "--method",
+            "dlpno-ccsd(t)",
+            "--basis",
+            "def2-SVP",
+            "--solv",
+            "pcm"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "mol.xyz",
+            "--method",
+            "rhf",
+            "--basis",
+            "def2-SVP",
+            "--pno-tier",
+            "tight"
+        ])
+        .is_err());
     }
 }

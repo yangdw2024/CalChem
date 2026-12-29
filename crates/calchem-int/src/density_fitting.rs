@@ -6236,6 +6236,95 @@ impl DfJkEngine {
         Matrix2D { rows: n, cols: n, data: k_out }
     }
 
+    /// Returns `(n_aux_eff, width)` dimensions of the packed decomposed 3-center tensor `b_packed`.
+    pub fn b_packed_dims(&self) -> (usize, usize) {
+        (self.n_aux_eff, self.width)
+    }
+
+    /// Recovers a chunk of raw spherical 3-center AO integrals `(P_sph | mu nu)` of shape
+    /// `(p_len, n_ao * n_ao)` from the already-computed `b_packed = V_sph^{-1/2} (P_sph | mu nu)`
+    /// by multiplying on the left by `v_half_chunk` (`(p_len, n_aux_eff)`), avoiding 3-center
+    /// integral recomputation in DLPNO.
+    pub fn recover_raw_p_chunk_ao(
+        &self,
+        v_half_chunk: &[f64],
+        p_len: usize,
+        out_ao_ao: &mut [f64],
+        gpu_k: &AtomicUsize,
+        gpu_fb: &AtomicUsize,
+    ) -> Result<(), CalcError> {
+        let n = self.n_ao;
+        let nn = n * n;
+        let n_aux = self.n_aux_eff;
+        let width = self.width;
+        if p_len == 0 {
+            return Ok(());
+        }
+        if v_half_chunk.len() != p_len * n_aux {
+            return Err(CalcError::LinearAlgebra(
+                "recover_raw_p_chunk_ao: v_half_chunk length mismatch".into(),
+            ));
+        }
+        if out_ao_ao.len() < p_len * nn {
+            return Err(CalcError::LinearAlgebra(
+                "recover_raw_p_chunk_ao: out_ao_ao buffer too small".into(),
+            ));
+        }
+        out_ao_ao[..p_len * nn].fill(0.0);
+        if n_aux == 0 || width == 0 {
+            return Ok(());
+        }
+
+        let mut raw_packed = vec![0.0f64; p_len * width];
+        let mut done_gpu = false;
+        if self.use_gpu
+            && p_len.saturating_mul(width).saturating_mul(n_aux) >= 64 * 64 * 64
+        {
+            if calchem_cuda::is_cuda_available() {
+                match calchem_cuda::linalg::cublas_dgemm_row_major(
+                    p_len,
+                    width,
+                    n_aux,
+                    1.0,
+                    v_half_chunk,
+                    false,
+                    &self.b_packed,
+                    false,
+                    0.0,
+                    &mut raw_packed,
+                ) {
+                    Ok(true) => {
+                        gpu_k.fetch_add(1, Ordering::Relaxed);
+                        done_gpu = true;
+                    }
+                    Ok(false) | Err(_) => {
+                        gpu_fb.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                gpu_fb.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !done_gpu {
+            gemm_nn_into(p_len, width, n_aux, v_half_chunk, &self.b_packed, &mut raw_packed);
+        }
+
+        let pairs = &self.packed_pairs;
+        out_ao_ao[..p_len * nn]
+            .par_chunks_mut(nn)
+            .enumerate()
+            .for_each(|(p_loc, dst)| {
+                let src = &raw_packed[p_loc * width..(p_loc + 1) * width];
+                for (c, &(uv, vu)) in pairs.iter().enumerate() {
+                    let val = src[c];
+                    dst[uv] = val;
+                    dst[vu] = val;
+                }
+            });
+
+        Ok(())
+    }
+
     /// Transforms the already-decomposed 3-center tensor `B_{Q, mu nu}` into MO space
     /// `B[i_left, a_right, Q]` of shape `(n_left, n_right, n_aux_eff)` (row-major),
     /// eliminating all 3-center integral recomputation in `RI-MP2` and `RI-CCSD(T)`!

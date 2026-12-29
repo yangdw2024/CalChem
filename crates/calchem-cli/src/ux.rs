@@ -117,7 +117,9 @@ pub(crate) fn print_usage() {
          Task Selection:\n\
          \t--task <energy|grad|opt|mecp|ts|freq|tddft|adc2|nmr|epr|polar|charges|coupling|opv-params|conformers|neb|neb-ts|scan|aimd|vibronic|crystal-embed> (default: energy)\n\n\
          Electronic Structure Options:\n\
-         \t--method <rks|uks|rhf|uhf|rmp2|ump2|ccsd|ccsd(t)|uccsd|uccsd(t)|casscf|nevpt2> (default: rks; auto-promotes to uks/uhf when mult >= 2)\n\
+         \t--method <rks|uks|rhf|uhf|rmp2|ump2|ccsd|ccsd(t)|uccsd|uccsd(t)|dlpno-mp2|dlpno-ccsd|dlpno-ccsd(t)|casscf|nevpt2> (default: rks; auto-promotes to uks/uhf when mult >= 2)\n\
+         \t--pno-tier <loose|normal|tight>     DLPNO truncation tier (default: normal)\n\
+         \t--localize <pm|boys>                 DLPNO occupied localization: Pipek-Mezey or Foster-Boys (default: pm)\n\
          \t--xc <functional>                    (default: b3lyp; supports pbe, pbe0, blyp, bp86, tpss, tpssh, r2scan, r2scan-3c, m06-2x, camb3lyp, wb97x, wb97x-d, b2plyp)\n\
          \t--basis <basis>                      (default: sto-3g without --preset; supports 6-31G(d), 6-31G(d,p), 6-31+G(d,p), 6-311+G(d,p), def2-SVP, def2-SVPD, def2-TZVP, def2-mTZVPP, cc-pVDZ, cc-pVTZ, aug-cc-pVDZ, LANL2DZ)\n\
          \t--basis-file <path>                  Load custom basis/ECP from Gaussian .gbs or MolSSI BSE .json\n\
