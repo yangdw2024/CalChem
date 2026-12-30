@@ -788,7 +788,42 @@ pub fn compute_x2c2c_hcore(
         for i in 0..s_tilde.data.len() {
             s_tilde.data[i] += c64::new(inv_2c2, 0.0) * xx.data[i];
         }
-        let r_o = herm_inv_sqrt(&s_tilde)?;
+        s_tilde.symmetrize_herm();
+        // Pre-check positive-definiteness and conditioning before herm_inv_sqrt so extreme
+        // heavy-element/basis combinations never surface raw internal eigenvalue dumps.
+        let s_diag_min = (0..m_l2)
+            .map(|i| s_tilde.get(i, i).re)
+            .fold(f64::INFINITY, f64::min);
+        let s_diag_max = (0..m_l2)
+            .map(|i| s_tilde.get(i, i).re)
+            .fold(0.0f64, f64::max);
+        if !s_diag_min.is_finite() || !s_diag_max.is_finite() || s_diag_min <= 0.0 {
+            return Err(CalcError::LinearAlgebra(format!(
+                "2C-X2C decoupling produced a non-positive-definite renormalization metric \
+                 S_tilde (diag range [{s_diag_min:.3e}, {s_diag_max:.3e}], soc_screen={soc_screen:?}, \
+                 n_atoms={}, basis='{}'). Try an all-electron relativistic basis (e.g. dzp-dkh), \
+                 --x2c-soc 1e, or check for near-linearly-dependent primitives.",
+                mol.atoms.len(),
+                basis.name
+            )));
+        }
+        let s_tilde_cond = s_diag_max / s_diag_min;
+        if s_tilde_cond > 1.0e14 {
+            return Err(CalcError::LinearAlgebra(format!(
+                "2C-X2C renormalization metric S_tilde is severely ill-conditioned \
+                 (diag condition ~ {s_tilde_cond:.2e}, soc_screen={soc_screen:?}, basis='{}'). \
+                 Consider switching to --x2c-soc 1e or a better-conditioned relativistic basis.",
+                basis.name
+            )));
+        }
+        let r_o = herm_inv_sqrt(&s_tilde).map_err(|err| {
+            CalcError::LinearAlgebra(format!(
+                "2C-X2C renormalization S_tilde^(-1/2) failed (soc_screen={soc_screen:?}, \
+                 basis='{}', diag range [{s_diag_min:.3e}, {s_diag_max:.3e}]): {err}. \
+                 Try --x2c-soc 1e or --x2c-soc amf, or a relativistic all-electron basis.",
+                basis.name
+            ))
+        })?;
         let tx = cmatmul(&t_ls_2c, &x_tilde);
         let x_t_t = tx.herm_conj();
         let xwx = cmatmul_aherm_b(&x_tilde, &cmatmul(&w_2c, &x_tilde));

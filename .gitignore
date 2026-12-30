@@ -19,6 +19,12 @@ _build_temp/
 _archive/
 _chatgpt*/
 *.zip
+*.tar.gz
+*.pdb
+docs/audits/**/backups/
+docs/audits/**/rollback/
+docs/audits/**/runtime/
+docs/audits/**/artifacts/
 *HANDOFF*.md
 *PROMPT*.md
 .env

@@ -4,7 +4,7 @@
 
 ## 环境
 
-- Python: `D:\YDW\Trae_Gromacs\miniconda3\python.exe` (base)
+- Python: `$CALCHEM_PYTHON` (auto-detected via `PATH` or configured conda env)
 - numpy/scipy 版本见 `pyproject.toml`
 - CPU: AMD Ryzen 7 9700X, 串行执行
 
@@ -40,7 +40,7 @@
 ## 回归命令
 
 ```powershell
-$py = "D:\YDW\Trae_Gromacs\miniconda3\python.exe"
-cd E:\YDW\Trae_Gaussian
+$py = if ($env:CALCHEM_PYTHON) { $env:CALCHEM_PYTHON } else { "python" }
+cd $env:CALCHEM_ROOT
 & $py tests/posthf/test_regression.py
 ```

@@ -1,12 +1,13 @@
 {
   "name": "@yangdw2024/calchem",
-  "version": "0.9.0",
-  "description": "Cross-platform Node.js CLI wrapper for the native Rust/CUDA CalChem quantum chemistry engine (calchem_cli).",
+  "version": "0.10.0",
+  "description": "Zero-config cross-platform Node.js CLI launcher & auto-downloader for the native Rust/CUDA CalChem quantum chemistry engine.",
   "type": "module",
   "main": "./index.js",
   "types": "./index.d.ts",
   "bin": {
-    "calchem": "bin/calchem.js"
+    "calchem": "bin/calchem.js",
+    "calchem_cli": "bin/calchem.js"
   },
   "files": [
     "bin/",
@@ -15,18 +16,22 @@
     "README.md",
     "LICENSE"
   ],
+  "scripts": {
+    "test": "node test_wrapper.mjs"
+  },
   "keywords": [
     "calchem",
     "quantum-chemistry",
     "computational-chemistry",
     "dft",
-    "hartree-fock",
-    "orca",
-    "gaussian",
+    "tddft",
+    "ccsd",
+    "multiwfn",
+    "wavecraft",
     "chemistry-cli"
   ],
   "author": "yangdw2024",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/yangdw2024/CalChem.git"
@@ -34,7 +39,7 @@
   "bugs": {
     "url": "https://github.com/yangdw2024/CalChem/issues"
   },
-  "homepage": "https://github.com/yangdw2024/CalChem#readme",
+  "homepage": "https://yangdw2024.github.io/CalChem/",
   "engines": {
     "node": ">=18"
   },

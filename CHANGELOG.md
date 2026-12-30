@@ -2,6 +2,20 @@
 
 All notable changes to **CalChem** are documented in this file.
 
+## [v0.10.0] - 2026-12-30
+
+> **Release scope**: Closes all 4 pre-release P0 blockers (`DLPNO-CCSD(T0)` `TightPNO --gpu` host OOM, `2C-X2C snso` heavy-element diagnostics & verification, redline R3/R2 cleanup, and full-chain `0.10.0` version/documentation sync). `PBC`, `2C-X2C`, and `SA-CASSCF MECI` are explicitly marked **Experimental / Preview**. `v1.0.0` is reserved for M5–M7 stability, performance parity, monolith decomposition, and SemVer API freeze.
+
+- **[P0-1] Dynamic Memory-Budgeted `DLPNO-CCSD(T0)` PPL Batching (`crates/calchem-scf/src/dlpno/ccsd.rs`)**: Replaced the hardcoded `let ppl_batch = 64usize;` with pair-by-pair dynamic batching bounded by a conservative host-RAM budget (`256 MiB` GPU / `384 MiB` CPU, respecting `CALCHEM_MAX_MEMORY_BYTES`), plus pre-iteration minimum single-pair working-set estimation returning `CalcError::ResourceLimit` instead of allocator abort.
+- **[P0-2] `2C-X2C snso` Positive-Definiteness & Conditioning Guard (`crates/calchem-int/src/x2c_2c.rs`)**: Added pre-`herm_inv_sqrt` diagonal positive-definiteness and condition-number diagnostics with actionable scientific error messages, and verified post-decoupling SNSO convergence on `AuH`, `TlH`, `HI`, and `I2` (`dzp-dkh`).
+- **[P0-3] Redlines Hygiene Cleanup**: Removed 6 legacy tracked audit backup/rollback/runtime/artifact directories (`_core.pdb`, `source_snapshot.zip` ×2, `calchem_qc-0.2.0.tar.gz`), updated `.gitignore`, and replaced all hardcoded local drive paths (`R2-LOCAL-PATH = 0`).
+- **[P0-4] Full-Chain `0.10.0` Sync & Honest Method Boundaries**: Synchronized all 14 workspace crates, `Cargo.toml`, `Cargo.lock`, `npm/`, `pypi/`, `CITATION.cff`, `docs/index.html`, `docs/manual.html`, and added `docs/INTERNATIONAL_BENCHMARKS_V0100.md` documenting verified M1–M4 metrics and honest Experimental/Preview limits.
+- **Included M1–M4 Milestones**:
+  - **M1**: `DF-RHF/RI-MP2`, GPU `UCCSD(T)`, GPU `GIAO NMR`, `EPR`, `L=3` 3c kernel, and `opv.qc_couplings.v1` pipeline.
+  - **M2**: `SFX2C-1e` analytic gradient, `CASSCF`/`SA-CASSCF` CP-MCSCF Z-vector gradient, and `MECP` optimizer.
+  - **M3/M3b**: Native closed-shell `DLPNO-MP2/CCSD/CCSD(T0)` with Foster–Boys/Pipek–Mezey localization, separated `/JK` and `/C` domains, `def2-TZVP/C` g-shells, and GPU acceleration.
+  - **M4 (Experimental / Preview)**: Native Gaussian `PBC` (`RSGDF`/bands/DOS) and `2C-X2C`/`amfX2C` (`GHF`/`GKS`).
+
 ## [v0.9.0] - 2026-12-26
 
 - **Single-Binary Dynamic CUDA & Cross-Platform Fix (M1/M5)**: Eliminated hard `libcudart`/`libcublas`/`libcusolver` runtime imports via dynamic driver loading (`DUMPBIN_BAD_IMPORTS = 0` on Windows `33.6 MB` binary, zero CUDA shared-lib hard deps via `ldd` on WSL2 Linux `35 MB` binary). Fixed missing `#include <cstring>` in `cuda_kernels.cu` caught by Linux GCC/CUDA 12.4 verification, verified RTX 5060 Ti PTX JIT (`gk=20, fb=0`) and 3-tier adaptive CPU fallback (`2.0e-13 Eh` parity).

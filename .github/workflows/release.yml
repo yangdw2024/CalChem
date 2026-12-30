@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish/mirror (e.g. v0.9.0)"
+        description: "Release tag to publish/mirror (e.g. v0.10.0)"
         required: false
-        default: "v0.9.0"
+        default: "v0.10.0"
       skip_build:
         description: "Skip binary builds and GitHub Release upload (e.g. retry crates.io/mirrors only)"
         required: false
@@ -115,13 +115,19 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path target/release/calchem_cli.exe, LICENSE, README.md -DestinationPath "dist/${{ matrix.asset }}" -Force
+          New-Item -ItemType Directory -Force -Path dist, stage_pkg | Out-Null
+          Copy-Item target/release/calchem_cli.exe, LICENSE, README.md, README_ZH.md -Destination stage_pkg/
+          Copy-Item docs/TUTORIAL.md -Destination stage_pkg/TUTORIAL.md
+          Copy-Item examples -Destination stage_pkg/examples -Recurse
+          Compress-Archive -Path stage_pkg/* -DestinationPath "dist/${{ matrix.asset }}" -Force
       - name: Package Unix Archive
         if: matrix.archive == 'tar'
         run: |
-          mkdir -p dist
-          tar -czf "dist/${{ matrix.asset }}" -C target/release calchem_cli
+          mkdir -p dist stage_pkg
+          cp target/release/calchem_cli LICENSE README.md README_ZH.md stage_pkg/
+          cp docs/TUTORIAL.md stage_pkg/TUTORIAL.md
+          cp -R examples stage_pkg/examples
+          tar -czf "dist/${{ matrix.asset }}" -C stage_pkg calchem_cli LICENSE README.md README_ZH.md TUTORIAL.md examples
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:

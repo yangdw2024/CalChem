@@ -1,14 +1,23 @@
-# Native Scientific Method Boundaries — `v0.9.0`
+# Native Scientific Method Boundaries — `v0.10.0`
 
-This document records the exact verified scope, approximations, defaults, and known limitations of the native pure Rust (+ single-binary dynamic CUDA) CalChem engine in `v0.9.0`.
+This document records the exact verified scope, approximations, defaults, and known limitations of the native pure Rust (+ single-binary dynamic CUDA) CalChem engine in `v0.10.0`.
 
-> For full five-engine cross-comparison tables (`GMTKN55`, `S66/S22`, `QUESTDB`, and same-host 8T timings against `PySCF 2.15.1`, `ORCA 6.1.1`, `Gaussian 16`, and `REST 2026.1.1`), see [`docs/INTERNATIONAL_BENCHMARKS_V090.md`](INTERNATIONAL_BENCHMARKS_V090.md).
+> For `v0.10.0` M1–M4 highlights, strict CPU 8T vs GPU 8T tables, and Experimental/Preview boundaries, see [`docs/INTERNATIONAL_BENCHMARKS_V0100.md`](INTERNATIONAL_BENCHMARKS_V0100.md). For prior `v0.9.0` five-engine tables (`GMTKN55`, `S66/S22`, `QUESTDB`), see [`docs/INTERNATIONAL_BENCHMARKS_V090.md`](INTERNATIONAL_BENCHMARKS_V090.md).
+
+---
+
+## 0. `v0.10.0` Experimental / Preview Boundaries (Honest Disclosure)
+
+- **`DLPNO-CCSD(T0)` (`v0.10.0` P0-1 partial hardening / known 16 GB limit)**: Dynamic memory-budgeted PPL batching (`192 MiB` GPU / `384 MiB` CPU ceiling, honoring `CALCHEM_MAX_MEMORY_BYTES`) plus GPU `raw_pao_pao` cache capping (`256 MiB`) reduces CCSD batch memory. **Known 16 GB RAM host limit**: on `def2-TZVP TightPNO --spherical --df-scf --gpu`, `build_ccsd_prep` still allocates all Strong-pair `raw_ab_strong`/`b_ab_pno` in `f64` (`+8.60 GiB` commit jump on 24-atom benzene dimer, reaching `18.85 GiB` private commit alongside CUDA/WDDM init). Disk-backed/streamed `b_ab_pno` is tracked for `M5/M6`. Pure CPU 8T outperforms ORCA on medium systems; GPU speedup is currently `1.10×–1.21×` on 24–36 atoms, and `TightPNO` retains `~-0.30 kcal/mol` residual on π-π dimers.
+- **`PBC` (`RSGDF` / Bands / DOS) — Experimental / Preview**: Supports periodic single-point energies, band structures, and DOS for insulators/molecular crystals. **No periodic analytic gradients, stress tensor, or `HSE06` yet.** Pure CPU 8T is currently `1.5×–10.5×` slower than PySCF 8T; `--gpu` is primarily beneficial on multi-k-point molecular crystals (e.g., naphthalene `2×2×1` `2.83×`).
+- **`2C-X2C` / `amfX2C` (`GHF` / `GKS`) — Experimental / Preview**: `1e` scalar/spin-orbit matches PySCF and runs `~4.7×` faster; post-decoupling `SNSO` converges cleanly on `HI`, `I2`, `AuH`, and `TlH` (`dzp-dkh`) with pre-`herm_inv_sqrt` positive-definiteness/conditioning guards. `amfX2C` 2e atomic mean-field screening is currently slow (`HI` ~`126 s`) and heavy-element PBE grids show `mEh`-level residuals.
+- **`SA-CASSCF MECI` / `MECP` / `SFX2C-1e` UKS Gradient**: Hetero-spin small-molecule MECP is verified; same-spin `SA-CASSCF` conical intersections lack analytic NACV, and `MECP` lacks `--root-track` (dense-state crossings may oscillate). `SFX2C-1e` UKS analytic gradients retain a `~6e-5 Eh/Bohr` residual (`ch2br_uks`).
 
 ---
 
 ## 1. Architecture & Packaging
 
-- CalChem is a 14-crate pure Rust workspace (`calchem-cli` native executable, all 14 crates + root `Cargo.toml` + `Cargo.lock` + `npm/package.json` + `pypi/pyproject.toml` + `pypi/calchem_qc/__init__.py` + `CITATION.cff` aligned at `0.9.0`) with **single-binary dynamic CUDA loading** (`sm_80;sm_86;sm_89;sm_90;sm_120` + PTX fallback; **zero** hard `libcudart`/`libcublas`/`libcusolver` runtime imports on Windows and Linux) and zero-dependency CLI wrappers (`@yangdw2024/calchem@0.9.0` in `npm/`, `calchem-qc==0.9.0` in `pypi/`).
+- CalChem is a 14-crate pure Rust workspace (`calchem-cli` native executable, all 14 crates + root `Cargo.toml` + `Cargo.lock` + `npm/package.json` + `pypi/pyproject.toml` + `pypi/calchem_qc/__init__.py` + `CITATION.cff` aligned at `0.10.0`) with **single-binary dynamic CUDA loading** (`sm_80;sm_86;sm_89;sm_90;sm_120` + PTX fallback; **zero** hard `libcudart`/`libcublas`/`libcusolver` runtime imports on Windows and Linux) and zero-dependency CLI wrappers (`@yangdw2024/calchem@0.10.0` in `npm/`, `calchem-qc==0.10.0` in `pypi/`).
 - Standard **MolSSI `QCSchema` JSON CLI mode** (`--qcschema <input.json>`): accepts `qcschema_input` v1 (`energy | gradient | hessian`) and emits `qcschema_output` v1 with `provenance.creator = "CalChem"`, paired with zero-dependency Python bridges in `tools/calchem-ase/` (ASE `CalChemCalculator`) and `tools/gmx_to_qmmm.py`.
 - Frozen `v0.9.0` Windows Release binary: `target/release/calchem_cli.exe` (`33,623,040` bytes, SHA256 `F17F6DE8A295B1683A1D4360A0E38ADE06529A76FDD24A83C07F1C6A87DF40B2`, `DUMPBIN_BAD_IMPORTS = 0`, `NewerThanExeCount = 0`). WSL2 Linux dynamic CUDA12 binary: `35 MB`, SHA256 `0e7b8297942ef664cfe65d4403181fdf06047c32a91c89c8c8c759a3dd4e2cc4`, zero hard CUDA `.so` deps (`ldd`), `gk=20, fb=0`.
 

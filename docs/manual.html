@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CalChem 在线中文说明书 &amp; 可视化命令生成器 (v0.10.0)</title>
+  <meta name="description" content="CalChem v0.10.0 零门槛中文使用手册与可视化命令行生成器：点选任务、预设、溶剂与 WaveCraft/Multiwfn 导出项，一键复制运行。" />
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --ink: #0f172a;
+      --muted: #475569;
+      --subtle: #64748b;
+      --border: #e2e8f0;
+      --primary: #2563eb;
+      --primary-dark: #1d4ed8;
+      --primary-soft: #eff6ff;
+      --green: #059669;
+      --term: #0b1120;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      color: var(--ink);
+      background: var(--bg);
+      line-height: 1.65;
+    }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header {
+      position: sticky; top: 0; z-index: 50;
+      background: rgba(255, 255, 255, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar {
+      max-width: 1280px; margin: 0 auto; padding: 0 20px; height: 62px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16px; color: var(--ink); }
+    .brand:hover { text-decoration: none; }
+    .ver { font-family: var(--font-mono); font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+    .search-box { flex: 1; max-width: 380px; }
+    .search-box input {
+      width: 100%; padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border);
+      background: var(--surface-alt); font-size: 13.5px; color: var(--ink); outline: none;
+    }
+    .search-box input:focus { border-color: var(--primary); background: #fff; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
+    .top-links { display: flex; align-items: center; gap: 14px; font-size: 13.5px; font-weight: 600; }
+    .layout {
+      max-width: 1280px; margin: 0 auto; padding: 28px 20px 64px;
+      display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 32px;
+    }
+    aside {
+      position: sticky; top: 86px; align-self: start;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+    }
+    .toc-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--subtle); margin: 0 0 10px; }
+    .toc a {
+      display: block; padding: 7px 10px; border-radius: 8px; font-size: 13.5px; color: var(--muted); font-weight: 500;
+    }
+    .toc a:hover { background: var(--surface-alt); color: var(--ink); text-decoration: none; }
+    main { min-width: 0; }
+    .section-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 26px 28px; margin-bottom: 24px; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+    h1 { margin: 0 0 8px; font-size: 28px; line-height: 1.25; }
+    h2 { margin: 0 0 14px; font-size: 20px; display: flex; align-items: center; gap: 8px; }
+    h3 { margin: 20px 0 8px; font-size: 16px; }
+    p { margin: 0 0 12px; color: var(--muted); }
+    code {
+      font-family: var(--font-mono); font-size: 12.5px; background: var(--surface-alt);
+      padding: 2px 6px; border-radius: 5px; color: #0f172a;
+    }
+    pre {
+      background: var(--term); color: #e2e8f0; padding: 14px 16px; border-radius: 11px;
+      font-family: var(--font-mono); font-size: 13px; overflow-x: auto; margin: 10px 0 14px; line-height: 1.6;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+
+    /* Interactive Command Builder */
+    .builder-card {
+      background: linear-gradient(180deg, #ffffff 0%, #f8fbff 100%);
+      border: 2px solid #bfdbfe;
+    }
+    .builder-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin: 16px 0;
+    }
+    .field label { display: block; font-size: 12.5px; font-weight: 700; color: var(--ink); margin-bottom: 5px; }
+    .field select, .field input[type="text"], .field input[type="number"] {
+      width: 100%; padding: 8px 11px; border-radius: 9px; border: 1px solid #cbd5e1;
+      background: #fff; font-size: 13.5px; color: var(--ink); font-family: var(--font-sans);
+    }
+    .checks-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0 18px; }
+    .chk-pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+      border-radius: 9px; border: 1px solid #cbd5e1; background: #fff;
+      font-size: 13px; font-weight: 500; cursor: pointer; user-select: none;
+    }
+    .chk-pill input { accent-color: var(--primary); }
+    .cmd-preview-wrap {
+      position: relative; background: var(--term); border-radius: 12px; padding: 18px 110px 18px 18px;
+      color: #38bdf8; font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6;
+      word-break: break-all;
+    }
+    .btn-copy {
+      position: absolute; top: 14px; right: 14px; padding: 8px 14px; border-radius: 8px;
+      border: none; background: var(--primary); color: #fff; font-weight: 700; font-size: 13px; cursor: pointer;
+    }
+    .btn-copy:hover { background: var(--primary-dark); }
+    .btn-copy.ok { background: var(--green); }
+    .explain-box {
+      margin-top: 12px; padding: 12px 15px; border-radius: 10px; background: var(--primary-soft);
+      border: 1px solid #bfdbfe; font-size: 13.5px; color: #1e3a8a;
+    }
+
+    table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13.5px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--surface-alt); font-weight: 700; color: var(--ink); }
+    .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 700; background: #dbeafe; color: #1d4ed8; }
+    .tag-green { background: #d1fae5; color: #065f46; }
+    .hidden-by-search { display: none !important; }
+
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; }
+      aside { position: static; }
+      .top-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="topbar">
+      <a class="brand" href="./index.html">
+        <span>⚛️ CalChem 中文说明书</span>
+        <span class="ver">v0.10.0</span>
+      </a>
+      <div class="search-box">
+        <input type="search" id="doc-search" placeholder="🔍 搜索功能、参数或报错（如：优化、fchk、溶剂、自由基、虚频）..." />
+      </div>
+      <div class="top-links">
+        <a href="./index.html">官网首页</a>
+        <a href="https://github.com/yangdw2024/CalChem/blob/master/README_ZH.md" target="_blank" rel="noopener">README_ZH</a>
+        <a href="https://github.com/yangdw2024/CalChem/blob/master/docs/TUTORIAL.md" target="_blank" rel="noopener">10分钟教程</a>
+        <a href="https://github.com/yangdw2024/CalChem/releases" target="_blank" rel="noopener">下载 Release ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div class="toc-title">目录导航</div>
+      <nav class="toc">
+        <a href="#builder">🛠️ 可视化命令生成器</a>
+        <a href="#install">1. 30 秒安装与环境自检</a>
+        <a href="#presets">2. 5 大一键预设 (--preset)</a>
+        <a href="#InputPrep">3. 分子坐标与电荷自旋</a>
+        <a href="#cookbook">4. 12 大高频计算配方</a>
+        <a href="#wavecraft">5. WaveCraft / Multiwfn 出图</a>
+        <a href="#flags">6. 核心参数速查总表</a>
+        <a href="#faq">7. 常见报错与排障自救</a>
+      </nav>
+    </aside>
+
+    <main>
+      <section class="section-card builder-card" id="builder">
+        <h1>🛠️ CalChem 可视化命令拼装器</h1>
+        <p>不用背任何命令行参数！选择你的分子文件、计算任务与出图需求，下方自动生成可直接粘贴到终端运行的命令：</p>
+
+        <div class="builder-grid">
+          <div class="field">
+            <label for="b-runner">运行方式（安装渠道）</label>
+            <select id="b-runner">
+              <option value="calchem">calchem (pip / npm 全局安装)</option>
+              <option value=".\calchem_cli.exe">.\calchem_cli.exe (Windows 解压版)</option>
+              <option value="./calchem_cli">./calchem_cli (Linux / macOS 解压版)</option>
+              <option value="npx @yangdw2024/calchem">npx @yangdw2024/calchem (免安装)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="b-input">输入分子文件 (.xyz / .gjf)</label>
+            <input type="text" id="b-input" value="molecule.xyz" />
+          </div>
+
+          <div class="field">
+            <label for="b-task">计算任务 (--task)</label>
+            <select id="b-task">
+              <option value="energy">单点能 &amp; HOMO/LUMO (energy)</option>
+              <option value="opt" selected>几何构型优化 (opt)</option>
+              <option value="freq">振动频率 / 红外 / ZPE &amp; Gibbs (freq)</option>
+              <option value="tddft">激发态 UV-Vis 吸收光谱 (tddft)</option>
+              <option value="nmr">GIAO 核磁共振化学屏蔽 (nmr)</option>
+              <option value="epr">自由基 EPR g 张量 &amp; 超精细耦合 (epr)</option>
+              <option value="charges">二阶段 RESP / CM5 原子电荷 (charges)</option>
+              <option value="polar">静态偶极极化率 (polar)</option>
+              <option value="ts">过渡态鞍点搜索 P-RFO (ts)</option>
+              <option value="neb-ts">反应物→产物自动找过渡态 (neb-ts)</option>
+              <option value="conformers">自动化构象搜索 (conformers)</option>
+              <option value="opv-params">OPV 重组能 λ &amp; 电荷包 (opv-params)</option>
+              <option value="aimd">从头算分子动力学 300K NVT (aimd)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="b-preset">科学预设 (-p / --preset)</label>
+            <select id="b-preset">
+              <option value="standard" selected>standard · 日常首选 (B3LYP-D3BJ/def2-SVP RIJCOSX)</option>
+              <option value="multiwfn">multiwfn · 出图对齐 Gaussian (B3LYP-D3BJ/6-31G(d,p) 6D)</option>
+              <option value="accurate">accurate · 发表级高精度 (B3LYP-D3BJ/def2-TZVP ultrafine)</option>
+              <option value="fast">fast · 极速初筛/预优化 (r2SCAN-3c)</option>
+              <option value="gold">gold · 耦合簇金标准单点能 (RI-CCSD(T)/cc-pVTZ)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="b-charge">分子净电荷 (--charge)</label>
+            <input type="number" id="b-charge" value="0" step="1" />
+          </div>
+
+          <div class="field">
+            <label for="b-mult">自旋多重度 2S+1 (--mult)</label>
+            <select id="b-mult">
+              <option value="1" selected>1 · 闭壳层单重态 (普通分子)</option>
+              <option value="2">2 · 双重态自由基 (自动切换 UKS)</option>
+              <option value="3">3 · 三重态双自由基 / T1 (自动切换 UKS)</option>
+              <option value="4">4 · 四重态</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="b-solvent">隐式溶剂环境 (--solv / --solvent)</label>
+            <select id="b-solvent">
+              <option value="none" selected>气相 / 真空 (Gas Phase)</option>
+              <option value="smd:chloroform">SMD · 氯仿 (Chloroform)</option>
+              <option value="smd:water">SMD · 水 (Water)</option>
+              <option value="smd:dmso">SMD · 二甲基亚砜 (DMSO)</option>
+              <option value="smd:acetonitrile">SMD · 乙腈 (Acetonitrile)</option>
+              <option value="smd:toluene">SMD · 甲苯 (Toluene)</option>
+              <option value="smd:thf">SMD · 四氢呋喃 (THF)</option>
+              <option value="pcm:water">IEF-PCM · 水 (Water)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="b-nstates">激发态根数 (--nstates，仅 TD-DFT)</label>
+            <input type="number" id="b-nstates" value="5" min="1" max="50" />
+          </div>
+        </div>
+
+        <div class="checks-row">
+          <label class="chk-pill"><input type="checkbox" id="c-xyz" checked /> 导出优化坐标 <code>--write-xyz</code></label>
+          <label class="chk-pill"><input type="checkbox" id="c-fchk" checked /> 导出 WaveCraft/Multiwfn 波函数 <code>--write-fchk</code></label>
+          <label class="chk-pill"><input type="checkbox" id="c-td-extra" /> 导出 NTO 轨道 + Gaussian 光谱 <code>.log</code> + 空穴电子分析</label>
+          <label class="chk-pill"><input type="checkbox" id="c-gpu" /> 启用 NVIDIA CUDA GPU <code>--gpu</code></label>
+          <label class="chk-pill"><input type="checkbox" id="c-ckpt" /> 开启断点续算保护 <code>--checkpoint</code></label>
+          <label class="chk-pill"><input type="checkbox" id="c-json" /> 输出机器可读 JSON <code>--json</code></label>
+        </div>
+
+        <div class="cmd-preview-wrap">
+          <div id="cmd-preview"></div>
+          <button type="button" class="btn-copy" id="btn-copy-builder">复制命令</button>
+        </div>
+        <div class="explain-box" id="cmd-explain"></div>
+      </section>
+
+      <section class="section-card searchable" id="install">
+        <h2>1. 30 秒极速安装与环境自检</h2>
+        <p>CalChem 将多核 CPU 与动态加载 CUDA GPU 核函数打包在<strong>单个原生可执行文件</strong>中，无需安装 Rust 编译器或几 GB 的 CUDA Toolkit 即可运行：</p>
+        <h3>方式一：Python pip 一键安装（推荐，自动下载并校验 SHA-256）</h3>
+        <pre><code>pip install -U calchem-qc
+calchem doctor          # 环境体检：检测 CPU、CUDA 显存并跑 &lt;30 ms 水分子实时自检
+calchem demo            # 零输入文件：直接跑内置水分子 DFT 演示
+calchem init-examples   # 在当前目录生成 5 个精选示例分子 (.xyz) 与运行口诀</code></pre>
+
+        <h3>方式二：Node.js npx 免安装即跑</h3>
+        <pre><code>npx @yangdw2024/calchem doctor
+npx @yangdw2024/calchem demo</code></pre>
+
+        <h3>方式三：GitHub Releases 绿色解压即用 + 中国大陆加速</h3>
+        <p>前往 <a href="https://github.com/yangdw2024/CalChem/releases" target="_blank" rel="noopener">GitHub Releases</a> 下载对应系统的压缩包（内置 <code>examples/</code> 与双击一键体验脚本 <code>run_quickstart.bat</code>）。若国内使用 <code>pip</code> / <code>npx</code> 首次拉取二进制较慢，可先设置镜像前缀：</p>
+        <pre><code># Windows PowerShell
+$env:CALCHEM_RELEASE_BASE_URL = "https://ghfast.top/https://github.com/yangdw2024/CalChem/releases/download"
+
+# Linux / macOS / WSL
+export CALCHEM_RELEASE_BASE_URL="https://ghfast.top/https://github.com/yangdw2024/CalChem/releases/download"</code></pre>
+      </section>
+
+      <section class="section-card searchable" id="presets">
+        <h2>2. 5 大一键预设（<code>--preset</code> / <code>-p</code>）</h2>
+        <p>告别繁琐的泛函、基组、球谐/笛卡尔与 RI 辅助基组组合，用 <code>-p</code> 一键选择成熟方案（任何显式传入的参数如 <code>--xc wb97x-d</code> 都会精准覆盖预设中的对应项）：</p>
+        <table>
+          <thead>
+            <tr>
+              <th>预设名</th>
+              <th>展开的理论级别与加速算法</th>
+              <th>适用场景</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="tag">fast</span></td>
+              <td><code>r2SCAN-3c</code>（<code>def2-mTZVPP</code> + RI-J + D4 + gCP，5D 球谐）</td>
+              <td>几十至上百原子粗结构预优化、构象搜索、快速势能面扫描</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-green">standard ⭐</span></td>
+              <td><code>B3LYP-D3(BJ) / def2-SVP</code> + <code>RIJCOSX</code> + 5D 球谐 + <code>fine</code> 格点</td>
+              <td><strong>日常主力</strong>：几何优化、振动频率、TD-DFT 激发态、NMR、EPR、RESP 电荷</td>
+            </tr>
+            <tr>
+              <td><span class="tag">accurate</span></td>
+              <td><code>B3LYP-D3(BJ) / def2-TZVP</code> + <code>RIJCOSX</code> + 5D 球谐 + <code>ultrafine</code></td>
+              <td>论文发表级精确单点能、反应能垒、UV-Vis 光谱、OPV 重组能</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-green">multiwfn 🎨</span></td>
+              <td><code>B3LYP-D3(BJ) / 6-31G(d,p)</code> + <strong>6D 笛卡尔</strong> + 精确四中心 Direct SCF</td>
+              <td><strong>1:1 对齐 Gaussian 16 / WaveCraft / Multiwfn</strong> 画 HOMO-LUMO、ESP、IGMH</td>
+            </tr>
+            <tr>
+              <td><span class="tag">gold</span></td>
+              <td><code>RI-CCSD(T) / cc-pVTZ</code> + <code>DF-SCF</code> + 5D 球谐</td>
+              <td>小中型分子耦合簇金标准单点基准能量（含 T1/D1 诊断）</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="section-card searchable" id="InputPrep">
+        <h2>3. 分子坐标文件与电荷 / 自旋多重度说明</h2>
+        <p>CalChem 原生支持三种输入格式：<strong>标准 <code>.xyz</code></strong>、<strong>Gaussian <code>.gjf</code> / <code>.com</code></strong>，以及 <code>opv.molecule.v1</code> JSON（另可通过 <code>--qcschema</code> 运行 MolSSI QCSchema 标准输入）。</p>
+        <ul>
+          <li><strong>普通中性有机分子</strong>：直接传 <code>mol.xyz</code> 即可（默认净电荷 <code>0</code>，闭壳层单重态 <code>mult = 1</code>）。</li>
+          <li><strong>自由基与带电离子</strong>：因为 <code>.xyz</code> 格式不保存电荷与自旋，请补上 <code>--charge</code> 和 <code>--mult</code>（例如中性自由基加 <code>--mult 2</code>，阳离子自由基加 <code>--charge 1 --mult 2</code>，三重态加 <code>--mult 3</code>）。<strong>CalChem 检测到开壳层会自动将 <code>RKS</code> 切换为非限制性 <code>UKS</code>！</strong></li>
+          <li><strong>多帧轨迹 <code>.xyz</code></strong>：传入含多帧的轨迹文件时，使用 <code>--frame last</code> 取最后一帧，或 <code>--frame 0</code> 取指定帧。</li>
+        </ul>
+      </section>
+
+      <section class="section-card searchable" id="cookbook">
+        <h2>4. 12 大高频计算配方（复制即跑）</h2>
+        <pre><code># 1. 单点能 + HOMO/LUMO 能隙 + 导出 WaveCraft/Multiwfn 波函数
+calchem mol.xyz -p multiwfn --write-fchk mol.fchk
+
+# 2. 几何构型优化 + 导出优化后 .xyz 坐标
+calchem mol.xyz --task opt -p standard --write-xyz opt.xyz
+
+# 3. 解析 Hessian 振动频率、红外/拉曼与吉布斯自由能 G(298.15 K)
+calchem opt.xyz --task freq -p standard
+calchem opt.xyz --task freq -p standard --raman
+
+# 4. TD-DFT 紫外-可见吸收光谱 + 空穴-电子分析 + NTO 轨道 + Gaussian .log
+calchem opt.xyz --task tddft -p standard --nstates 5 --hole-electron \
+  --write-nto-fchk s1_nto.fchk --write-g16-log td.log
+
+# 5. SMD 隐式溶剂化单点能 / 优化
+calchem opt.xyz -p accurate --solv smd --solvent chloroform
+
+# 6. 开壳层自由基 EPR g 张量与超精细耦合 A 张量
+calchem radical.xyz --mult 2 --task epr -p standard
+
+# 7. GIAO 核磁共振化学屏蔽 &amp; 静态极化率
+calchem opt.xyz --task nmr -p accurate --solv smd --solvent chloroform
+calchem opt.xyz --task polar -p accurate
+
+# 8. 二阶段 RESP / CM5 / Hirshfeld 原子电荷（MD 力场参数化）
+calchem opt.xyz --task charges -p standard
+
+# 9. OPV 空穴/电子重组能 (λ_h, λ_e) 与二聚体转移积分 |V_DA|
+calchem dimer.xyz --task coupling --frag-split 12 --cp -p standard
+calchem monomer.xyz --task opv-params -p standard --opv-out opv.json
+
+# 10. 反应物 + 产物自动找过渡态 (NEB-TS)
+calchem reactant.xyz --product product.xyz --task neb-ts --nimages 7 -p standard --traj-out neb.xyz --write-xyz ts.xyz
+
+# 11. 自动化构象搜索 &amp; 300 K NVT 从头算分子动力学
+calchem mol.xyz --task conformers -p fast --conformers-xyz ensemble.xyz
+calchem mol.xyz --task aimd -p fast --md-ensemble nvt --md-temp 300 --md-steps 100 --traj-out aimd.xyz
+
+# 12. 强关联 SA-CASSCF / SC-NEVPT2 多参考单点能
+calchem mol.xyz --method nevpt2 --cas-electrons 4 --cas-orbitals 4 --sa-states 2 --basis cc-pvdz --spherical --rij</code></pre>
+      </section>
+
+      <section class="section-card searchable" id="wavecraft">
+        <h2>5. 算完怎么出论文图？CalChem → WaveCraft / Multiwfn / MolNova</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>目标科研配图</th>
+              <th>CalChem 导出参数</th>
+              <th>下游软件打开方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>HOMO / LUMO 前线轨道等值面</strong></td>
+              <td><code>-p multiwfn --write-fchk mol.fchk</code></td>
+              <td>拖入 <a href="https://github.com/yangdw2024/WaveCraft" target="_blank" rel="noopener">WaveCraft</a> 实时 WebGPU 渲染，或 <code>Multiwfn mol.fchk</code>（功能 <code>0</code>）</td>
+            </tr>
+            <tr>
+              <td><strong>分子表面静电势（ESP）</strong></td>
+              <td><code>-p multiwfn --write-fchk mol.fchk</code></td>
+              <td>在 <strong>WaveCraft</strong> 一键计算表面极值并出图（Multiwfn 主功能 <code>12</code>）</td>
+            </tr>
+            <tr>
+              <td><strong>弱相互作用（RDG / NCI / IGMH）</strong></td>
+              <td><code>-p multiwfn --write-fchk dimer.fchk</code></td>
+              <td>在 <strong>WaveCraft</strong> 或 <code>Multiwfn</code>（主功能 <code>20</code>）生成彩色等值面与散点图</td>
+            </tr>
+            <tr>
+              <td><strong>自然跃迁轨道（NTO）</strong></td>
+              <td><code>--task tddft --root 1 --write-nto-fchk nto.fchk</code></td>
+              <td>直接在 <strong>WaveCraft / Multiwfn</strong> 查看空穴/电子 NTO 对及占据权重</td>
+            </tr>
+            <tr>
+              <td><strong>UV-Vis 吸收光谱曲线</strong></td>
+              <td><code>--task tddft --nstates 10 --write-g16-log td.log</code></td>
+              <td>拖入 <strong>WaveCraft</strong> 或 <code>Multiwfn td.log</code>（功能 <code>11 -&gt; 3</code>）展宽成谱</td>
+            </tr>
+            <tr>
+              <td><strong>600 DPI 球棍图 / 反应轨迹动画</strong></td>
+              <td><code>--write-xyz opt.xyz</code> / <code>--traj-out neb.xyz</code></td>
+              <td>拖入 <a href="https://github.com/yangdw2024/MolNova" target="_blank" rel="noopener">MolNova</a> 高清光追/球棍渲染</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="section-card searchable" id="flags">
+        <h2>6. 核心参数速查总表</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>参数</th>
+              <th>说明与常用取值</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>-i, --input &lt;file&gt;</code></td><td>输入分子文件路径（也可直接作为位置参数放命令中；支持 <code>--flag=value</code> 等号写法）</td></tr>
+            <tr><td><code>-p, --preset &lt;name&gt;</code></td><td>一键科学预设：<code>fast</code> | <code>standard</code> | <code>accurate</code> | <code>multiwfn</code> | <code>gold</code></td></tr>
+            <tr><td><code>--task &lt;name&gt;</code></td><td>任务：<code>energy</code> | <code>grad</code> | <code>opt</code> | <code>ts</code> | <code>freq</code> | <code>tddft</code> | <code>adc2</code> | <code>nmr</code> | <code>epr</code> | <code>polar</code> | <code>charges</code> | <code>coupling</code> | <code>opv-params</code> | <code>conformers</code> | <code>neb</code> | <code>neb-ts</code> | <code>scan</code> | <code>aimd</code> | <code>vibronic</code> | <code>crystal-embed</code></td></tr>
+            <tr><td><code>--method &lt;name&gt;</code></td><td>波函数/参考态：<code>rks</code> | <code>uks</code> | <code>rhf</code> | <code>uhf</code> | <code>rmp2</code> | <code>ump2</code> | <code>ccsd</code> | <code>ccsd(t)</code> | <code>casscf</code> | <code>nevpt2</code>（注意 DFT 泛函填在 <code>--xc</code>）</td></tr>
+            <tr><td><code>--xc &lt;func&gt;</code></td><td>DFT 交换相关泛函：<code>b3lyp</code> | <code>pbe0</code> | <code>pbe</code> | <code>r2scan</code> | <code>r2scan-3c</code> | <code>m06-2x</code> | <code>wb97x-d</code> | <code>camb3lyp</code> | <code>tpssh</code> | <code>b2plyp</code></td></tr>
+            <tr><td><code>--basis &lt;name&gt;</code></td><td>基组：<code>def2-svp</code> | <code>def2-tzvp</code> | <code>6-31g(d,p)</code> | <code>6-311+g(d,p)</code> | <code>cc-pvdz</code> | <code>cc-pvtz</code> | <code>aug-cc-pvdz</code> | <code>lanl2dz</code>（外部基组用 <code>--basis-file</code>）</td></tr>
+            <tr><td><code>--charge / --mult</code></td><td>覆盖分子净电荷（整数）与自旋多重度 $2S+1$（正整数）</td></tr>
+            <tr><td><code>--solv / --solvent</code></td><td>隐式溶剂模型（<code>smd</code> | <code>pcm</code> | <code>cpcm</code>）与溶剂名（<code>water</code> | <code>chloroform</code> | <code>dmso</code> | <code>acetonitrile</code> | <code>toluene</code> | <code>thf</code> 等）</td></tr>
+            <tr><td><code>--gpu / --threads N</code></td><td>开启 NVIDIA CUDA GPU 加速 / 指定 CPU Rayon 并行线程数</td></tr>
+            <tr><td><code>--write-xyz &lt;path&gt;</code></td><td>直接导出优化后或最终结构的笛卡尔坐标 <code>.xyz</code> 文件（别名 <code>--opt-xyz</code>）</td></tr>
+            <tr><td><code>--write-fchk &lt;path&gt;</code></td><td>导出 Gaussian v3 标准 <code>.fchk</code> 波函数文件（供 WaveCraft / Multiwfn 使用）</td></tr>
+            <tr><td><code>--checkpoint / --resume</code></td><td>原子级保存计算检查点 / 从中断检查点无损恢复续算</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="section-card searchable" id="faq">
+        <h2>7. 常见报错与排障自救（FAQ）</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>遇到的问题</th>
+              <th>原因与一键排障命令</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>自由基或离子报电子数/自旋多重度不匹配</td>
+              <td><code>.xyz</code> 不含电荷自旋信息。请显式加上 <code>--charge</code> 和 <code>--mult</code>（如双重态自由基加 <code>--mult 2</code>）。</td>
+            </tr>
+            <tr>
+              <td>SCF 迭代不收敛</td>
+              <td>初猜结构键长过近/过远或窄能隙振荡。先用 <code>-p fast --task opt --write-xyz pre.xyz</code> 预优化，或加 <code>--max-iter 200 --diis-max-vecs 12</code>。</td>
+            </tr>
+            <tr>
+              <td><code>--task freq</code> 出现虚频（负数 cm⁻¹）</td>
+              <td>基态未彻底落入极小点。改用 <code>--task opt -p accurate --max-force 1e-4 --write-xyz tight.xyz</code> 紧收敛重优后再验频。</td>
+            </tr>
+            <tr>
+              <td>把 <code>--method b3lyp</code> 写错了报错</td>
+              <td><code>b3lyp</code> 是泛函不是方法大类！正确写法是 <code>--xc b3lyp</code>（或直接用 <code>--preset standard</code>）。</td>
+            </tr>
+            <tr>
+              <td>如何确认显卡 CUDA 是否生效？</td>
+              <td>直接运行 <code>calchem doctor</code> 查看 <code>NVIDIA CUDA Acceleration</code> 状态与显存信息；正式计算记得加 <code>--gpu</code>。</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const els = {
+      runner: document.getElementById('b-runner'),
+      input: document.getElementById('b-input'),
+      task: document.getElementById('b-task'),
+      preset: document.getElementById('b-preset'),
+      charge: document.getElementById('b-charge'),
+      mult: document.getElementById('b-mult'),
+      solvent: document.getElementById('b-solvent'),
+      nstates: document.getElementById('b-nstates'),
+      cXyz: document.getElementById('c-xyz'),
+      cFchk: document.getElementById('c-fchk'),
+      cTdExtra: document.getElementById('c-td-extra'),
+      cGpu: document.getElementById('c-gpu'),
+      cCkpt: document.getElementById('c-ckpt'),
+      cJson: document.getElementById('c-json'),
+      preview: document.getElementById('cmd-preview'),
+      explain: document.getElementById('cmd-explain'),
+      copyBtn: document.getElementById('btn-copy-builder'),
+    };
+
+    function stemOf(fname) {
+      const base = (fname || 'molecule.xyz').trim().replace(/^.*[\\/]/, '');
+      const dot = base.lastIndexOf('.');
+      return dot > 0 ? base.slice(0, dot) : (base || 'molecule');
+    }
+
+    function updateBuilder() {
+      const runner = els.runner.value;
+      const inp = (els.input.value || 'molecule.xyz').trim();
+      const stem = stemOf(inp);
+      const task = els.task.value;
+      let preset = els.preset.value;
+      const charge = parseInt(els.charge.value || '0', 10);
+      let mult = parseInt(els.mult.value || '1', 10);
+      const solv = els.solvent.value;
+      const nstates = parseInt(els.nstates.value || '5', 10);
+
+      if (task === 'epr' && mult < 2) {
+        mult = 2;
+        els.mult.value = '2';
+      }
+      if (preset === 'gold' && task !== 'energy') {
+        preset = 'accurate';
+      }
+
+      const parts = [runner, inp];
+      if (task !== 'energy') {
+        parts.push('--task', task);
+      }
+      if (task === 'neb-ts') {
+        parts.push('--product', `${stem}_product.xyz`, '--nimages', '7');
+      }
+      parts.push('--preset', preset);
+
+      if (charge !== 0) {
+        parts.push('--charge', String(charge));
+      }
+      if (mult !== 1) {
+        parts.push('--mult', String(mult));
+      }
+      if (solv !== 'none' && task !== 'ts' && task !== 'epr' && preset !== 'gold') {
+        const [m, s] = solv.split(':');
+        parts.push('--solv', m, '--solvent', s);
+      }
+      if (task === 'tddft') {
+        parts.push('--nstates', String(nstates));
+        if (els.cTdExtra.checked) {
+          parts.push('--hole-electron', '--write-nto-fchk', `${stem}_s1_nto.fchk`, '--write-g16-log', `${stem}_td.log`);
+        }
+      }
+      if (task === 'aimd') {
+        parts.push('--md-ensemble', 'nvt', '--md-temp', '300', '--md-steps', '100', '--traj-out', `${stem}_aimd.xyz`);
+      }
+      if (task === 'conformers') {
+        parts.push('--conformers-xyz', `${stem}_conformers.xyz`);
+      }
+      if (task === 'neb-ts') {
+        parts.push('--traj-out', `${stem}_neb_path.xyz`);
+      }
+      if (task === 'opv-params') {
+        parts.push('--opv-out', `${stem}_opv.json`);
+      }
+      if (els.cGpu.checked) {
+        parts.push('--gpu');
+      }
+      if (els.cXyz.checked && ['opt', 'ts', 'neb-ts'].includes(task)) {
+        parts.push('--write-xyz', `${stem}_${task}.xyz`);
+      }
+      if (els.cFchk.checked && ['energy', 'opt', 'ts', 'tddft', 'charges', 'opv-params'].includes(task) && preset !== 'gold') {
+        parts.push('--write-fchk', `${stem}.fchk`);
+      }
+      if (els.cCkpt.checked && ['energy', 'opt', 'freq', 'tddft', 'nmr', 'polar', 'neb-ts'].includes(task)) {
+        parts.push('--checkpoint', `${stem}.ckpt.json`);
+      }
+      if (els.cJson.checked) {
+        parts.push('--json', '--out', `${stem}_result.json`);
+      }
+
+      els.preview.textContent = parts.join(' ');
+
+      const notes = [];
+      const taskNames = {
+        energy: '计算单点总能量与 HOMO/LUMO 前线轨道能级（自动换算 eV）',
+        opt: '执行去局域化内坐标 (DLC) 几何构型优化',
+        freq: '计算解析 Hessian 振动频率、红外强度、零点能 ZPE 与 298.15 K 吉布斯自由能（自动检查虚频）',
+        tddft: `计算前 ${nstates} 个激发态吸收能量 (eV)、波长 (nm) 与振子强度 f`,
+        nmr: '计算 GIAO 核磁共振各向同性磁屏蔽张量 (ppm)',
+        epr: '计算开壳层自由基 EPR g 张量与核超精细耦合 A 张量 (MHz / Gauss)',
+        charges: '拟合二阶段 RESP、CM5 与 Hirshfeld 原子电荷（可直接用于 MD 拓扑）',
+        polar: '计算静态偶极极化率张量与各向同性极化率',
+        ts: '使用 P-RFO 算法搜索一阶过渡态鞍点并验证唯一虚频',
+        'neb-ts': '在反应物与产物之间插值 7 个图像运行 CI-NEB 并自动衔接 P-RFO 过渡态精修',
+        conformers: '自动搜索可旋转键构象系综并按 298.15 K Boltzmann 权重排序',
+        'opv-params': '四点法自动优化中/阳/阴离子构型，输出空穴/电子重组能 λ_h / λ_e 与 RESP 电荷包',
+        aimd: '运行 300 K CSVVR 恒温从头算分子动力学并导出轨迹',
+      };
+      notes.push(`📌 <strong>本条命令作用</strong>：对 <code>${inp}</code> ${taskNames[task] || ''}。`);
+      if (mult > 1) {
+        notes.push(`⚡ 检测到自旋多重度 <code>--mult ${mult}</code>，CalChem 将自动启用非限制性开壳层求解器（无需手写 <code>--method uks</code>）。`);
+      }
+      if (parts.includes('--write-fchk')) {
+        notes.push(`🎨 算完生成的 <code>${stem}.fchk</code> 可直接拖入 <strong>WaveCraft</strong> 或 <strong>Multiwfn</strong> 绘制 HOMO/LUMO、ESP 静电势与弱相互作用图。`);
+      }
+      els.explain.innerHTML = notes.join(' ');
+    }
+
+    Object.values(els).forEach((el) => {
+      if (el && (el.tagName === 'SELECT' || el.tagName === 'INPUT')) {
+        el.addEventListener('input', updateBuilder);
+        el.addEventListener('change', updateBuilder);
+      }
+    });
+
+    els.copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(els.preview.textContent);
+        els.copyBtn.textContent = '已复制 ✓';
+        els.copyBtn.classList.add('ok');
+        setTimeout(() => {
+          els.copyBtn.textContent = '复制命令';
+          els.copyBtn.classList.remove('ok');
+        }, 1500);
+      } catch (_) {}
+    });
+
+    document.getElementById('doc-search').addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      document.querySelectorAll('.searchable').forEach((sec) => {
+        const hit = !q || sec.textContent.toLowerCase().includes(q);
+        sec.classList.toggle('hidden-by-search', !hit);
+      });
+    });
+
+    updateBuilder();
+  </script>
+</body>
+</html>

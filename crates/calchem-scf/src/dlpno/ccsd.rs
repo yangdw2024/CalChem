@@ -18,6 +18,76 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const PPL_GPU_MIN_WORK: usize = 32_768;
+const PPL_BATCH_MAX: usize = 64;
+const PPL_BATCH_DEFAULT_BUDGET_BYTES: usize = 384usize << 20;
+const PPL_BATCH_MIN_BUDGET_BYTES: usize = 16usize << 20;
+
+/// Optional host RAM ceiling from `CALCHEM_MAX_MEMORY_BYTES` (shared across CalChem engines).
+fn resolve_dlpno_host_mem_limit_bytes() -> Option<usize> {
+    std::env::var("CALCHEM_MAX_MEMORY_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+}
+
+/// Computes the per-batch retained workspace ceiling for the fused CCSD/PPL pass.
+///
+/// Honors `CALCHEM_MAX_MEMORY_BYTES` when set (allocating up to 1/4 of the budget for
+/// a single batch, clamped to `[16 MiB, 384 MiB]`), and otherwise caps GPU/CPU batches
+/// conservatively at `384 MiB` so large `TightPNO` dimers never buffer 64 huge `b_rca`
+/// tensors simultaneously in host RAM.
+fn resolve_ppl_batch_budget_bytes(host_limit: Option<usize>, use_gpu: bool) -> usize {
+    let default_cap = if use_gpu {
+        // Leave extra headroom for CUDA runtime + pinned host staging buffers.
+        192usize << 20
+    } else {
+        PPL_BATCH_DEFAULT_BUDGET_BYTES
+    };
+    match host_limit {
+        Some(limit) => (limit / 4)
+            .min(default_cap)
+            .max(PPL_BATCH_MIN_BUDGET_BYTES.min(limit)),
+        None => default_cap,
+    }
+}
+
+/// Estimates the retained host bytes for one Strong pair inside `batch_res`
+/// (`res` + `b_rca` + `t2_t` + `t1_aux`).
+fn estimate_pair_batch_bytes(np: usize, nqr: usize) -> usize {
+    let pp = np.saturating_mul(np);
+    let b_rca_elems = nqr.saturating_mul(pp);
+    let aux_elems = pp.saturating_add(np.saturating_mul(3));
+    let total_elems = pp
+        .saturating_mul(2)
+        .saturating_add(b_rca_elems)
+        .saturating_add(aux_elems);
+    total_elems.saturating_mul(std::mem::size_of::<f64>())
+}
+
+/// Computes the dynamic end index `[sb0..sb1)` for the next fused CCSD/PPL batch.
+///
+/// Always includes at least 1 pair (`sb1 >= sb0 + 1`) and never exceeds `PPL_BATCH_MAX` (64).
+fn next_ppl_batch_end(
+    sb0: usize,
+    strong_indices: &[usize],
+    pairs: &[DlpnoPair],
+    budget_bytes: usize,
+) -> usize {
+    let n = strong_indices.len();
+    let max_end = sb0.saturating_add(PPL_BATCH_MAX).min(n);
+    let mut sb1 = sb0;
+    let mut acc_bytes = 0usize;
+    while sb1 < max_end {
+        let p = &pairs[strong_indices[sb1]];
+        let pair_bytes = estimate_pair_batch_bytes(p.n_pno, p.n_q_eff);
+        if sb1 > sb0 && acc_bytes.saturating_add(pair_bytes) > budget_bytes {
+            break;
+        }
+        acc_bytes = acc_bytes.saturating_add(pair_bytes);
+        sb1 += 1;
+    }
+    sb1.max((sb0 + 1).min(n))
+}
 
 pub(crate) struct CcsdOutput {
     pub(crate) t1: Vec<Vec<f64>>,
@@ -109,6 +179,36 @@ pub(crate) fn run_ccsd(
     } else {
         None
     };
+
+    // Compute dynamic host-RAM batch budget and pre-flight minimum single-pair memory check.
+    let host_mem_limit = resolve_dlpno_host_mem_limit_bytes();
+    let ppl_batch_budget_bytes = resolve_ppl_batch_budget_bytes(host_mem_limit, opts.use_gpu);
+    let max_pair_batch_bytes = strong_indices.iter().fold(0usize, |acc, &idx| {
+        let p = &pairs[idx];
+        acc.max(estimate_pair_batch_bytes(p.n_pno, p.n_q_eff))
+    });
+    // Per-pair active peak inside the fused pass holds roughly b_hat_acr + b_rca + scratch (~2.5x b_rca).
+    let min_single_pair_working_bytes = max_pair_batch_bytes.saturating_mul(3);
+    if let Some(limit) = host_mem_limit {
+        if min_single_pair_working_bytes > limit {
+            return Err(CalcError::ResourceLimit(format!(
+                "DLPNO-CCSD requires at least {:.1} MiB host RAM for the largest Strong pair \
+                 (even at ppl_batch=1), exceeding CALCHEM_MAX_MEMORY_BYTES ({:.1} MiB). \
+                 Increase --max-mem / CALCHEM_MAX_MEMORY_BYTES, switch to NormalPNO, or run on CPU.",
+                min_single_pair_working_bytes as f64 / (1024.0 * 1024.0),
+                limit as f64 / (1024.0 * 1024.0),
+            )));
+        }
+    }
+    if opts.heartbeat {
+        eprintln!(
+            "[dlpno-ccsd] dynamic ppl_batch budget={:.1} MiB (max_pair={:.1} MiB, cap={}, gpu={})",
+            ppl_batch_budget_bytes as f64 / (1024.0 * 1024.0),
+            max_pair_batch_bytes as f64 / (1024.0 * 1024.0),
+            PPL_BATCH_MAX,
+            opts.use_gpu,
+        );
+    }
 
     let dt_prep = t_prep.elapsed().as_secs_f64();
     let t_iters = Instant::now();
@@ -526,14 +626,13 @@ pub(crate) fn run_ccsd(
             .collect();
         let t_i1_t2 = Instant::now();
         let mut t2_next_strong: Vec<Vec<f64>> = vec![Vec::new(); n_pairs_strong];
-        let ppl_batch = 64usize;
         let mut sb0 = 0usize;
         let mut cpu_y_rda = Vec::new();
         let mut cpu_tmp_ppl = Vec::new();
         let mut dt_ppl_acc = 0.0f64;
 
         while sb0 < n_pairs_strong {
-            let sb1 = (sb0 + ppl_batch).min(n_pairs_strong);
+            let sb1 = next_ppl_batch_end(sb0, strong_indices, pairs, ppl_batch_budget_bytes);
             let batch_res: Vec<(Vec<f64>, Vec<f64>, Vec<f64>, T1AuxPair)> = (sb0..sb1)
                 .into_par_iter()
                 .map_init(
@@ -1495,4 +1594,38 @@ pub(crate) fn run_ccsd(
         dt_prep,
         dt_iters,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ppl_batch_budget_respects_gpu_and_host_limit() {
+        assert_eq!(resolve_ppl_batch_budget_bytes(None, true), 192usize << 20);
+        assert_eq!(resolve_ppl_batch_budget_bytes(None, false), 384usize << 20);
+        assert_eq!(
+            resolve_ppl_batch_budget_bytes(Some(512usize << 20), true),
+            128usize << 20
+        );
+        assert_eq!(
+            resolve_ppl_batch_budget_bytes(Some(8usize << 30), true),
+            192usize << 20
+        );
+        // Tiny budget clamps down to limit without underflowing.
+        assert_eq!(
+            resolve_ppl_batch_budget_bytes(Some(4usize << 20), true),
+            4usize << 20
+        );
+    }
+
+    #[test]
+    fn test_estimate_pair_batch_bytes_scales_without_overflow() {
+        let small = estimate_pair_batch_bytes(10, 50);
+        let large = estimate_pair_batch_bytes(150, 700);
+        assert!(large > small);
+        assert!(large > 100usize << 20);
+        let huge = estimate_pair_batch_bytes(usize::MAX / 4, 16);
+        assert_eq!(huge, usize::MAX);
+    }
 }

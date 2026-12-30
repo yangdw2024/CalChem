@@ -875,8 +875,22 @@ pub(crate) fn build_ccsd_prep(
 
     let n_pao_sym = n_pao * (n_pao + 1) / 2;
     let packed_pao_bytes = n_pao_sym.saturating_mul(n_aux_sph).saturating_mul(8);
+    // Keep extra host headroom when CUDA runtime + pinned staging buffers are active.
+    let raw_pao_cap_bytes = {
+        let default_cap = if opts.use_gpu {
+            256usize << 20
+        } else {
+            MAX_RAW_PAO_PAO_BYTES
+        };
+        std::env::var("CALCHEM_MAX_MEMORY_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .map(|limit| (limit / 8).min(default_cap))
+            .unwrap_or(default_cap)
+    };
     let cache_raw_pao_pao =
-        opts.level == super::DlpnoLevel::CcsdT0 && packed_pao_bytes <= MAX_RAW_PAO_PAO_BYTES;
+        opts.level == super::DlpnoLevel::CcsdT0 && packed_pao_bytes <= raw_pao_cap_bytes;
     let mut raw_pao_pao: Option<Vec<f64>> = if cache_raw_pao_pao {
         Some(vec![0.0f64; n_aux_sph * n_pao_sym])
     } else {
@@ -898,7 +912,12 @@ pub(crate) fn build_ccsd_prep(
         None
     };
 
-    let p_blk_max = ((160usize << 20) / (n_ao * n_ao * 8).max(1)).clamp(1, 32);
+    let chunk_cap = if opts.use_gpu {
+        64usize << 20
+    } else {
+        160usize << 20
+    };
+    let p_blk_max = (chunk_cap / (n_ao * n_ao * 8).max(1)).clamp(1, 32);
     let mut chunk_ao = vec![0.0f64; p_blk_max * n_ao * n_ao];
     let mut chunk_pao = vec![0.0f64; p_blk_max * n_pao * n_pao];
 

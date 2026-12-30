@@ -2,120 +2,101 @@
 name: package-release-pipeline
 description: >-
   Standardized end-to-end workflow to verify, freeze, tag, and publish CalChem
-  (pure Rust + optional CUDA sm_120 native CLI and zero-Python npm CLI wrapper)
-  across GitHub (Repositories, Tags, Releases, Actions) and npm. Use whenever
-  releasing, publishing, deploying, or packaging CalChem to GitHub or npm.
+  (pure Rust + optional multi-arch CUDA native CLI, 14 workspace crates, npm CLI
+  wrapper, and lightweight PyPI CLI wrapper) across all 6 platforms (GitHub
+  Releases, crates.io, npm, PyPI, Gitee, GitLab) with automated GitHub Actions
+  and GitLab CI green verification. Use whenever releasing, publishing,
+  deploying, or packaging CalChem.
 ---
 
-# CalChem Package Release Pipeline (GitHub & npm)
+# CalChem 6-Platform Automated Release Pipeline
 
-This skill defines the standardized, zero-drift workflow for releasing **CalChem** — a pure Rust + optional CUDA (`sm_120`) native binary (`calchem_cli.exe`) paired with a zero-Python Node.js CLI wrapper (`@yangdw2024/calchem` in `npm/`).
+This skill defines the standardized, zero-drift workflow for releasing **CalChem** across all 6 distribution platforms (**GitHub Releases**, **crates.io**, **npm**, **PyPI**, **Gitee**, **GitLab**) via `.github/workflows/release.yml` and `.gitlab-ci.yml`.
 
-> **Distribution Status**: PyPI (`calchem-py`) was permanently retired in `v0.2.3`. Do **not** build wheels, `sdist`, or Python extension packages unless explicitly resurrected by architecture decision. Active channels are **GitHub Releases** and **npm**.
+> **Distribution Architecture**:
+> - **GitHub Releases**: Cross-platform CPU archives (`windows-x86_64`, `linux-x86_64`, `macos-arm64`) built automatically by CI + locally frozen multi-arch CUDA Windows archive (`sm_80/86/89/90/120` + PTX) uploaded via `gh release upload`.
+> - **crates.io**: All 14 workspace crates published in topological order (`calchem-model` → `calchem-cli`).
+> - **npm**: Zero-Python Node.js CLI wrapper (`@yangdw2024/calchem` in `npm/`).
+> - **PyPI**: Lightweight zero-dependency Python CLI wrapper (`calchem-qc` in `pypi/`).
+> - **Gitee & GitLab**: Automated idempotent mirrors of `master` + `v<ver>` tags (with `.gitlab-ci.yml` native CI on GitLab).
 
 ---
 
 ## 1. Quick Decision Matrix
 
-| Target Channel | Artifacts | Core Tools | Auth / Secret Handling |
+| Target Channel | Artifacts | Automation / Tools | Auth / Secret Handling |
 |---|---|---|---|
-| **GitHub** | Clean Git commit, annotated tag `v<ver>`, Windows x86_64 `.zip` + `SHA256SUMS.txt`, Release Notes | `git`, `gh` (`C:\Program Files\GitHub CLI\gh.exe` fallback on Windows), [`scripts/create_github_release.py`](./scripts/create_github_release.py) | `gh auth` or out-of-repo token (see [`references/github_api_secrets.md`](./references/github_api_secrets.md)) |
-| **npm** | Scoped zero-Python CLI wrapper (`npm/bin/calchem.js`, `npm/index.js`, `npm/index.d.ts`, `npm/package.json`) | `npm`, `npx`, [`scripts/wait_npm_propagation.py`](./scripts/wait_npm_propagation.py) | Out-of-repo local private file + ephemeral `--userconfig` destroyed in `finally` |
+| **GitHub** | Clean commit, tag `v<ver>`, CPU archives + local multi-arch CUDA `.zip` + `SHA256SUMS*.txt`, Pages | `.github/workflows/release.yml`, `gh release upload`, `gh run watch` | Built-in `GITHUB_TOKEN` + local `gh auth` |
+| **crates.io** | 14 workspace crates in topological order | `release.yml` (`publish-crates`, `--locked --no-verify`, auto 429 retry) | GitHub Secret `CRATES_IO_TOKEN` |
+| **npm** | `@yangdw2024/calchem` (`npm/`) | `release.yml` (`publish-npm`, `npm pkg fix` + `npm pack --dry-run`) | GitHub Secret `NPM_TOKEN` (or ephemeral local `--userconfig`) |
+| **PyPI** | `calchem-qc` (`pypi/`) | `release.yml` (`publish-pypi`, `python -m build` + `twine upload --skip-existing`) | GitHub Secret `PYPI_API_TOKEN` |
+| **Gitee** | `master` + `v<ver>` mirror (`dream-y_2_0/CalChem`) | `release.yml` (`mirror-git-platforms`, idempotent `ls-remote` tag check) | GitHub Secret `GITEE_TOKEN` |
+| **GitLab** | `master` + `v<ver>` mirror (`yangdw2024/CalChem`) + `.gitlab-ci.yml` | `release.yml` (`mirror-git-platforms`) + GitLab CI | GitHub Secret `GITLAB_TOKEN` |
 
 ---
 
 ## 2. Pre-Release Integrity Gate (Mandatory Before Tagging)
 
-All checks below must pass **sequentially** (never run concurrent Cargo builds/tests) with `RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=1`:
+All checks below must pass **sequentially** (never run concurrent Cargo builds/tests) with `RAYON_NUM_THREADS=8`, `OMP_NUM_THREADS=1`, `--jobs 2`:
 
-1. **Single Frozen Release Binary & Zero Drift**:
-   - Confirm no file under `crates/` has `LastWriteTimeUtc` newer than `build_target/release/calchem_cli.exe` (`NewerThanExeCount == 0`).
-   - Record the exact SHA256 of `calchem_cli.exe` (and `.cubin` if CUDA is built) and verify all final benchmark/audit outputs share that exact SHA256.
-   - Freeze `crates/` once final audit completes until release tagging and publishing finish.
-2. **Test & Lint Gates**:
-   - `cargo test --workspace --no-fail-fast` (explicitly list any `#[ignore]` tests in release records).
-   - `cargo clippy --workspace --all-targets` (`0` errors).
-   - `python -m unittest discover -s E:\YDW\Trae_Gaussian\scripts -p "test_*.py" -v` (`verify_calchem_job.py` contract suite).
+1. **Multi-Arch Release Binary & Zero Drift**:
+   - Clear `CALCHEM_CUDA_ARCHS` before final Release build so `calchem-cuda` compiles full fatbin (`sm_80/86/89/90/120` + PTX).
+   - Confirm no file under `crates/` has `LastWriteTimeUtc` newer than `target/release/calchem_cli.exe` (`NewerThanExeCount == 0`).
+   - Record exact SHA256 of `calchem_cli.exe` in `README.md` and freeze `crates/` until release tagging finishes.
+2. **Test, Lint, CUDA & Redlines Gates**:
+   - `cargo clippy --workspace --all-targets --jobs 2` (`0` errors).
+   - `cargo test --release --workspace --jobs 2 -- --test-threads=1` (explicitly report passed/failed/`#[ignore]`).
+   - `compute-sanitizer --tool memcheck/initcheck --port 55100 --target-processes application-only` (`0` errors) + `CALCHEM_MAX_GPU_MEM_MB=1` fallback test.
+   - `python -m unittest discover -s scripts -p "test_*.py" -v` and `python "$OSS_REDLINES_AUDIT" .` (`ERRORS=0`).
+   - `cd npm && npm pkg fix && npm pack --dry-run` (zero `dist/test/`, zero platform binaries).
 3. **Version Parity Check**:
-   - Align version across workspace `Cargo.toml`, `crates/calchem-cli/Cargo.toml`, `npm/package.json`, and `README.md` / `npm/README.md`.
-4. **Honesty Gate for Release Notes**:
-   - Slow items, unsupported combinations, GPU small-molecule launch overhead, CPU/GPU thread counts, and accuracy tolerances must be listed **side-by-side** with verified speedups. Never omit failures, `#[ignore]` tests, or method boundaries.
+   - Align identical `X.Y.Z` across all 14 `crates/*/Cargo.toml` (including inter-crate dep versions), `Cargo.lock`, `npm/package.json`, `npm/README.md`, `pypi/pyproject.toml`, `pypi/calchem_qc/__init__.py`, `CITATION.cff`, `CHANGELOG.md`, and `README.md`.
 
 ---
 
-## 3. GitHub Distribution Workflow (Windows-Safe)
+## 3. One-Click 6-Platform Automated Release
 
-### Step 3.1: Commit, Tag & Push
+### Step 3.1: Tag & Push (Triggers All 6 Platforms)
 ```bash
-git status --short
-git tag -a v<version> -m "Release v<version>"
+git tag -a v<ver> -m "Release CalChem v<ver>"
 git push origin master
-git push origin v<version>
+git push origin v<ver>
+```
+This automatically triggers `.github/workflows/release.yml`, which runs:
+- `build-release` + `publish-github-release` (Windows/Linux/macOS CPU archives + `SHA256SUMS.txt`)
+- `publish-crates` (14 crates in topological order; skips `already exists`; sleeps `630s` and retries up to 4× on HTTP `429` new-crate burst limits)
+- `publish-npm` (`npm pkg fix` + `npm pack --dry-run` + `npm publish --access public`, skips `previously published`)
+- `publish-pypi` (`python -m build` + `twine check` + `twine upload --skip-existing`)
+- `mirror-git-platforms` (idempotent push of `master` and `v<ver>` to Gitee & GitLab without `--force-with-lease` on ad-hoc URLs)
+
+### Step 3.2: Upload Local Multi-Arch CUDA Windows Asset
+Stage the frozen CUDA archive on `D:\` (never inside `E:\`), generate `SHA256SUMS-cuda.txt`, and attach to the GitHub Release:
+```powershell
+gh release upload v<ver> "$BENCHMARK_ROOT\calchem_cli-v<ver>-windows-x86_64-cuda.zip" "$BENCHMARK_ROOT\SHA256SUMS-cuda.txt" --clobber
 ```
 
-### Step 3.2: Package Release Archive & Checksums
-Stage release archive (`calchem_cli-v<version>-windows-x86_64.zip`) and `SHA256SUMS.txt` cleanly without polluting the repository working tree:
-- Package the audited `calchem_cli.exe` (and required runtime files/docs if applicable).
-- Generate `SHA256SUMS.txt` matching exact uppercase/lowercase hex digests and byte sizes.
-
-### Step 3.3: Create GitHub Release (UTF-8 File Notes, Safe `gh.exe` Lookup)
-On Windows:
-- `gh.exe` may not be in default `PATH`; check `Get-Command gh` and fall back to `C:\Program Files\GitHub CLI\gh.exe`.
-- Always write release notes to a **UTF-8 without BOM** file and pass `--notes-file <path>` (never pass multi-line Chinese/Markdown `--notes` strings inline on PowerShell CLI, which risks mojibake or quoting corruption).
-- Alternatively use [`scripts/create_github_release.py`](./scripts/create_github_release.py) and verify uploaded asset names, sizes, and digests via `gh release view v<version>`.
+### Step 3.3: Safe Idempotent Retry (`workflow_dispatch`)
+To re-sync mirrors or retry registry publishes without rebuilding binaries:
+```bash
+gh workflow run release.yml --ref master -f tag=v<ver> -f skip_build=true
+```
 
 ---
 
-## 4. npm Publishing Workflow (Zero-Python CLI Wrapper)
+## 4. Credential Hygiene & Local Fallback
 
-For native Rust/CUDA engines, npm distributes a lightweight Node.js wrapper that locates the user's native binary cleanly via `CALCHEM_BIN` or `PATH`. See [`references/npm_cli_wrapper_pattern.md`](./references/npm_cli_wrapper_pattern.md) for layout guidance.
-
-### Step 4.1: Manifest & Strict Binary Resolution Rules
-1. **Scoped Package Visibility & Bin Entry (`npm/package.json`)**:
-   ```json
-   {
-     "bin": {
-       "calchem": "bin/calchem.js"
-     },
-     "publishConfig": {
-       "access": "public"
-     }
-   }
-   ```
-   *(No `./` prefix on `bin/calchem.js`, preventing npm normalization warnings.)*
-2. **Fail-Fast `CALCHEM_BIN` Contract (`npm/index.js` & `npm/bin/calchem.js`)**:
-   - No Python probing or `pip install` fallback exists.
-   - If the caller explicitly sets `CALCHEM_BIN`, verify that exact binary exists/executes and **fail fast with a clear non-zero error** if invalid — never silently fall back to another binary on `PATH` or stale paths.
-3. **Dry-Run Tarball Inspection**:
-   ```bash
-   cd npm && npm pack --dry-run
-   ```
-   Confirm zero stray artifacts, logs, `.env`, or secret files appear in the packed tarball.
-
-### Step 4.2: Credential Isolation & Ephemeral `--userconfig` Publish
-**Security Red Line**: Never store publish tokens inside `E:\` repository files, never hardcode secret paths or token values in docs/scripts, and never persist `_authToken` in `~/.npmrc`.
-
-Follow this exact ephemeral publish-and-purge sequence (PowerShell):
-1. Read the token from an **out-of-repo local private file** (stored outside any Git repo).
-2. Write a temporary config file (`$tmpNpmrc` in temp storage) containing `//registry.npmjs.org/:_authToken=<TOKEN>` with newline encoding.
-3. Execute inside `try { ... } finally { ... }`:
-   - Verify auth: `npm --userconfig $tmpNpmrc whoami`
-   - Publish: `npm --userconfig $tmpNpmrc publish --access public` (inside `npm/`)
-4. In the mandatory `finally` block:
-   - Delete `$tmpNpmrc` (`Remove-Item -Force -ErrorAction SilentlyContinue`).
-   - Clear any accidental user-level token: `npm config delete //registry.npmjs.org/:_authToken` (suppress harmless missing-key exit if unset).
-   - Verify default state is unauthenticated again: run `npm whoami` (without `--userconfig`) and confirm it **exits non-zero** (`POST_CLEAR_WHOAMI_RC != 0`).
-
-### Step 4.3: Post-Publish Verification & PowerShell Stderr Pitfall
-1. Wait for npm edge CDN propagation (`npm view <pkg>@<ver> dist.shasum` or [`scripts/wait_npm_propagation.py`](./scripts/wait_npm_propagation.py)).
-2. Smoke-test end-user execution: `npx --yes @yangdw2024/calchem@<ver> --version`.
-3. **PowerShell 5.1 `stderr` Trap**: Native CLIs like `calchem_cli.exe --help` write to `stderr` even when exiting `0`, which causes PowerShell with `$ErrorActionPreference = 'Stop'` to throw `NativeCommandError`. Wrap CLI verification checks via `cmd /c "... >nul 2>&1"` and inspect `$LASTEXITCODE`.
+- **Primary**: Keep `NPM_TOKEN`, `PYPI_API_TOKEN`, `CRATES_IO_TOKEN`, `GITEE_TOKEN`, and `GITLAB_TOKEN` strictly in GitHub Actions Encrypted Secrets (`gh secret set <NAME>` via stdin).
+- **Never** embed tokens in `.git/config`, repo files, scripts, or persistent `~/.npmrc`. If a local fallback `npm publish` is ever needed, use an ephemeral `--userconfig` destroyed in a `finally` block and verify `npm whoami` exits non-zero afterward.
+- **PowerShell 5.1 `stderr` Trap**: Native CLIs like `calchem_cli.exe --help` may write to `stderr` even on exit `0`; wrap checks cleanly and inspect `$LASTEXITCODE`.
 
 ---
 
-## 5. Post-Release Verification Checklist
+## 5. Post-Release All-CI-Green Verification Checklist
 
-- [ ] **Git**: Working tree clean (`git status --short` empty); `master` and `v<ver>` pushed to `origin`.
-- [ ] **GitHub Release**: Tag `v<ver>` release published with Windows x86_64 `.zip` + `SHA256SUMS.txt` and honest release notes (both gains and known boundaries/slow items).
-- [ ] **npm**: `@yangdw2024/calchem@<ver>` live with `latest` tag, clean tarball verified, `npx` smoke test exits `0`.
-- [ ] **Secret Hygiene**: Temporary `--userconfig` removed, `~/.npmrc` clean, default `npm whoami` confirmed non-zero exit.
+- [ ] **GitHub CI**: `CI` workflow **100% green** on `master` across `windows-latest`, `ubuntu-latest`, `macos-latest`, and `Verifier & npm Wrapper Contracts`.
+- [ ] **GitHub Release & Pages**: `Release` and `Deploy GitHub Pages` green; `gh release view v<ver>` lists CPU archives + multi-arch CUDA `.zip` + checksums.
+- [ ] **crates.io**: All 14 `calchem-*` crates live at `<ver>` (`0 pending`).
+- [ ] **npm**: `npm view @yangdw2024/calchem version` == `<ver>` and `npx --yes @yangdw2024/calchem@<ver> --version` exits `0`.
+- [ ] **PyPI**: `https://pypi.org/pypi/calchem-qc/json` reports `<ver>`.
+- [ ] **Gitee & GitLab**: `git ls-remote` confirms `master` and `v<ver>` match GitHub; GitLab CI pipeline (`.gitlab-ci.yml`) is **100% green**.
+- [ ] **Secret Hygiene**: `git remote -v` clean (no embedded tokens) and `repo_redlines_audit.py` reports `ERRORS=0`.

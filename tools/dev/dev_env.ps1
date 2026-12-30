@@ -4,12 +4,12 @@
 $script:CalChemRepo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $rt = Join-Path $script:CalChemRepo 'build_target\runtime'
 
-$env:CALCHEM_PYTHON = 'D:\YDW\Trae_Gromacs\miniconda3\python.exe'
-$env:CALCHEM_CARGO  = 'D:\cargo\bin\cargo.exe'
-$env:CALCHEM_RUFF   = 'D:\YDW\Trae_Gromacs\miniconda3\Scripts\ruff.exe'
+$env:CALCHEM_PYTHON = if ($env:CALCHEM_PYTHON) { $env:CALCHEM_PYTHON } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
+$env:CALCHEM_CARGO  = if ($env:CALCHEM_CARGO)  { $env:CALCHEM_CARGO }  else { (Get-Command cargo -ErrorAction SilentlyContinue).Source }
+$env:CALCHEM_RUFF   = if ($env:CALCHEM_RUFF)   { $env:CALCHEM_RUFF }   else { (Get-Command ruff -ErrorAction SilentlyContinue).Source }
 
-$env:CARGO_HOME = 'D:\cargo'
-$env:RUSTUP_HOME = 'D:\rustup'
+if (-not $env:CARGO_HOME)  { $env:CARGO_HOME  = Join-Path $rt 'cargo' }
+if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $rt 'rustup' }
 $env:RUSTUP_NO_UPDATE_CHECK = '1'
 $env:CARGO_TARGET_DIR = Join-Path $script:CalChemRepo 'build_target'
 $env:RAYON_NUM_THREADS = '4'
