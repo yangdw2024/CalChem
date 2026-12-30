@@ -276,3 +276,61 @@ fn test_dlpno_gpu_cpu_parity_h2o() {
         assert_eq!(gpu.gpu_fallback_invocations, 0, "expected zero GPU fallbacks");
     }
 }
+
+#[test]
+fn test_dlpno_disk_streamed_b_ab_parity_and_cleanup() {
+    let mol = h2o();
+    let basis = BasisSet::from_name("def2-SVP", &mol).unwrap();
+    let scf_opts = ScfOptions {
+        spherical: true,
+        conv_energy: 1e-11,
+        conv_density: 1e-9,
+        direct: Some(true),
+        ..Default::default()
+    };
+    let wfn = rhf(&mol, &basis, &scf_opts).unwrap();
+    let (c, n_occ) = wfn_c_mat(&wfn);
+    let opts = DlpnoOptions {
+        level: DlpnoLevel::CcsdT0,
+        tier: PnoTier::Normal,
+        localize: LocalizationMethod::FosterBoys,
+        frozen_core: true,
+        conv_energy: 1e-10,
+        conv_amp: 1e-8,
+        ..Default::default()
+    };
+
+    let mem_res = run_dlpno(&mol, &basis, &c, &wfn.mo_energies, n_occ, None, &opts).unwrap();
+
+    let scratch_dir =
+        std::env::temp_dir().join(format!("calchem_dlpno_spill_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+
+    std::env::set_var("CALCHEM_SCRATCH_DIR", &scratch_dir);
+    std::env::set_var("CALCHEM_DLPNO_B_AB_RAM_BYTES", "0");
+    let disk_out = run_dlpno(&mol, &basis, &c, &wfn.mo_energies, n_occ, None, &opts);
+    std::env::remove_var("CALCHEM_DLPNO_B_AB_RAM_BYTES");
+    std::env::remove_var("CALCHEM_SCRATCH_DIR");
+
+    let disk_res = disk_out.unwrap();
+    assert!(mem_res.converged && disk_res.converged);
+    let diff = (disk_res.e_corr_eh - mem_res.e_corr_eh).abs();
+    assert!(
+        diff < 1e-12,
+        "DLPNO disk-streamed b_ab_pno mismatch: {:.14} vs {:.14} (diff={:.3e})",
+        disk_res.e_corr_eh,
+        mem_res.e_corr_eh,
+        diff
+    );
+
+    let leftovers: Vec<_> = std::fs::read_dir(&scratch_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+    assert!(
+        leftovers.is_empty(),
+        "expected RAII cleanup of DLPNO scratch files, found: {leftovers:?}"
+    );
+}

@@ -167,6 +167,7 @@ pub(crate) fn run_ccsd(
     let comps = prep.comps;
     let raw_pao_pao = prep.raw_pao_pao;
     let k_norms = prep.k_norms;
+    let b_ab_store = prep.b_ab_store;
 
     // Persistent GPU arena for Strong-pair PPL contractions
     let (max_b_elems, max_pp_elems) = strong_indices.iter().fold((0usize, 0usize), |(mb, mp), &idx| {
@@ -202,11 +203,12 @@ pub(crate) fn run_ccsd(
     }
     if opts.heartbeat {
         eprintln!(
-            "[dlpno-ccsd] dynamic ppl_batch budget={:.1} MiB (max_pair={:.1} MiB, cap={}, gpu={})",
+            "[dlpno-ccsd] dynamic ppl_batch budget={:.1} MiB (max_pair={:.1} MiB, cap={}, gpu={}, b_ab_disk={})",
             ppl_batch_budget_bytes as f64 / (1024.0 * 1024.0),
             max_pair_batch_bytes as f64 / (1024.0 * 1024.0),
             PPL_BATCH_MAX,
             opts.use_gpu,
+            b_ab_store.is_disk_backed(),
         );
     }
 
@@ -730,10 +732,22 @@ pub(crate) fn run_ccsd(
                         }
 
                         // Expand b_ab_pno ONCE into contiguous b_ab_full[a, f, r] (reused by g_vv, w_ar, r_ovvv, b_hat_acr!)
+                        // Supports zero-copy in-memory slice OR stateless positioned read from BAbPnoStore.
                         let mut b_hat_acr = vec![0.0f64; pp * nqr];
+                        let b_ab_disk_buf: Vec<f64>;
+                        let b_ab_slice: &[f64] = if let Some((off_b, len_b)) = p.b_ab_disk_entry {
+                            let mut tmp_ab = vec![0.0f64; len_b];
+                            b_ab_store
+                                .read_exact_f64(off_b, &mut tmp_ab)
+                                .expect("valid streamed b_ab_pno read");
+                            b_ab_disk_buf = tmp_ab;
+                            &b_ab_disk_buf
+                        } else {
+                            &p.b_ab_pno
+                        };
                         for a in 0..np {
                             for c in 0..np {
-                                let src = &p.b_ab_pno[sym_idx(a, c) * nqr..(sym_idx(a, c) + 1) * nqr];
+                                let src = &b_ab_slice[sym_idx(a, c) * nqr..(sym_idx(a, c) + 1) * nqr];
                                 let dst = &mut b_hat_acr[(a * np + c) * nqr..(a * np + c + 1) * nqr];
                                 dst.copy_from_slice(src);
                             }

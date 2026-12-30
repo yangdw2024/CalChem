@@ -887,8 +887,9 @@ pub(crate) struct DlpnoPair {
     pub(crate) e_sc_full: f64,
     pub(crate) e_sc_pno: f64,
     pub(crate) delta_e_pno: f64,
-    // Filled for Strong pairs in CCSD:
+    // Filled for Strong pairs in CCSD (empty when spilled to `BAbPnoStore` disk backing):
     pub(crate) b_ab_pno: Vec<f64>,
+    pub(crate) b_ab_disk_entry: Option<(u64, usize)>,
     // Filled for component-global cross-pair CCSD:
     pub(crate) b_comp_i_pno: Vec<f64>,
     pub(crate) b_comp_j_pno: Vec<f64>,

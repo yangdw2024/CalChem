@@ -22,6 +22,165 @@ use std::sync::Arc;
 
 const AB_BATCH: usize = 16;
 const MAX_RAW_PAO_PAO_BYTES: usize = 1_600_000_000;
+const B_AB_GPU_MEM_BUDGET_BYTES: usize = 1024usize << 20;
+const B_AB_CPU_MEM_BUDGET_BYTES: usize = 2048usize << 20;
+const RAW_AB_STREAM_GPU_BATCH_BYTES: usize = 512usize << 20;
+const RAW_AB_STREAM_CPU_BATCH_BYTES: usize = 1024usize << 20;
+
+fn dlpno_scratch_dir() -> std::path::PathBuf {
+    std::env::var_os("CALCHEM_SCRATCH_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn dlpno_temp_path(tag: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dlpno_scratch_dir().join(format!("calchem_{tag}_{}_{seq}.bin", std::process::id()))
+}
+
+struct TempScratchFile {
+    path: std::path::PathBuf,
+}
+
+impl TempScratchFile {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempScratchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Optional RAII disk-backed store for Strong-pair `b_ab_pno` tensors (`f64`, bit-exact).
+///
+/// When total Strong-pair `b_ab_pno` bytes exceed the host memory budget, each pair's
+/// `(nps * n_q_eff)` `f64` block is streamed sequentially to a scratch file and read back
+/// via stateless positioned I/O (`seek_read` / `read_exact_at`) without mutex contention.
+pub(crate) struct BAbPnoStore {
+    file: Option<std::fs::File>,
+    _guard: Option<TempScratchFile>,
+}
+
+impl BAbPnoStore {
+    pub(crate) fn none() -> Self {
+        Self {
+            file: None,
+            _guard: None,
+        }
+    }
+
+    pub(crate) fn is_disk_backed(&self) -> bool {
+        self.file.is_some()
+    }
+
+    pub(crate) fn read_exact_f64(&self, offset_bytes: u64, dst: &mut [f64]) -> Result<(), CalcError> {
+        let file = self.file.as_ref().ok_or_else(|| {
+            CalcError::Internal("Attempted disk read on in-memory BAbPnoStore".into())
+        })?;
+        let n_bytes = dst
+            .len()
+            .checked_mul(std::mem::size_of::<f64>())
+            .ok_or_else(|| CalcError::ResourceLimit("b_ab_pno read byte size overflow".into()))?;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n_bytes) };
+        read_exact_at_pos(file, offset_bytes, bytes).map_err(|e| {
+            CalcError::Internal(format!(
+                "Failed reading streamed b_ab_pno block at offset {offset_bytes} ({n_bytes} B): {e}"
+            ))
+        })
+    }
+}
+
+#[cfg(windows)]
+fn read_exact_at_pos(file: &std::fs::File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in streamed b_ab_pno file",
+            ));
+        }
+        offset += n as u64;
+        let tmp = buf;
+        buf = &mut tmp[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at_pos(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn read_exact_at_pos(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    cloned.read_exact(buf)
+}
+
+fn write_all_f64<W: std::io::Write>(writer: &mut W, src: &[f64]) -> Result<(), CalcError> {
+    let n_bytes = src
+        .len()
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or_else(|| CalcError::ResourceLimit("DLPNO scratch write byte size overflow".into()))?;
+    let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, n_bytes) };
+    writer
+        .write_all(bytes)
+        .map_err(|e| CalcError::Internal(format!("Failed writing DLPNO scratch file: {e}")))
+}
+
+fn read_all_f64<R: std::io::Read>(reader: &mut R, dst: &mut [f64]) -> Result<(), CalcError> {
+    let n_bytes = dst
+        .len()
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or_else(|| CalcError::ResourceLimit("DLPNO scratch read byte size overflow".into()))?;
+    let bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n_bytes) };
+    reader
+        .read_exact(bytes)
+        .map_err(|e| CalcError::Internal(format!("Failed reading DLPNO scratch file: {e}")))
+}
+
+fn resolve_b_ab_mem_budget_bytes(use_gpu: bool) -> usize {
+    if let Ok(raw) = std::env::var("CALCHEM_DLPNO_B_AB_RAM_BYTES") {
+        if let Ok(v) = raw.trim().parse::<usize>() {
+            return v;
+        }
+    }
+    let default_cap = if use_gpu {
+        B_AB_GPU_MEM_BUDGET_BYTES
+    } else {
+        B_AB_CPU_MEM_BUDGET_BYTES
+    };
+    std::env::var("CALCHEM_MAX_MEMORY_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|limit| (limit / 4).min(default_cap))
+        .unwrap_or(default_cap)
+}
+
+fn resolve_raw_ab_batch_budget_bytes(use_gpu: bool) -> usize {
+    let default_cap = if use_gpu {
+        RAW_AB_STREAM_GPU_BATCH_BYTES
+    } else {
+        RAW_AB_STREAM_CPU_BATCH_BYTES
+    };
+    std::env::var("CALCHEM_MAX_MEMORY_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|limit| (limit / 8).min(default_cap).max(64usize << 20))
+        .unwrap_or(default_cap)
+}
 
 pub(crate) struct CompData {
     pub(crate) fit_sph: Vec<usize>,
@@ -37,6 +196,7 @@ pub(crate) struct CcsdPrepData {
     pub(crate) comps: Vec<CompData>,
     pub(crate) raw_pao_pao: Option<Vec<f64>>,
     pub(crate) k_norms: Vec<f64>,
+    pub(crate) b_ab_store: BAbPnoStore,
 }
 
 pub(crate) struct Lmp2Output {
@@ -397,6 +557,7 @@ pub(crate) fn run_lmp2(
                 e_sc_pno,
                 delta_e_pno,
                 b_ab_pno: Vec::new(),
+                b_ab_disk_entry: None,
                 b_comp_i_pno: Vec::new(),
                 b_comp_j_pno: Vec::new(),
                 comp_id: 0,
@@ -897,14 +1058,67 @@ pub(crate) fn build_ccsd_prep(
         None
     };
 
-    let mut raw_ab_strong: Vec<Vec<f64>> = strong_indices
-        .iter()
-        .map(|&idx| {
-            let p = &pairs[idx];
-            let nps = p.n_pno * (p.n_pno + 1) / 2;
-            vec![0.0f64; nps * p.fit_ij.len()]
-        })
-        .collect();
+    let total_raw_ab_bytes: usize = strong_indices.iter().fold(0usize, |acc, &idx| {
+        let p = &pairs[idx];
+        let nps = p.n_pno.saturating_mul(p.n_pno.saturating_add(1)) / 2;
+        acc.saturating_add(
+            nps.saturating_mul(p.fit_ij.len())
+                .saturating_mul(std::mem::size_of::<f64>()),
+        )
+    });
+    let total_b_ab_bytes: usize = strong_indices.iter().fold(0usize, |acc, &idx| {
+        let p = &pairs[idx];
+        let nps = p.n_pno.saturating_mul(p.n_pno.saturating_add(1)) / 2;
+        acc.saturating_add(
+            nps.saturating_mul(p.n_q_eff)
+                .saturating_mul(std::mem::size_of::<f64>()),
+        )
+    });
+    let b_ab_mem_budget = resolve_b_ab_mem_budget_bytes(opts.use_gpu);
+    let raw_ab_batch_budget = resolve_raw_ab_batch_budget_bytes(opts.use_gpu);
+    let spill_b_ab = total_b_ab_bytes > b_ab_mem_budget || total_raw_ab_bytes > b_ab_mem_budget;
+
+    if spill_b_ab && opts.heartbeat {
+        eprintln!(
+            "[dlpno-ccsd-prep] streaming b_ab_pno to disk (total_raw={:.1} MiB, total_b_ab={:.1} MiB, budget={:.1} MiB, batch_cap={:.1} MiB)",
+            total_raw_ab_bytes as f64 / (1024.0 * 1024.0),
+            total_b_ab_bytes as f64 / (1024.0 * 1024.0),
+            b_ab_mem_budget as f64 / (1024.0 * 1024.0),
+            raw_ab_batch_budget as f64 / (1024.0 * 1024.0),
+        );
+    }
+
+    let mut raw_ab_strong: Vec<Vec<f64>> = if spill_b_ab {
+        Vec::new()
+    } else {
+        strong_indices
+            .iter()
+            .map(|&idx| {
+                let p = &pairs[idx];
+                let nps = p.n_pno * (p.n_pno + 1) / 2;
+                vec![0.0f64; nps * p.fit_ij.len()]
+            })
+            .collect()
+    };
+
+    // In disk-backed mode, stream the packed upper-triangular (g | p, q) PAO integrals once
+    // to a temporary scratch file so AO->PAO runs strictly ONCE while host RAM stays flat.
+    let raw_pao_disk_guard = if spill_b_ab && raw_pao_pao.is_none() {
+        Some(TempScratchFile::new(dlpno_temp_path("raw_pao_pao")))
+    } else {
+        None
+    };
+    let mut raw_pao_disk_writer = if let Some(ref g) = raw_pao_disk_guard {
+        let f = std::fs::File::create(&g.path).map_err(|e| {
+            CalcError::Internal(format!(
+                "Failed creating DLPNO raw_pao_pao scratch file '{}': {e}",
+                g.path.display()
+            ))
+        })?;
+        Some(std::io::BufWriter::with_capacity(8 << 20, f))
+    } else {
+        None
+    };
 
     let v_half_for_df = if can_reuse_df.is_some() {
         Some(metric_sqrt_rect(v_sph, 1e-12)?)
@@ -920,6 +1134,11 @@ pub(crate) fn build_ccsd_prep(
     let p_blk_max = (chunk_cap / (n_ao * n_ao * 8).max(1)).clamp(1, 32);
     let mut chunk_ao = vec![0.0f64; p_blk_max * n_ao * n_ao];
     let mut chunk_pao = vec![0.0f64; p_blk_max * n_pao * n_pao];
+    let mut packed_pao_row = if raw_pao_disk_writer.is_some() {
+        vec![0.0f64; n_pao_sym]
+    } else {
+        Vec::new()
+    };
 
     let use_gpu_pao = opts.use_gpu
         && calchem_cuda::is_cuda_available()
@@ -1031,91 +1250,326 @@ pub(crate) fn build_ccsd_prep(
                         .copy_from_slice(&pp_in[a * n_pao..a * n_pao + a + 1]);
                 }
             }
+        } else if let Some(ref mut writer) = raw_pao_disk_writer {
+            for pl in 0..p_len {
+                let pp_in = &chunk_pao[pl * n_pao * n_pao..(pl + 1) * n_pao * n_pao];
+                for a in 0..n_pao {
+                    let base = a * (a + 1) / 2;
+                    packed_pao_row[base..base + a + 1]
+                        .copy_from_slice(&pp_in[a * n_pao..a * n_pao + a + 1]);
+                }
+                write_all_f64(writer, &packed_pao_row)?;
+            }
         }
 
-        raw_ab_strong
-            .par_iter_mut()
-            .enumerate()
-            .for_each_init(
-                || (Vec::new(), Vec::new(), Vec::new()),
-                |(raw_dom, tmp_dom_pno, proj_pno), (si, dst_ab)| {
-                    let p = &pairs[strong_indices[si]];
-                    let n_qr = p.fit_ij.len();
-                    let n_dom = p.dom_ij.len();
-                    let np = p.n_pno;
-                    raw_dom.resize(n_dom * n_dom, 0.0);
-                    tmp_dom_pno.resize(n_dom * np, 0.0);
-                    proj_pno.resize(np * np, 0.0);
-                    for (cq, &gq) in p.fit_ij.iter().enumerate() {
-                        if gq < p0 || gq >= p1 {
-                            continue;
-                        }
-                        let pl = gq - p0;
-                        let pp_in = &chunk_pao[pl * n_pao * n_pao..(pl + 1) * n_pao * n_pao];
-                        for (r, &pr) in p.dom_ij.iter().enumerate() {
-                            let s_row = &pp_in[pr * n_pao..(pr + 1) * n_pao];
-                            for c in 0..=r {
-                                let val = s_row[p.dom_ij[c]];
-                                raw_dom[r * n_dom + c] = val;
-                                raw_dom[c * n_dom + r] = val;
+        if !spill_b_ab {
+            raw_ab_strong
+                .par_iter_mut()
+                .enumerate()
+                .for_each_init(
+                    || (Vec::new(), Vec::new(), Vec::new()),
+                    |(raw_dom, tmp_dom_pno, proj_pno), (si, dst_ab)| {
+                        let p = &pairs[strong_indices[si]];
+                        let n_qr = p.fit_ij.len();
+                        let n_dom = p.dom_ij.len();
+                        let np = p.n_pno;
+                        raw_dom.resize(n_dom * n_dom, 0.0);
+                        tmp_dom_pno.resize(n_dom * np, 0.0);
+                        proj_pno.resize(np * np, 0.0);
+                        for (cq, &gq) in p.fit_ij.iter().enumerate() {
+                            if gq < p0 || gq >= p1 {
+                                continue;
+                            }
+                            let pl = gq - p0;
+                            let pp_in = &chunk_pao[pl * n_pao * n_pao..(pl + 1) * n_pao * n_pao];
+                            for (r, &pr) in p.dom_ij.iter().enumerate() {
+                                let s_row = &pp_in[pr * n_pao..(pr + 1) * n_pao];
+                                for c in 0..=r {
+                                    let val = s_row[p.dom_ij[c]];
+                                    raw_dom[r * n_dom + c] = val;
+                                    raw_dom[c * n_dom + r] = val;
+                                }
+                            }
+                            gemm_nn_into(
+                                n_dom,
+                                np,
+                                n_dom,
+                                &raw_dom[..n_dom * n_dom],
+                                &p.d_pao_to_pno,
+                                &mut tmp_dom_pno[..n_dom * np],
+                            );
+                            gemm_tn_into(
+                                np,
+                                np,
+                                n_dom,
+                                &p.d_pao_to_pno,
+                                &tmp_dom_pno[..n_dom * np],
+                                &mut proj_pno[..np * np],
+                            );
+                            for a in 0..np {
+                                let base = a * (a + 1) / 2;
+                                for b in 0..=a {
+                                    dst_ab[(base + b) * n_qr + cq] = proj_pno[a * np + b];
+                                }
                             }
                         }
-                        gemm_nn_into(
-                            n_dom,
-                            np,
-                            n_dom,
-                            &raw_dom[..n_dom * n_dom],
-                            &p.d_pao_to_pno,
-                            &mut tmp_dom_pno[..n_dom * np],
-                        );
-                        gemm_tn_into(
-                            np,
-                            np,
-                            n_dom,
-                            &p.d_pao_to_pno,
-                            &tmp_dom_pno[..n_dom * np],
-                            &mut proj_pno[..np * np],
-                        );
-                        for a in 0..np {
-                            let base = a * (a + 1) / 2;
-                            for b in 0..=a {
-                                dst_ab[(base + b) * n_qr + cq] = proj_pno[a * np + b];
-                            }
-                        }
-                    }
-                },
-            );
+                    },
+                );
+        }
 
         p0 = p1;
     }
     let _ = pao_gpu_ws;
     drop(chunk_ao);
     drop(chunk_pao);
-
-    let mut b_start = 0usize;
-    while b_start < n_pairs_strong {
-        let b_end = (b_start + AB_BATCH).min(n_pairs_strong);
-        let batch_raw: Vec<(usize, Vec<f64>)> = (b_start..b_end)
-            .map(|si| (si, std::mem::take(&mut raw_ab_strong[si])))
-            .collect();
-        let batch_out: Vec<(usize, Vec<f64>)> = batch_raw
-            .into_par_iter()
-            .map(|(si, raw_ab)| -> Result<(usize, Vec<f64>), CalcError> {
-                let p = &pairs[strong_indices[si]];
-                let nps = p.n_pno * (p.n_pno + 1) / 2;
-                let n_qr = p.fit_ij.len();
-                let v_arc = get_pair_v_loc(p, v_sph)?;
-                let mut b_ab = vec![0.0f64; nps * p.n_q_eff];
-                gemm_nt_into(nps, p.n_q_eff, n_qr, &raw_ab, &v_arc.0, &mut b_ab);
-                drop(raw_ab);
-                Ok((si, b_ab))
-            })
-            .collect::<Result<Vec<_>, CalcError>>()?;
-        for (si, b_ab) in batch_out {
-            pairs[strong_indices[si]].b_ab_pno = b_ab;
-        }
-        b_start = b_end;
+    drop(packed_pao_row);
+    if let Some(mut w) = raw_pao_disk_writer.take() {
+        use std::io::Write;
+        w.flush().map_err(|e| {
+            CalcError::Internal(format!("Failed flushing DLPNO raw_pao_pao scratch file: {e}"))
+        })?;
     }
+
+    let b_ab_store = if spill_b_ab {
+        let b_ab_path = dlpno_temp_path("b_ab_pno");
+        let b_ab_guard = TempScratchFile::new(b_ab_path.clone());
+        let mut b_ab_writer = std::io::BufWriter::with_capacity(
+            8 << 20,
+            std::fs::File::create(&b_ab_path).map_err(|e| {
+                CalcError::Internal(format!(
+                    "Failed creating DLPNO b_ab_pno scratch file '{}': {e}",
+                    b_ab_path.display()
+                ))
+            })?,
+        );
+        let mut cur_offset: u64 = 0;
+
+        let mut sb0 = 0usize;
+        let read_blk_len = ((64usize << 20) / (n_pao_sym * 8).max(1)).clamp(1, 64);
+        let mut pao_sym_blk = vec![0.0f64; read_blk_len * n_pao_sym];
+
+        while sb0 < n_pairs_strong {
+            let mut sb1 = sb0;
+            let mut acc_bytes = 0usize;
+            while sb1 < n_pairs_strong {
+                let p = &pairs[strong_indices[sb1]];
+                let nps = p.n_pno.saturating_mul(p.n_pno.saturating_add(1)) / 2;
+                let pair_bytes = nps
+                    .saturating_mul(p.fit_ij.len())
+                    .saturating_mul(std::mem::size_of::<f64>());
+                if sb1 > sb0 && acc_bytes.saturating_add(pair_bytes) > raw_ab_batch_budget {
+                    break;
+                }
+                acc_bytes = acc_bytes.saturating_add(pair_bytes);
+                sb1 += 1;
+            }
+            sb1 = sb1.max((sb0 + 1).min(n_pairs_strong));
+
+            let mut batch_raw: Vec<Vec<f64>> = (sb0..sb1)
+                .map(|si| {
+                    let p = &pairs[strong_indices[si]];
+                    let nps = p.n_pno * (p.n_pno + 1) / 2;
+                    vec![0.0f64; nps * p.fit_ij.len()]
+                })
+                .collect();
+
+            if let Some(ref cache) = raw_pao_pao {
+                batch_raw
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each_init(
+                        || (Vec::new(), Vec::new(), Vec::new()),
+                        |(raw_dom, tmp_dom_pno, proj_pno), (bi, dst_ab)| {
+                            let p = &pairs[strong_indices[sb0 + bi]];
+                            let n_qr = p.fit_ij.len();
+                            let n_dom = p.dom_ij.len();
+                            let np = p.n_pno;
+                            raw_dom.resize(n_dom * n_dom, 0.0);
+                            tmp_dom_pno.resize(n_dom * np, 0.0);
+                            proj_pno.resize(np * np, 0.0);
+                            for (cq, &gq) in p.fit_ij.iter().enumerate() {
+                                let pp_sym = &cache[gq * n_pao_sym..(gq + 1) * n_pao_sym];
+                                for (r, &pr) in p.dom_ij.iter().enumerate() {
+                                    for c in 0..=r {
+                                        let pc = p.dom_ij[c];
+                                        let (hi, lo) = if pr >= pc { (pr, pc) } else { (pc, pr) };
+                                        let val = pp_sym[hi * (hi + 1) / 2 + lo];
+                                        raw_dom[r * n_dom + c] = val;
+                                        raw_dom[c * n_dom + r] = val;
+                                    }
+                                }
+                                gemm_nn_into(
+                                    n_dom,
+                                    np,
+                                    n_dom,
+                                    &raw_dom[..n_dom * n_dom],
+                                    &p.d_pao_to_pno,
+                                    &mut tmp_dom_pno[..n_dom * np],
+                                );
+                                gemm_tn_into(
+                                    np,
+                                    np,
+                                    n_dom,
+                                    &p.d_pao_to_pno,
+                                    &tmp_dom_pno[..n_dom * np],
+                                    &mut proj_pno[..np * np],
+                                );
+                                for a in 0..np {
+                                    let base = a * (a + 1) / 2;
+                                    for b in 0..=a {
+                                        dst_ab[(base + b) * n_qr + cq] = proj_pno[a * np + b];
+                                    }
+                                }
+                            }
+                        },
+                    );
+            } else if let Some(ref g) = raw_pao_disk_guard {
+                let mut reader = std::io::BufReader::with_capacity(
+                    8 << 20,
+                    std::fs::File::open(&g.path).map_err(|e| {
+                        CalcError::Internal(format!(
+                            "Failed opening DLPNO raw_pao_pao scratch file '{}': {e}",
+                            g.path.display()
+                        ))
+                    })?,
+                );
+                let mut g0 = 0usize;
+                while g0 < n_aux_sph {
+                    let g_len = read_blk_len.min(n_aux_sph - g0);
+                    let g1 = g0 + g_len;
+                    read_all_f64(&mut reader, &mut pao_sym_blk[..g_len * n_pao_sym])?;
+                    let blk_ref = &pao_sym_blk[..g_len * n_pao_sym];
+                    batch_raw
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each_init(
+                            || (Vec::new(), Vec::new(), Vec::new()),
+                            |(raw_dom, tmp_dom_pno, proj_pno), (bi, dst_ab)| {
+                                let p = &pairs[strong_indices[sb0 + bi]];
+                                let n_qr = p.fit_ij.len();
+                                let n_dom = p.dom_ij.len();
+                                let np = p.n_pno;
+                                raw_dom.resize(n_dom * n_dom, 0.0);
+                                tmp_dom_pno.resize(n_dom * np, 0.0);
+                                proj_pno.resize(np * np, 0.0);
+                                for (cq, &gq) in p.fit_ij.iter().enumerate() {
+                                    if gq < g0 || gq >= g1 {
+                                        continue;
+                                    }
+                                    let gl = gq - g0;
+                                    let pp_sym = &blk_ref[gl * n_pao_sym..(gl + 1) * n_pao_sym];
+                                    for (r, &pr) in p.dom_ij.iter().enumerate() {
+                                        for c in 0..=r {
+                                            let pc = p.dom_ij[c];
+                                            let (hi, lo) = if pr >= pc { (pr, pc) } else { (pc, pr) };
+                                            let val = pp_sym[hi * (hi + 1) / 2 + lo];
+                                            raw_dom[r * n_dom + c] = val;
+                                            raw_dom[c * n_dom + r] = val;
+                                        }
+                                    }
+                                    gemm_nn_into(
+                                        n_dom,
+                                        np,
+                                        n_dom,
+                                        &raw_dom[..n_dom * n_dom],
+                                        &p.d_pao_to_pno,
+                                        &mut tmp_dom_pno[..n_dom * np],
+                                    );
+                                    gemm_tn_into(
+                                        np,
+                                        np,
+                                        n_dom,
+                                        &p.d_pao_to_pno,
+                                        &tmp_dom_pno[..n_dom * np],
+                                        &mut proj_pno[..np * np],
+                                    );
+                                    for a in 0..np {
+                                        let base = a * (a + 1) / 2;
+                                        for b in 0..=a {
+                                            dst_ab[(base + b) * n_qr + cq] = proj_pno[a * np + b];
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    g0 = g1;
+                }
+            }
+
+            let batch_out: Vec<(usize, Vec<f64>)> = batch_raw
+                .into_par_iter()
+                .enumerate()
+                .map(|(bi, raw_ab)| -> Result<(usize, Vec<f64>), CalcError> {
+                    let si = sb0 + bi;
+                    let p = &pairs[strong_indices[si]];
+                    let nps = p.n_pno * (p.n_pno + 1) / 2;
+                    let n_qr = p.fit_ij.len();
+                    let v_arc = get_pair_v_loc(p, v_sph)?;
+                    let mut b_ab = vec![0.0f64; nps * p.n_q_eff];
+                    gemm_nt_into(nps, p.n_q_eff, n_qr, &raw_ab, &v_arc.0, &mut b_ab);
+                    drop(raw_ab);
+                    Ok((si, b_ab))
+                })
+                .collect::<Result<Vec<_>, CalcError>>()?;
+
+            for (si, b_ab) in batch_out {
+                let len = b_ab.len();
+                write_all_f64(&mut b_ab_writer, &b_ab)?;
+                let p = &mut pairs[strong_indices[si]];
+                p.b_ab_pno = Vec::new();
+                p.b_ab_disk_entry = Some((cur_offset, len));
+                cur_offset = cur_offset.saturating_add((len * std::mem::size_of::<f64>()) as u64);
+            }
+            sb0 = sb1;
+        }
+        drop(pao_sym_blk);
+        drop(raw_pao_disk_guard);
+        {
+            use std::io::Write;
+            b_ab_writer.flush().map_err(|e| {
+                CalcError::Internal(format!("Failed flushing DLPNO b_ab_pno scratch file: {e}"))
+            })?;
+        }
+        drop(b_ab_writer);
+        let ro_file = std::fs::File::open(&b_ab_path).map_err(|e| {
+            CalcError::Internal(format!(
+                "Failed reopening DLPNO b_ab_pno scratch file '{}': {e}",
+                b_ab_path.display()
+            ))
+        })?;
+        BAbPnoStore {
+            file: Some(ro_file),
+            _guard: Some(b_ab_guard),
+        }
+    } else {
+        let mut b_start = 0usize;
+        while b_start < n_pairs_strong {
+            let b_end = (b_start + AB_BATCH).min(n_pairs_strong);
+            let batch_raw: Vec<(usize, Vec<f64>)> = (b_start..b_end)
+                .map(|si| (si, std::mem::take(&mut raw_ab_strong[si])))
+                .collect();
+            let batch_out: Vec<(usize, Vec<f64>)> = batch_raw
+                .into_par_iter()
+                .map(|(si, raw_ab)| -> Result<(usize, Vec<f64>), CalcError> {
+                    let p = &pairs[strong_indices[si]];
+                    let nps = p.n_pno * (p.n_pno + 1) / 2;
+                    let n_qr = p.fit_ij.len();
+                    let v_arc = get_pair_v_loc(p, v_sph)?;
+                    let mut b_ab = vec![0.0f64; nps * p.n_q_eff];
+                    gemm_nt_into(nps, p.n_q_eff, n_qr, &raw_ab, &v_arc.0, &mut b_ab);
+                    drop(raw_ab);
+                    Ok((si, b_ab))
+                })
+                .collect::<Result<Vec<_>, CalcError>>()?;
+            for (si, b_ab) in batch_out {
+                let p = &mut pairs[strong_indices[si]];
+                p.b_ab_pno = b_ab;
+                p.b_ab_disk_entry = None;
+            }
+            b_start = b_end;
+        }
+        BAbPnoStore::none()
+    };
 
     let k_norms: Vec<f64> = pairs
         .iter()
@@ -1128,6 +1582,7 @@ pub(crate) fn build_ccsd_prep(
         comps,
         raw_pao_pao,
         k_norms,
+        b_ab_store,
     })
 }
 

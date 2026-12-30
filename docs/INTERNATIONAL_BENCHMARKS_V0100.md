@@ -49,16 +49,14 @@ Source logs: `$BENCHMARK_ROOT/v100_m4/gate2_x2c/*.json`.
 
 ---
 
-## 4. `v0.10.0` Frozen Binary Re-Verification (`147262FA...`)
+## 4. `v0.10.0` Frozen Binary Re-Verification (`7E282535...`)
 
-- **Frozen binary**: `target/release/calchem_cli.exe` (`39,787,520` bytes)
-- **SHA256**: `147262FA408DCF5C7E32F0390E8DA3D3E6052A5906BD84CEBB9EC1FE52DBED68`
+- **Frozen binary**: `target/release/calchem_cli.exe` (`39,849,472` bytes)
+- **SHA256**: `7E282535574F4D1B10A3A6679D4751560C879EF74A44A2931C7E79B315C675FA`
 - **Version / Drift / Imports**: `calchem_cli 0.10.0`, `NewerThanExeCount = 0`, `DUMPBIN_BAD_IMPORTS = 0`
-- **Lint & Tests**: `clippy` CUDA & `no_cuda` `-D warnings` = `0 errors, 0 warnings`; Release workspace tests = `80 suites, 398 passed, 0 failed, 1 ignored` (`profile_60atom_pm6_l8bo_cluster_stages`).
-- **P0-2 `2C-X2C snso` (4/4 PASS)**: `AuH` (`-18969.741037`, `14831.18 cm⁻¹`, `6.00 s`), `TlH` (`-20217.037917`, `46716.86 cm⁻¹`, `3.39 s`), `HI` (`-7107.322851`, `5208.76 cm⁻¹`, `1.94 s`), `I2` (`-14213.496534`, `4540.57 cm⁻¹`, `4.07 s`).
-- **P0-1 `DLPNO-CCSD(T0) TightPNO --spherical --df-scf --gpu` (PARTIAL / HONEST LIMIT)**:
-  - Dynamic `ppl_batch` budget (`192 MiB` GPU / `384 MiB` CPU) + `raw_pao_pao` GPU cap (`256 MiB`) + pre-iteration `CalcError::ResourceLimit` guard implemented and unit-tested.
-  - On this 16 GB RAM host, `s66_benzene_dimer_pd_gpu_AB` still hits host commit exhaustion (`rc=3221226505`): `diag_pm.py` measured `PM = 7.47 GiB` after CUDA/DF-SCF init (`t=4.4 s`), `10.25 GiB` at end of `dlpno-mp2` (`t=37.8 s`), and **`18.85 GiB`** (`+8.60 GiB` in 2.8 s) inside `build_ccsd_prep` (`raw_ab_strong`/`b_ab_pno` holding all 422 Strong pairs in `f64`). Full resolution requires disk-backed/streamed `b_ab_pno` (tracked for `M5/M6`).
-- **M1 Smoke (5/5 PASS, `fb=0`)**: `df_rhf_ri_mp2_bz_dimer` (`3.26 s`, `gk=740`), `giao_nmr_thiophene` (`2.06 s`, `gk=11`), `epr_ch3_rad` (`0.50 s`, `gk=73`), `l3_tzvp_water` (`0.46 s`, `gk=68`), `opv_params_h2o_dimer` (`2.51 s`).
-- **`compute-sanitizer`**: `memcheck` & `initcheck` `0 errors` on `dlpno_h2o_gpu` and `x2c_HI_gpu`; `pbc_diamond` timed out at `300 s` under sanitizer instrumentation.
-- **Clean-room E2E (CJK + spaces path)**: `15/15 PASS` (incl. `Multiwfn 3.8` `.fchk` load & 3-tier CUDA fallback).
+- **Lint & Tests**: `clippy -p calchem-scf -p calchem-cli --all-targets -- -D warnings` = `0 errors, 0 warnings`; `cargo test --release -p calchem-scf` = `16 suites, 69 passed, 0 failed, 1 ignored` (incl. `test_dlpno_disk_streamed_b_ab_parity_and_cleanup` `< 1e-12 Eh` parity & RAII cleanup); prior full workspace Release test = `80 suites, 398 passed, 0 failed, 1 ignored`.
+- **P0-1 `DLPNO-CCSD(T0) TightPNO --spherical --df-scf --gpu` (OOM ELIMINATED; `(T0)` wall > 4200 s)**:
+  - `s66_benzene_dimer_pd_gpu_AB`: `build_ccsd_prep` `PM` dropped `18,848.6 MiB` → `11,060.0 MiB` (`-7.79 GiB`), peak `WS = 5,135.8 MiB` (`-4.80 GiB` vs CPU `9,932 MiB`), peak `PM = 14,653.3 MiB`. All 17 CCSD iterations converged cleanly with zero OOM (`E_strong = -1.9273745114 Eh`, `dE = 7.13e-9`, bit-exact vs CPU 8T). Hit `4,200 s` script timeout inside `(T0)` (`rc = -9`, `scratch_leftovers = []`).
+  - `s66_pyridine_dimer_gpu_AB`: peak `WS = 5,753.6 MiB` (`-4.17 GiB` vs CPU `9,928 MiB`), peak `PM = 14,415.4 MiB`. All 20 CCSD iterations converged cleanly with zero OOM (`E_strong = -1.9864946099 Eh`, `dE = 4.53e-9`, bit-exact vs CPU 8T). Hit `4,200 s` script timeout inside `(T0)` (`rc = -9`, `scratch_leftovers = []`).
+- **Quick Regression on `7E282535...` (3/3 PASS)**: `AuH_dzp_snso` (`2.88 s`, `rc=0`, `-18969.741037 Eh`), `TlH_dzp_snso` (`3.14 s`, `rc=0`, `-20217.037917 Eh`), `df_rhf_ri_mp2_bz_dimer` (`3.31 s`, `rc=0`, `gk=740, fb=0`, `-462.679176 Eh`).
+- **Prior `147262FA...` Full Gates**: M1 smoke `5/5 PASS (fb=0)`; P0-2 `2C-X2C snso` `4/4 PASS`; `compute-sanitizer` `memcheck`/`initcheck` `0 errors` on `dlpno_h2o_gpu` and `x2c_HI_gpu` (`pbc_diamond` timed out at `300 s`); Clean-room E2E (CJK + spaces path) `15/15 PASS`.
