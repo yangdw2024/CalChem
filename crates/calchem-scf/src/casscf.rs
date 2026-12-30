@@ -2006,6 +2006,11 @@ pub fn run_casscf_with_options(
                 spherical,
             )?
         }
+        calchem_model::RelativisticMode::X2c2c | calchem_model::RelativisticMode::X2c2c1e => {
+            return Err(calchem_model::CalcError::UnsupportedMethod(
+                "CASSCF currently supports none or sfx2c-1e relativistic modes (not 2C-X2C)".into(),
+            ));
+        }
     };
     let e_nuc = basis.nuclear_repulsion_energy(mol);
 

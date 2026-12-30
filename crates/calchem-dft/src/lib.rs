@@ -15,6 +15,7 @@ pub mod gcp;
 pub mod grid;
 pub mod lebedev;
 pub mod mgga;
+pub mod pbc_grid;
 pub mod vxc;
 pub mod xc;
 pub mod xc_ad;
@@ -33,6 +34,7 @@ pub use mgga::{
     eval_mgga_rks_derivs1, eval_xc_rks_mgga_derivs2, eval_xc_rks_mgga_derivs3,
     eval_xc_uks_mgga_derivs2, Jet3D2, Jet3D3, Jet7D2, XcRksMggaDerivs3, XcUksMggaDerivs2,
 };
+pub use pbc_grid::{build_pbc_grid, eval_pbc_ao_at_point};
 pub use vxc::{
     evaluate_vxc_rks, evaluate_vxc_uks, xc_nuclear_gradient, xc_nuclear_gradient_with_gpu,
     RksVxcEngine, UksVxcEngine,

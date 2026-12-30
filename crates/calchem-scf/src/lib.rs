@@ -5,10 +5,12 @@ pub mod diis;
 pub mod dlpno;
 pub mod fci;
 pub mod fock_builder;
+pub mod ghf_x2c;
 pub mod guess;
 pub mod localize;
 pub mod mp2;
 pub mod nevpt2;
+pub mod pbc;
 pub mod rhf;
 pub mod rks;
 pub mod stability;
@@ -31,6 +33,7 @@ pub use fci::{compute_rdm1, compute_rdm12, compute_rdm3, natural_orbitals, valid
 pub use fock_builder::{
     CosxStageEngines, RksFockAccumulator, RksFockBuilder, UksFockAccumulator, UksFockBuilder,
 };
+pub use ghf_x2c::{default_speed_of_light_au, run_ghf_x2c, GhfX2cResult};
 pub use guess::{sad_atomic_density_blocks, sad_guess, sad_guess_uhf, InitialGuess};
 pub use localize::{
     compute_overlap_sqrt, localize_occupied_orbitals, LocalizationMethod, LocalizationResult,
@@ -40,6 +43,11 @@ pub use mp2::{
     RiMp2Result,
 };
 pub use nevpt2::{run_sc_nevpt2, Nevpt2Result, Nevpt2StateResult, Nevpt2Subspaces};
+pub use pbc::{
+    compute_band_structure, compute_dos, eval_pbc_vxc_rks, pbc_gpu_cmatmul, run_pbc_scf,
+    BandLabelOut, BandStructureResult, DosResult, PbcKpointData, PbcOptions, PbcResult,
+    SmearingMode,
+};
 pub use rhf::{rhf, rhf_with_guess, rhf_with_guess_and_charges_with_engines, rhf_with_guess_with_engines};
 pub use rks::{
     rks, rks_with_grid, rks_with_grid_and_guess, rks_with_grid_and_guess_and_charges_with_engines,
@@ -81,6 +89,11 @@ pub fn build_hcore(
                 calchem_int::SPEED_OF_LIGHT_AU,
                 opts.spherical,
             )?
+        }
+        calchem_model::RelativisticMode::X2c2c | calchem_model::RelativisticMode::X2c2c1e => {
+            return Err(calchem_model::CalcError::UnsupportedMethod(
+                "Two-component spin-orbit X2C (x2c-2c / x2c-2c-1e) requires the complex GHF/GKS solver".into(),
+            ));
         }
     };
     if !point_charges.is_empty() {

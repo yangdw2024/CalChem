@@ -1,3 +1,11 @@
+pub mod complex;
+pub use complex::{
+    c_right_divide, cgemm_nh_into, cgemm_nn_into, cmatmul, cmatmul_ab_herm, cmatmul_aherm_b,
+    eigh_herm, fft1d_inplace, fft3d_inplace, herm_canonical_ortho, herm_inv_sqrt, herm_sqrt,
+    CMatrix2D, HermitianEigen,
+};
+pub use faer::complex_native::c64;
+
 use calchem_model::CalcError;
 
 #[derive(Debug, Clone, PartialEq)]

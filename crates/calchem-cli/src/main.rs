@@ -2,6 +2,7 @@ mod args;
 mod checkpoint;
 mod qcschema;
 mod tasks_ext;
+mod tasks_m4;
 mod ux;
 
 pub(crate) use args::*;
@@ -94,6 +95,9 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
     if cli.task == Task::CrystalEmbed {
         return run_crystal_embed_cli(&cli);
     }
+    if cli.task == Task::Pbc {
+        return tasks_m4::run_pbc_cli(&cli);
+    }
     let t_total_start = Instant::now();
 
     let t0 = Instant::now();
@@ -149,6 +153,10 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
         None
     };
     let t_basis = t1.elapsed();
+
+    if cli.relativistic.is_two_component() {
+        return tasks_m4::run_ghf_x2c_cli(&cli, &mol, &basis);
+    }
 
     let opts = ScfOptions {
         max_iter: cli.max_iter,
@@ -3590,6 +3598,9 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
             fchk_payload = out.fchk_payload;
             settings = out.settings;
         }
+        Task::Pbc => {
+            return Err("PBC task should have been dispatched prior to molecular SCF".into());
+        }
     }
 
     let t_post = t_post0.elapsed();
@@ -3647,6 +3658,7 @@ fn run_with_args(raw_args: &[String]) -> Result<(), String> {
             Task::Conformers => "Conformers",
             Task::Charges => "Charges",
             Task::OpvParams => "OpvParams",
+            Task::Pbc => "PBC",
         };
         let spin_prefix = match cli.method {
             Method::Rhf

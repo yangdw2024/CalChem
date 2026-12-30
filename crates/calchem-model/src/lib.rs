@@ -1,3 +1,10 @@
+pub mod crystal;
+pub use crystal::{
+    build_band_path, covalent_radius_ang, load_cif, load_poscar, lookup_high_sym_kpt, parse_cif,
+    parse_kmesh_str, parse_lattice_str, parse_poscar, parse_symop, BandPath, BandPointLabel,
+    CifAtomSite, CifStructure, KMesh, KPoint, PeriodicCell, SocScreeningMode, SymOp,
+};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -297,7 +304,7 @@ fn default_lindep_thresh() -> f64 {
     1e-6
 }
 
-/// Scalar relativistic one-electron Hamiltonian mode.
+/// Relativistic one-electron Hamiltonian mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RelativisticMode {
     /// Non-relativistic one-electron Hamiltonian `h = T + V (+ ECP)`.
@@ -305,6 +312,10 @@ pub enum RelativisticMode {
     None,
     /// Exact all-electron spin-free two-component one-electron decoupling (`SFX2C-1e`).
     Sfx2c1e,
+    /// Exact all-electron two-component variational spin-orbit decoupling with 2e SOC screening (`2C-X2C` / `amfX2C` / `SNSO`).
+    X2c2c,
+    /// Bare one-electron two-component variational spin-orbit decoupling (`2C-X2C-1e`, no 2e SOC screening).
+    X2c2c1e,
 }
 
 impl RelativisticMode {
@@ -312,8 +323,10 @@ impl RelativisticMode {
         match name.trim().to_ascii_lowercase().as_str() {
             "none" | "nr" | "nonrel" | "off" => Ok(Self::None),
             "x2c" | "sfx2c" | "sfx2c-1e" | "sfx2c1e" | "sf-x2c-1e" => Ok(Self::Sfx2c1e),
+            "x2c-2c" | "2c-x2c" | "x2c2c" | "2cx2c" | "amfx2c" | "amf-x2c" => Ok(Self::X2c2c),
+            "x2c-2c-1e" | "2c-x2c-1e" | "x2c2c1e" | "2cx2c1e" => Ok(Self::X2c2c1e),
             other => Err(CalcError::UnsupportedMethod(format!(
-                "Unknown relativistic mode '{other}'; expected none or x2c (sfx2c-1e)"
+                "Unknown relativistic mode '{other}'; expected none, x2c (sfx2c-1e), x2c-2c, or x2c-2c-1e"
             ))),
         }
     }
@@ -322,11 +335,17 @@ impl RelativisticMode {
         match self {
             Self::None => "none",
             Self::Sfx2c1e => "sfx2c-1e",
+            Self::X2c2c => "x2c-2c",
+            Self::X2c2c1e => "x2c-2c-1e",
         }
     }
 
     pub fn is_x2c(&self) -> bool {
-        matches!(self, Self::Sfx2c1e)
+        matches!(self, Self::Sfx2c1e | Self::X2c2c | Self::X2c2c1e)
+    }
+
+    pub fn is_two_component(&self) -> bool {
+        matches!(self, Self::X2c2c | Self::X2c2c1e)
     }
 }
 

@@ -1507,6 +1507,11 @@ pub fn casscf_nuclear_gradient(
             }
             g_nn_s
         }
+        RelativisticMode::X2c2c | RelativisticMode::X2c2c1e => {
+            return Err(CalcError::UnsupportedMethod(
+                "CASSCF gradients do not support 2C-X2C".into(),
+            ));
+        }
     };
 
     // Separable 2e factors:

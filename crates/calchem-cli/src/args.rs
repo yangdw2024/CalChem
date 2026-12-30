@@ -65,6 +65,7 @@ pub(crate) enum Task {
     Charges,
     OpvParams,
     Mecp,
+    Pbc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +202,21 @@ pub(crate) struct CliArgs {
     pub(crate) mecp_alpha: f64,
     pub(crate) mecp_gap_tol: f64,
     pub(crate) mecp_max_gperp: f64,
+    pub(crate) lattice_str: Option<String>,
+    pub(crate) poscar_path: Option<String>,
+    pub(crate) kmesh_str: Option<String>,
+    pub(crate) band_path: Option<String>,
+    pub(crate) band_npts: usize,
+    pub(crate) band_csv: Option<String>,
+    pub(crate) dos: bool,
+    pub(crate) dos_sigma_ev: f64,
+    pub(crate) dos_csv: Option<String>,
+    pub(crate) smearing_mode: calchem_scf::SmearingMode,
+    pub(crate) smearing_ev: f64,
+    pub(crate) rsgdf_omega: Option<f64>,
+    pub(crate) no_ewald_exxdiv: bool,
+    pub(crate) soc_screen: calchem_model::SocScreeningMode,
+    pub(crate) c_light_au: Option<f64>,
 }
 
 const KNOWN_FLAGS: &[&str] = &[
@@ -306,6 +322,22 @@ const KNOWN_FLAGS: &[&str] = &[
     "--md-seed",
     "--traj-out",
     "--rel",
+    "--relativistic",
+    "--soc-screen",
+    "--c-light",
+    "--lattice",
+    "--poscar",
+    "--kmesh",
+    "--band-path",
+    "--band-npts",
+    "--band-csv",
+    "--dos",
+    "--dos-sigma",
+    "--dos-csv",
+    "--smearing",
+    "--smearing-ev",
+    "--rsgdf-omega",
+    "--no-ewald-exxdiv",
     "--cif",
     "--crystal-radius",
     "--embed-charge",
@@ -534,6 +566,21 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
     let mut rmsd_thresh_ang = 0.25_f64;
     let mut conformers_xyz: Option<String> = None;
     let mut opv_out: Option<String> = None;
+    let mut lattice_str: Option<String> = None;
+    let mut poscar_path: Option<String> = None;
+    let mut kmesh_str: Option<String> = None;
+    let mut band_path: Option<String> = None;
+    let mut band_npts: usize = 15;
+    let mut band_csv: Option<String> = None;
+    let mut dos = false;
+    let mut dos_sigma_ev: f64 = 0.15;
+    let mut dos_csv: Option<String> = None;
+    let mut smearing_mode = calchem_scf::SmearingMode::None;
+    let mut smearing_ev: f64 = 0.0;
+    let mut rsgdf_omega: Option<f64> = None;
+    let mut no_ewald_exxdiv = false;
+    let mut soc_screen = calchem_model::SocScreeningMode::Snso;
+    let mut c_light_au: Option<f64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -592,6 +639,7 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
                     "charges" | "resp" | "cm5" => Task::Charges,
                     "opv-params" | "opv_params" | "opv" => Task::OpvParams,
                     "mecp" | "meci" | "ci-opt" | "crossing" => Task::Mecp,
+                    "pbc" | "periodic" | "solid" | "crystal-scf" | "bands" => Task::Pbc,
                     _ => {
                         return Err(format!(
                             "Unsupported --task '{v}' (expected energy, grad, opt, mecp, ts, freq, tddft, nmr, epr, polar, charges, coupling, opv-params, conformers, neb, neb-ts, scan, aimd, vibronic, or crystal-embed)"
@@ -679,6 +727,68 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
                 let v = next_val(&mut i, "--rel")?;
                 relativistic =
                     calchem_model::RelativisticMode::from_name(&v).map_err(|e| e.to_string())?;
+            }
+            "--soc-screen" => {
+                let v = next_val(&mut i, "--soc-screen")?;
+                soc_screen =
+                    calchem_model::SocScreeningMode::from_name(&v).map_err(|e| e.to_string())?;
+            }
+            "--c-light" => {
+                let v = next_val(&mut i, "--c-light")?;
+                let c: f64 = v.parse().map_err(|_| format!("Invalid --c-light '{v}'"))?;
+                if !c.is_finite() || c <= 0.0 {
+                    return Err("--c-light must be finite and positive".into());
+                }
+                c_light_au = Some(c);
+            }
+            "--lattice" => {
+                lattice_str = Some(next_val(&mut i, "--lattice")?);
+            }
+            "--poscar" => {
+                poscar_path = Some(next_val(&mut i, "--poscar")?);
+            }
+            "--kmesh" => {
+                kmesh_str = Some(next_val(&mut i, "--kmesh")?);
+            }
+            "--band-path" => {
+                band_path = Some(next_val(&mut i, "--band-path")?);
+            }
+            "--band-npts" => {
+                let v = next_val(&mut i, "--band-npts")?;
+                band_npts = v.parse().map_err(|_| format!("Invalid --band-npts '{v}'"))?;
+            }
+            "--band-csv" => {
+                band_csv = Some(next_val(&mut i, "--band-csv")?);
+            }
+            "--dos" => {
+                dos = true;
+            }
+            "--dos-sigma" => {
+                let v = next_val(&mut i, "--dos-sigma")?;
+                dos_sigma_ev = v.parse().map_err(|_| format!("Invalid --dos-sigma '{v}'"))?;
+            }
+            "--dos-csv" => {
+                dos_csv = Some(next_val(&mut i, "--dos-csv")?);
+            }
+            "--smearing" => {
+                let v = next_val(&mut i, "--smearing")?;
+                smearing_mode =
+                    calchem_scf::SmearingMode::from_name(&v).map_err(|e| e.to_string())?;
+            }
+            "--smearing-ev" => {
+                let v = next_val(&mut i, "--smearing-ev")?;
+                smearing_ev = v.parse().map_err(|_| format!("Invalid --smearing-ev '{v}'"))?;
+            }
+            "--rsgdf-omega" => {
+                let v = next_val(&mut i, "--rsgdf-omega")?;
+                let w: f64 = v.parse().map_err(|_| format!("Invalid --rsgdf-omega '{v}'"))?;
+                if !w.is_finite() || w <= 0.0 {
+                    return Err("--rsgdf-omega must be finite and positive".into());
+                }
+                rsgdf_omega = Some(w);
+            }
+            "--no-ewald-exxdiv" => {
+                no_ewald_exxdiv = true;
             }
             "--cif" => {
                 cif_path = Some(next_val(&mut i, "--cif")?);
@@ -1639,7 +1749,30 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
     if task == Task::CrystalEmbed && cif_path.is_none() {
         return Err("--task crystal-embed requires --cif <file.cif>".into());
     }
+    let has_pbc_flags = lattice_str.is_some()
+        || poscar_path.is_some()
+        || kmesh_str.is_some()
+        || band_path.is_some()
+        || dos;
+    if has_pbc_flags && task != Task::Pbc {
+        if task == Task::Energy {
+            task = Task::Pbc;
+        } else {
+            return Err(format!(
+                "PBC flags (--lattice/--poscar/--kmesh/--band-path/--dos) cannot be combined with --task {:?}; use --task pbc",
+                task
+            ));
+        }
+    }
+    if relativistic.is_two_component() && task != Task::Energy {
+        return Err(format!(
+            "--rel {} (2C-X2C GHF/GKS) currently supports only --task energy (got {:?})",
+            relativistic.as_str(),
+            task
+        ));
+    }
     if relativistic.is_x2c()
+        && !relativistic.is_two_component()
         && matches!(
             task,
             Task::Ts
@@ -1649,6 +1782,7 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
                 | Task::Scan
                 | Task::Aimd
                 | Task::Conformers
+                | Task::Pbc
         )
     {
         return Err(format!(
@@ -1656,8 +1790,13 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
             task
         ));
     }
-    let input_path = if matches!(task, Task::Vibronic | Task::CrystalEmbed) {
-        input_path.unwrap_or_else(|| cif_path.clone().unwrap_or_default())
+    let input_path = if matches!(task, Task::Vibronic | Task::CrystalEmbed | Task::Pbc) {
+        input_path.unwrap_or_else(|| {
+            cif_path
+                .clone()
+                .or_else(|| poscar_path.clone())
+                .unwrap_or_default()
+        })
     } else {
         input_path.ok_or_else(|| {
             "Missing input .gjf/.xyz/.json file path (tip: pass <molecule.xyz>, -i <molecule.xyz>, or run 'calchem demo' / 'calchem doctor')".to_string()
@@ -1769,6 +1908,21 @@ pub(crate) fn parse_args_from(raw_args: &[String]) -> Result<CliArgs, String> {
         mecp_alpha,
         mecp_gap_tol,
         mecp_max_gperp,
+        lattice_str,
+        poscar_path,
+        kmesh_str,
+        band_path,
+        band_npts,
+        band_csv,
+        dos,
+        dos_sigma_ev,
+        dos_csv,
+        smearing_mode,
+        smearing_ev,
+        rsgdf_omega,
+        no_ewald_exxdiv,
+        soc_screen,
+        c_light_au,
     })
 }
 

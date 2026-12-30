@@ -6,11 +6,13 @@ pub mod ecp;
 pub mod eri;
 pub mod giao;
 pub mod one_electron;
+pub mod pbc;
 pub mod primitive;
 pub mod ris_aux;
 pub mod screening;
 pub mod symmetry;
 pub mod x2c;
+pub mod x2c_2c;
 
 use calchem_basis::BasisSet;
 use calchem_tensor::Tensor4D;
@@ -53,6 +55,10 @@ pub use one_electron::{
     shell_nuclear_block_with_charges, shell_overlap_block, shell_point_charge_block,
     validate_point_charges, ALPHA_FS_SQ_HALF,
 };
+pub use pbc::{
+    auto_rsgdf_omega, build_g_vectors, build_lattice_vectors, compute_ewald_nuclear_energy,
+    compute_madelung_constant, estimate_rcut, PbcOneElectronData, RsgdfEngine,
+};
 pub use primitive::{kinetic_primitive, nuclear_vrr, overlap_1d, overlap_primitive, GaussianPair};
 pub use ris_aux::{
     build_ris_auxiliary_basis, build_ris_metric_inv_sqrt, compute_ris_3center_mo_raw,
@@ -64,6 +70,10 @@ pub use x2c::{
     compute_sfx2c1e_adjoint_weights, compute_sfx2c1e_gradient, compute_sfx2c1e_hcore,
     compute_sfx2c1e_hcore_full, compute_sfx2c1e_hcore_with_c, compute_w_nuc, decontract_basis,
     UncontractedBasis, SPEED_OF_LIGHT_AU,
+};
+pub use x2c_2c::{
+    boettger_q_l, boettger_snso_factor, compute_amf_2e_so_correction, compute_w_2c_components,
+    compute_x2c2c_hcore, X2c2cResult,
 };
 
 /// Options controlling electron repulsion integral evaluation (screening, parallelism).

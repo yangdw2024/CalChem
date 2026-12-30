@@ -778,6 +778,11 @@ fn scf_gradient_core_rel(
             }
             g_nn_s
         }
+        calchem_model::RelativisticMode::X2c2c | calchem_model::RelativisticMode::X2c2c1e => {
+            return Err(calchem_model::CalcError::UnsupportedMethod(
+                "Analytic gradients for 2C-X2C (x2c-2c / x2c-2c-1e) are not supported yet".into(),
+            ));
+        }
     };
     if std::env::var_os("CALCHEM_PROFILE").is_some() {
         eprintln!(
