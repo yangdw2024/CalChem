@@ -2,6 +2,10 @@
 
 All notable changes to **CalChem** are documented in this file.
 
+## [v0.10.1] - 2026-12-31
+
+- **Release & CI Packaging Fixes**: Committed missing `docs/TUTORIAL.md` and `examples/` required by `release.yml` archive packaging; guarded headless `RI-UCCSD(T)` GPU fallback assertions on `calchem_cuda::is_cuda_available()`; serialized `CALCHEM_SCRATCH_DIR` cleanup in `test_dlpno_disk_streamed_b_ab_parity_and_cleanup`; switched `windows-2022` Release CUDA build to `--jobs 1` to avoid `nvcc/cicc` OOM. (Advances from unpublished tag `v0.10.0` per immutable-tag policy.)
+
 ## [v0.10.0] - 2026-12-30
 
 > **Release scope**: Closes all 4 pre-release P0 blockers (`DLPNO-CCSD(T0)` `TightPNO --gpu` host OOM, `2C-X2C snso` heavy-element diagnostics & verification, redline R3/R2 cleanup, and full-chain `0.10.0` version/documentation sync). `PBC`, `2C-X2C`, and `SA-CASSCF MECI` are explicitly marked **Experimental / Preview**. `v1.0.0` is reserved for M5–M7 stability, performance parity, monolith decomposition, and SemVer API freeze.

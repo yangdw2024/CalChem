@@ -1,6 +1,6 @@
 {
   "name": "@yangdw2024/calchem",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Zero-config cross-platform Node.js CLI launcher & auto-downloader for the native Rust/CUDA CalChem quantum chemistry engine.",
   "type": "module",
   "main": "./index.js",

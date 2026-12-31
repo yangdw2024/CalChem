@@ -17,7 +17,7 @@ import zipfile
 from pathlib import Path
 from typing import Sequence
 
-__version__ = "0.10.0"
+__version__ = "0.10.1"
 
 DEFAULT_RELEASE_BASE = "https://github.com/yangdw2024/CalChem/releases/download"
 
