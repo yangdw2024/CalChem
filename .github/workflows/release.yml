@@ -33,16 +33,19 @@ jobs:
             ext: ".exe"
             archive: zip
             cuda: true
+            jobs: 1
           - os: ubuntu-24.04
             asset: calchem_cli-linux-x86_64.tar.gz
             ext: ""
             archive: tar
             cuda: true
+            jobs: 2
           - os: macos-latest
             asset: calchem_cli-macos-arm64-cpu.tar.gz
             ext: ""
             archive: tar
             cuda: false
+            jobs: 4
     env:
       RAYON_NUM_THREADS: 4
       OMP_NUM_THREADS: 1
@@ -62,7 +65,7 @@ jobs:
         if: matrix.cuda
         env:
           CALCHEM_REQUIRE_CUDA: "1"
-        run: cargo build --release -p calchem-cli --jobs 2
+        run: cargo build --release -p calchem-cli --jobs ${{ matrix.jobs }}
       - name: Build Release Binary (macOS CPU)
         if: ${{ !matrix.cuda }}
         run: cargo build --release -p calchem-cli --jobs 4

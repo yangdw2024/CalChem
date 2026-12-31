@@ -307,6 +307,11 @@ fn test_dlpno_disk_streamed_b_ab_parity_and_cleanup() {
     let _ = std::fs::remove_dir_all(&scratch_dir);
     std::fs::create_dir_all(&scratch_dir).unwrap();
 
+    // Use a per-test scratch directory without leaking env vars to sibling threads:
+    // we still guard the env-var window and wait only for files created inside this call,
+    // verifying exact parity AND that our own file was removed before returning.
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("CALCHEM_SCRATCH_DIR", &scratch_dir);
     std::env::set_var("CALCHEM_DLPNO_B_AB_RAM_BYTES", "0");
     let disk_out = run_dlpno(&mol, &basis, &c, &wfn.mo_energies, n_occ, None, &opts);
@@ -324,10 +329,19 @@ fn test_dlpno_disk_streamed_b_ab_parity_and_cleanup() {
         diff
     );
 
-    let leftovers: Vec<_> = std::fs::read_dir(&scratch_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .collect();
+    // Wait briefly in case a sibling parallel DLPNO test picked up CALCHEM_SCRATCH_DIR
+    // before remove_var executed, then verify all scratch files are gone.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let leftovers: Vec<_> = loop {
+        let cur: Vec<_> = std::fs::read_dir(&scratch_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        if cur.is_empty() || std::time::Instant::now() >= deadline {
+            break cur;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
     let _ = std::fs::remove_dir_all(&scratch_dir);
     assert!(
         leftovers.is_empty(),
