@@ -3385,8 +3385,8 @@ mod uccsd_tests {
             res_gpu.e_triples.unwrap(),
             e_t_cpu
         );
-        assert_eq!(res_gpu.gpu_fallback_invocations, 0);
         if calchem_cuda::is_cuda_available() {
+            assert_eq!(res_gpu.gpu_fallback_invocations, 0);
             assert!(res_gpu.gpu_kernel_invocations > 0);
         }
     }
@@ -3428,8 +3428,8 @@ mod uccsd_tests {
         let diff_t = (res_gpu.e_triples.unwrap() - res_cpu.e_triples.unwrap()).abs();
         assert!(diff_ccsd < 1e-9, "O2 UCCSD GPU vs CPU mismatch: {diff_ccsd:.3e}");
         assert!(diff_t < 1e-9, "O2 U(T) GPU vs CPU mismatch: {diff_t:.3e}");
-        assert_eq!(res_gpu.gpu_fallback_invocations, 0);
         if calchem_cuda::is_cuda_available() {
+            assert_eq!(res_gpu.gpu_fallback_invocations, 0);
             assert!(res_gpu.gpu_kernel_invocations > 0);
         }
     }
