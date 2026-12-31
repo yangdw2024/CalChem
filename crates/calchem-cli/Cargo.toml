@@ -1,6 +1,6 @@
 [package]
 name = "calchem-cli"
-version = "0.10.1"
+version = "0.10.2"
 edition = "2021"
 
 license.workspace = true
@@ -13,19 +13,19 @@ name = "calchem_cli"
 path = "src/main.rs"
 
 [dependencies]
-calchem-model = { path = "../calchem-model", version = "0.10.1" }
-calchem-basis = { path = "../calchem-basis", version = "0.10.1" }
-calchem-tensor = { path = "../calchem-tensor", version = "0.10.1" }
-calchem-int = { path = "../calchem-int", version = "0.10.1" }
-calchem-dft = { path = "../calchem-dft", version = "0.10.1" }
-calchem-scf = { path = "../calchem-scf", version = "0.10.1" }
-calchem-grad = { path = "../calchem-grad", version = "0.10.1" }
-calchem-opt = { path = "../calchem-opt", version = "0.10.1" }
-calchem-solv = { path = "../calchem-solv", version = "0.10.1" }
-calchem-tddft = { path = "../calchem-tddft", version = "0.10.1" }
-calchem-vib = { path = "../calchem-vib", version = "0.10.1" }
-calchem-prop = { path = "../calchem-prop", version = "0.10.1" }
-calchem-cuda = { path = "../calchem-cuda", version = "0.10.1" }
+calchem-model = { path = "../calchem-model", version = "0.10.2" }
+calchem-basis = { path = "../calchem-basis", version = "0.10.2" }
+calchem-tensor = { path = "../calchem-tensor", version = "0.10.2" }
+calchem-int = { path = "../calchem-int", version = "0.10.2" }
+calchem-dft = { path = "../calchem-dft", version = "0.10.2" }
+calchem-scf = { path = "../calchem-scf", version = "0.10.2" }
+calchem-grad = { path = "../calchem-grad", version = "0.10.2" }
+calchem-opt = { path = "../calchem-opt", version = "0.10.2" }
+calchem-solv = { path = "../calchem-solv", version = "0.10.2" }
+calchem-tddft = { path = "../calchem-tddft", version = "0.10.2" }
+calchem-vib = { path = "../calchem-vib", version = "0.10.2" }
+calchem-prop = { path = "../calchem-prop", version = "0.10.2" }
+calchem-cuda = { path = "../calchem-cuda", version = "0.10.2" }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }

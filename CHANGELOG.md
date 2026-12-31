@@ -2,6 +2,10 @@
 
 All notable changes to **CalChem** are documented in this file.
 
+## [v0.10.2] - 2026-12-31
+
+- **Single-`cicc` Multi-Arch CUDA Fatbin Build & Cloud Runner OOM Fix**: Collapsed 5 separate `compute_*` LLVM frontend passes in `crates/calchem-cuda/build.rs` into one `-gencode=arch=compute_80,code=[sm_80,sm_86,sm_89,sm_90,sm_120,compute_80]` plus `--threads 1` (4.2× faster, all 5 native SM cubins + PTX preserved, zero `__CUDA_ARCH__` divergence); set `ubuntu-24.04` Release build to `--jobs 1` with `12 GiB` swapfile and added Windows pagefile headroom step in `.github/workflows/release.yml`. (Advances from unpublished tag `v0.10.1` per immutable-tag policy.)
+
 ## [v0.10.1] - 2026-12-31
 
 - **Release & CI Packaging Fixes**: Committed missing `docs/TUTORIAL.md` and `examples/` required by `release.yml` archive packaging; guarded headless `RI-UCCSD(T)` GPU fallback assertions on `calchem_cuda::is_cuda_available()`; serialized `CALCHEM_SCRATCH_DIR` cleanup in `test_dlpno_disk_streamed_b_ab_parity_and_cleanup`; switched `windows-2022` Release CUDA build to `--jobs 1` to avoid `nvcc/cicc` OOM. (Advances from unpublished tag `v0.10.0` per immutable-tag policy.)

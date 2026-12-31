@@ -235,13 +235,18 @@ fn resolve_windows_msvc_env(_ccbin: &Path) -> Option<(String, String)> {
 }
 
 fn push_gencode_args(cmd: &mut Command, archs: &[u32]) {
-    for &a in archs {
-        cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+    if archs.is_empty() {
+        return;
     }
-    // Always include PTX JIT fallback for forward compatibility across GPU generations
-    if let Some(&min_a) = archs.iter().min() {
-        cmd.arg(format!("-gencode=arch=compute_{min_a},code=compute_{min_a}"));
-    }
+    let mut sorted: Vec<u32> = archs.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let min_a = sorted[0];
+    // Run the heavy LLVM frontend (`cicc`) only ONCE at `compute_{min_a}`, then emit
+    // native cubins for every requested SM plus a PTX fallback for forward compatibility.
+    let mut codes: Vec<String> = sorted.iter().map(|a| format!("sm_{a}")).collect();
+    codes.push(format!("compute_{min_a}"));
+    cmd.arg(format!("-gencode=arch=compute_{min_a},code=[{}]", codes.join(",")));
 }
 
 fn compile_host_static_lib(
@@ -415,7 +420,7 @@ fn main() {
         fb_cmd.arg("-ccbin").arg(cc);
     }
     push_gencode_args(&mut fb_cmd, &archs);
-    fb_cmd.arg("--fatbin").arg("-O3");
+    fb_cmd.arg("--fatbin").arg("-O3").args(["--threads", "1"]);
     if cfg!(target_os = "windows") {
         fb_cmd.args([
             "-allow-unsupported-compiler",
