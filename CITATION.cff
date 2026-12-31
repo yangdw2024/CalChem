@@ -9,7 +9,7 @@ repository-code: "https://github.com/yangdw2024/CalChem"
 url: "https://github.com/yangdw2024/CalChem"
 authors:
   - family-names: "Yang"
-    given-names: "dw"
+    given-names: "Dewu"
     orcid: "https://orcid.org/0009-0006-6247-4924"
 abstract: "Memory-safe native pure Rust and dynamic CUDA electronic structure solver supporting HF, DFT, RI-MP2/SCS-MP2, RI-CCSD(T), FCI/CASSCF/SA-CASSCF/SC-NEVPT2, TD-DFT, RI-ADC(2), SFX2C-1e scalar relativity, GIAO NMR, EPR g/A tensors, QM/MM crystal embedding, analytical gradients/Hessians, solvation, and delocalized internal coordinate geometry optimization."
 keywords:

@@ -1,387 +1,912 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CalChem · Computational Chemistry (v0.10.2)</title>
-  <meta name="description" content="Single-binary pure Rust + dynamic CUDA quantum chemistry engine (DFT, r2SCAN-3c, RI-MP2, RI-CCSD(T), CASSCF/SC-NEVPT2, SFX2C-1e, EPR, GIAO NMR, TD-DFT, QCSchema) benchmarked across 5 engines." />
+  <title>CalChem · 25.6 MB Pure-Rust + Dynamic-CUDA Quantum Chemistry Engine (v0.10.2)</title>
+  <meta name="description" content="Single-binary pure Rust + dynamic CUDA quantum chemistry engine (25.6 MB). Zero Fortran/C++/Python runtime, 22/22 capabilities, verified across Gaussian 16, ORCA 6, PySCF, and REST." />
+  <meta name="theme-color" content="#050807" />
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="./assets/favicon.ico" sizes="any" />
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
+
+  <!-- Open Graph / Twitter Card -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="CalChem v0.10.2 · Quantum Chemistry in 25.6 MB" />
+  <meta property="og:description" content="Pure-Rust + dynamic-CUDA electronic structure engine. Zero Fortran/C++/Python runtime. Ready in 30 seconds via pip, npx, or portable binary." />
+  <meta property="og:url" content="https://yangdw2024.github.io/CalChem/" />
+  <meta property="og:image" content="https://yangdw2024.github.io/CalChem/assets/og-image-en.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="CalChem v0.10.2 · Pure-Rust + Dynamic-CUDA Quantum Chemistry" />
+  <meta name="twitter:description" content="25.6 MB single binary. Verified across 5 engines. Direct WaveCraft / Multiwfn / MolNova / DynaMol handoff." />
+  <meta name="twitter:image" content="https://yangdw2024.github.io/CalChem/assets/og-image-en.jpg" />
+
   <style>
     :root {
-      --bg: #fafbfd;
-      --surface: #ffffff;
-      --surface-muted: #f1f5f9;
-      --ink: #0f172a;
-      --ink-muted: #475569;
-      --ink-subtle: #64748b;
-      --border: #e2e8f0;
-      --border-strong: #cbd5e1;
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
-      --primary-soft: rgba(37, 99, 235, 0.08);
-      --term-bg: #0b1120;
-      --term-surface: #111a2e;
-      --term-border: #1e293b;
-      --term-text: #e2e8f0;
-      --green: #10b981;
+      --bg: #050807;
+      --bg-elev: #0b1016;
+      --bg-card: rgba(13, 19, 28, 0.78);
+      --bg-term: #060a10;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-hi: rgba(56, 189, 248, 0.42);
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
       --cyan: #38bdf8;
-      --radius: 14px;
-      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-      --shadow-lg: 0 24px 60px -15px rgba(15, 23, 42, 0.16);
-      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --glow-a: rgba(56, 189, 248, 0.16);
+      --glow-b: rgba(16, 185, 129, 0.12);
+      --nav-bg: rgba(5, 8, 7, 0.78);
+      --shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+      --radius: 16px;
+      --font: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --mono: "JetBrains Mono", "Cascadia Code", Consolas, "SF Mono", monospace;
     }
+
+    html[data-theme="light"] {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --bg-card: rgba(255, 255, 255, 0.90);
+      --bg-term: #0b1220;
+      --border: rgba(15, 23, 42, 0.10);
+      --border-hi: rgba(2, 132, 199, 0.42);
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #64748b;
+      --cyan: #0284c7;
+      --emerald: #059669;
+      --amber: #d97706;
+      --glow-a: rgba(2, 132, 199, 0.09);
+      --glow-b: rgba(5, 150, 105, 0.08);
+      --nav-bg: rgba(248, 250, 252, 0.85);
+      --shadow: 0 18px 42px rgba(15, 23, 42, 0.08);
+    }
+
     * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
+    html { scroll-behavior: smooth; overflow-x: hidden; }
     body {
       margin: 0;
-      font-family: var(--font-sans);
-      color: var(--ink);
-      background-color: var(--bg);
-      background-image:
-        linear-gradient(to right, rgba(15, 23, 42, 0.04) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(15, 23, 42, 0.04) 1px, transparent 1px);
-      background-size: 32px 32px;
-      line-height: 1.6;
+      font-family: var(--font);
+      background:
+        radial-gradient(980px 520px at 18% -6%, var(--glow-a), transparent 62%),
+        radial-gradient(860px 460px at 84% 4%, var(--glow-b), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.62;
       -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+      max-width: 100vw;
     }
+
     a { color: inherit; text-decoration: none; }
-    .container { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
-    header {
-      position: sticky; top: 0; z-index: 40;
-      background: rgba(250, 251, 253, 0.85);
-      backdrop-filter: blur(12px);
+    code, pre { font-family: var(--mono); }
+
+    /* Navbar */
+    .nav {
+      position: sticky; top: 0; z-index: 50;
+      background: var(--nav-bg);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
       border-bottom: 1px solid var(--border);
     }
-    .nav-inner { height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
-    .badge {
-      font-family: var(--font-mono); font-size: 11px; padding: 2px 8px;
-      border-radius: 999px; background: var(--primary-soft); color: var(--primary);
-      border: 1px solid rgba(37, 99, 235, 0.2);
+    .nav-inner {
+      max-width: 1160px; margin: 0 auto; padding: 12px 24px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
     }
-    .nav-links { display: flex; align-items: center; gap: 20px; font-size: 14px; color: var(--ink-muted); font-weight: 500; }
-    .nav-links a:hover { color: var(--ink); }
+    .brand {
+      display: inline-flex; align-items: center; gap: 10px;
+      font-weight: 800; font-size: 16.5px; letter-spacing: -0.02em;
+    }
+    .brand img { width: 30px; height: 30px; border-radius: 7px; display: block; }
+    .brand .ver {
+      font-size: 11px; font-weight: 700; font-family: var(--mono);
+      padding: 2px 7px; border-radius: 999px;
+      color: var(--cyan); border: 1px solid var(--border-hi);
+      background: rgba(56, 189, 248, 0.08);
+    }
+    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 13.5px; color: var(--text-muted); }
+    .nav-links a:hover { color: var(--text); }
     .nav-actions { display: flex; align-items: center; gap: 8px; }
-    .btn-ghost {
-      display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px;
-      font-size: 13px; font-weight: 600; border-radius: 9px;
-      border: 1px solid var(--border-strong); background: var(--surface); cursor: pointer;
+    .pill-btn {
+      appearance: none; cursor: pointer;
+      border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
+      border-radius: 9px; padding: 6px 12px; font-size: 12.5px; font-weight: 600;
+      font-family: var(--font); transition: border-color .18s, transform .15s;
     }
-    .btn-ghost:hover { background: var(--surface-muted); border-color: var(--ink); }
-    .hero { padding: 64px 0 36px; text-align: center; }
-    .pill {
-      display: inline-flex; align-items: center; gap: 8px; padding: 5px 14px;
-      border-radius: 999px; border: 1px solid var(--border-strong); background: #fff;
-      font-size: 12.5px; font-weight: 600; color: var(--ink-muted); margin-bottom: 20px;
+    .pill-btn:hover { border-color: var(--border-hi); }
+
+    /* Container & Sections */
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+    section { padding: 84px 0; }
+    .section-head { text-align: center; max-width: 720px; margin: 0 auto 44px; }
+    .kicker {
+      display: inline-block; font-size: 11.5px; font-weight: 700;
+      letter-spacing: 0.12em; text-transform: uppercase;
+      color: var(--cyan); margin-bottom: 10px;
     }
-    .pill-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2); }
-    h1 {
-      margin: 0 auto 16px; max-width: 820px;
-      font-size: clamp(34px, 5vw, 54px); line-height: 1.08; letter-spacing: -0.035em; font-weight: 800;
+    h2.sec-title {
+      margin: 0 0 12px; font-size: clamp(26px, 3.6vw, 38px);
+      line-height: 1.18; letter-spacing: -0.025em; font-weight: 800;
     }
-    .hero-sub { margin: 0 auto 28px; max-width: 720px; font-size: 17px; color: var(--ink-muted); }
-    .cta-row { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin-bottom: 40px; }
+    .sec-sub { margin: 0; color: var(--text-muted); font-size: 15.5px; }
+
+    /* Hero */
+    .hero { padding: 72px 0 60px; text-align: center; }
+    .hero-icon {
+      width: 96px; height: 96px; margin: 0 auto 22px; display: block;
+      filter: drop-shadow(0 14px 36px rgba(56, 189, 248, 0.25));
+    }
+    .hero-pill {
+      display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px;
+      padding: 6px 14px; border-radius: 999px; font-size: 12.2px; font-weight: 600;
+      font-family: var(--mono); max-width: 100%;
+      border: 1px solid var(--border); background: var(--bg-card); color: var(--text-muted);
+      margin-bottom: 22px;
+    }
+    .dot-ok {
+      width: 8px; height: 8px; border-radius: 50%; background: var(--emerald);
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+    }
+    h1.hero-title {
+      margin: 0 auto 18px; max-width: 860px;
+      font-size: clamp(34px, 5.4vw, 58px);
+      line-height: 1.10; letter-spacing: -0.035em; font-weight: 800;
+    }
+    .grad-text {
+      background: linear-gradient(110deg, var(--cyan) 10%, var(--emerald) 65%, #34d399 100%);
+      -webkit-background-clip: text; background-clip: text; color: transparent;
+    }
+    .hero-sub {
+      margin: 0 auto 30px; max-width: 680px;
+      font-size: clamp(15.5px, 1.9vw, 18px); color: var(--text-muted);
+    }
+    .hero-cta { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; margin-bottom: 42px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 12px 24px; border-radius: 11px; font-weight: 700; font-size: 14.5px;
+      transition: transform .15s, border-color .18s, box-shadow .18s;
+      border: 1px solid transparent; cursor: pointer;
+    }
+    .btn:hover { transform: translateY(-1px); }
     .btn-primary {
-      display: inline-flex; align-items: center; gap: 8px; padding: 12px 22px;
-      border-radius: 11px; background: var(--primary); color: #fff; font-size: 15px; font-weight: 600;
-      box-shadow: 0 8px 20px -6px rgba(37, 99, 235, 0.5);
+      background: linear-gradient(135deg, #0ea5e9, #10b981); color: #041016;
+      box-shadow: 0 10px 28px rgba(14, 165, 233, 0.26);
     }
-    .btn-primary:hover { background: var(--primary-hover); }
-    .btn-secondary {
-      display: inline-flex; align-items: center; gap: 8px; padding: 12px 22px;
-      border-radius: 11px; background: var(--surface); border: 1px solid var(--border-strong);
-      font-size: 15px; font-weight: 600;
+    .btn-ghost {
+      border-color: var(--border); background: var(--bg-card); color: var(--text);
     }
-    .btn-secondary:hover { background: var(--surface-muted); border-color: var(--ink); }
+    .btn-ghost:hover { border-color: var(--border-hi); }
 
-    .terminal-wrap {
-      max-width: 900px; margin: 0 auto 20px; text-align: left;
-      background: var(--term-bg); color: var(--term-text); border-radius: 16px;
-      border: 1px solid var(--term-border); box-shadow: var(--shadow-lg); overflow: hidden;
+    /* Terminal Card */
+    .terminal {
+      max-width: 820px; margin: 0 auto; text-align: left;
+      background: var(--bg-term); border: 1px solid var(--border);
+      border-radius: 16px; overflow: hidden; box-shadow: var(--shadow);
+      color: #e2e8f0;
     }
-    .term-header {
-      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
-      padding: 12px 18px; background: #0f172a; border-bottom: 1px solid var(--term-border);
+    .term-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 10px 14px;
+      background: rgba(255, 255, 255, 0.03); border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+      flex-wrap: wrap;
     }
-    .term-dots { display: flex; align-items: center; gap: 7px; }
-    .term-dots span { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
-    .dot-r { background: #ef4444; } .dot-y { background: #f59e0b; } .dot-g { background: #10b981; }
-    .term-title { font-family: var(--font-mono); font-size: 12px; color: #94a3b8; margin-left: 8px; }
-    .term-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
-    .term-tab {
-      font-family: var(--font-mono); font-size: 12px; padding: 5px 11px; border-radius: 7px;
-      border: 1px solid transparent; background: transparent; color: #94a3b8; cursor: pointer;
+    .term-dots { display: flex; gap: 7px; }
+    .term-dots i { width: 10px; height: 10px; border-radius: 50%; display: block; opacity: 0.85; }
+    .term-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .t-tab {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      color: #94a3b8; font-family: var(--mono); font-size: 12px; font-weight: 600;
+      padding: 4px 10px; border-radius: 7px; cursor: pointer;
     }
-    .term-tab.active { background: rgba(37, 99, 235, 0.22); border-color: rgba(56, 189, 248, 0.4); color: #fff; }
-    .term-modules {
-      padding: 14px 18px; background: var(--term-surface); border-bottom: 1px solid var(--term-border);
-      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    .t-tab.active {
+      color: #f8fafc; background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.35);
     }
-    .mod-chip {
-      display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 8px;
-      border: 1px solid #293548; background: rgba(15, 23, 42, 0.7); font-family: var(--font-mono);
-      font-size: 12px; color: #cbd5e1; cursor: pointer; user-select: none;
-    }
-    .mod-chip input { accent-color: #38bdf8; }
-    .mod-chip.checked { border-color: #38bdf8; background: rgba(56, 189, 248, 0.12); color: #fff; }
-    .term-code-box { position: relative; padding: 18px 20px; font-family: var(--font-mono); font-size: 13px; line-height: 1.65; overflow-x: auto; }
-    .term-code-box pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
     .copy-btn {
-      position: absolute; top: 14px; right: 14px; padding: 6px 12px; border-radius: 7px;
-      border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-family: var(--font-mono);
-      font-size: 12px; cursor: pointer;
+      appearance: none; border: 1px solid rgba(148, 163, 184, 0.25);
+      background: rgba(255, 255, 255, 0.04); color: #cbd5e1;
+      font-family: var(--mono); font-size: 11.5px; font-weight: 600;
+      padding: 4px 10px; border-radius: 7px; cursor: pointer;
     }
-    .copy-btn.copied { background: #065f46; border-color: #10b981; }
-
-    .unlocked-bar {
-      max-width: 900px; margin: 0 auto; background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 14px 18px; text-align: left; box-shadow: var(--shadow-sm);
-      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
-      font-size: 13px;
+    .copy-btn:hover { border-color: rgba(56, 189, 248, 0.55); color: #fff; }
+    .term-body {
+      margin: 0; padding: 20px 22px; font-size: 13px; line-height: 1.72;
+      overflow-x: auto; white-space: pre;
     }
-    .topic-list { display: flex; flex-wrap: wrap; gap: 6px; }
-    .topic-pill { font-family: var(--font-mono); font-size: 11px; padding: 2px 8px; border-radius: 6px; background: var(--surface-muted); border: 1px solid var(--border); color: var(--ink-muted); }
+    .tok-p { color: #38bdf8; }
+    .tok-ok { color: #34d399; }
+    .tok-dim { color: #64748b; }
+    .tok-num { color: #fbbf24; }
 
-    section { padding: 48px 0; }
-    h2 { margin: 0 0 8px; font-size: 26px; letter-spacing: -0.025em; }
-    .sec-p { margin: 0 0 24px; color: var(--ink-muted); font-size: 15px; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    /* Grids */
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
     .card {
-      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 20px; box-shadow: var(--shadow-sm);
+      background: var(--bg-card); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 24px;
+      transition: border-color .18s, transform .18s;
     }
-    .card h3 { margin: 0 0 8px; font-size: 16px; }
-    .card p { margin: 0; font-size: 14px; color: var(--ink-muted); }
+    .card:hover { border-color: var(--border-hi); transform: translateY(-2px); }
+    .card-num {
+      font-family: var(--mono); font-size: 12px; font-weight: 700;
+      color: var(--cyan); margin-bottom: 10px; display: inline-block;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 17.5px; letter-spacing: -0.015em; }
+    .card p { margin: 0; color: var(--text-muted); font-size: 14.2px; }
 
-    .pipeline {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px;
+    /* Status badge */
+    .badge {
+      display: inline-block; font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+      padding: 2px 8px; border-radius: 999px; vertical-align: middle; margin-left: 6px;
     }
-    .pipe-step {
-      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 18px; display: flex; align-items: center; gap: 12px; font-weight: 600; font-size: 14.5px;
-    }
-    .pipe-num {
-      width: 28px; height: 28px; border-radius: 8px; background: var(--primary); color: #fff;
-      display: grid; place-items: center; font-family: var(--font-mono); font-size: 13px; flex-shrink: 0;
+    .b-prod { color: var(--emerald); background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35); }
+    .b-prev { color: var(--amber); background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.38); }
+
+    /* 3-Step flow */
+    .step-card { position: relative; }
+    .step-code {
+      margin-top: 14px; padding: 10px 12px; border-radius: 10px;
+      background: var(--bg-term); color: #7dd3fc;
+      font-family: var(--mono); font-size: 11.4px; line-height: 1.5;
+      overflow-wrap: anywhere; word-break: break-word;
+      border: 1px solid rgba(148, 163, 184, 0.14);
     }
 
-    .media-frame {
-      background: var(--term-bg); border-radius: var(--radius); border: 1px solid var(--term-border); overflow: hidden;
+    /* Ecosystem cards */
+    .eco-list { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    .eco-chip {
+      font-size: 12.5px; font-weight: 600; padding: 6px 12px; border-radius: 9px;
+      background: rgba(56, 189, 248, 0.08); border: 1px solid var(--border);
+      color: var(--text);
     }
-    .media-bar {
-      padding: 9px 14px; background: #0f172a; border-bottom: 1px solid var(--term-border);
-      color: #cbd5e1; font-family: var(--font-mono); font-size: 12px;
-    }
-    .media-frame img { width: 100%; display: block; max-height: 400px; object-fit: contain; background: #0b1120; }
 
+    /* Benchmark figures */
+    .fig-card {
+      background: #ffffff; border: 1px solid var(--border);
+      border-radius: 14px; padding: 14px; margin-bottom: 18px;
+      box-shadow: var(--shadow);
+    }
+    .fig-card img { width: 100%; height: auto; display: block; border-radius: 8px; }
+    .fig-cap {
+      margin: 10px 4px 2px; font-size: 12.5px; color: #475569; text-align: center;
+    }
+
+    /* Comparison table */
+    .tbl-wrap {
+      overflow-x: auto; border: 1px solid var(--border);
+      border-radius: var(--radius); background: var(--bg-card);
+    }
+    table { width: 100%; border-collapse: collapse; min-width: 620px; font-size: 13.8px; }
+    th, td { padding: 13px 16px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { font-size: 12.2px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); background: rgba(148, 163, 184, 0.05); }
+    tr:last-child td { border-bottom: none; }
+    .yes { color: var(--emerald); font-weight: 700; }
+    .warn { color: var(--amber); font-weight: 600; }
+
+    /* Download table */
+    .dl-bar {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 22px;
+    }
+    .dl-card {
+      display: flex; flex-direction: column; gap: 4px;
+      padding: 16px 18px; border-radius: 12px;
+      background: var(--bg-card); border: 1px solid var(--border);
+      transition: border-color .18s;
+    }
+    .dl-card:hover { border-color: var(--border-hi); }
+    .dl-os { font-weight: 700; font-size: 15px; }
+    .dl-meta { font-family: var(--mono); font-size: 12px; color: var(--text-muted); }
+
+    /* FAQ Accordion */
+    .faq { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+    details.faq-item {
+      background: var(--bg-card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px 20px;
+    }
+    details.faq-item[open] { border-color: var(--border-hi); }
+    details.faq-item summary {
+      cursor: pointer; font-weight: 700; font-size: 15px; list-style: none;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    details.faq-item summary::-webkit-details-marker { display: none; }
+    details.faq-item summary::after { content: "+"; font-family: var(--mono); color: var(--cyan); font-size: 18px; }
+    details.faq-item[open] summary::after { content: "−"; }
+    details.faq-item p { margin: 12px 0 0; color: var(--text-muted); font-size: 14.2px; }
+
+    /* Footer CTA */
+    .cta-box {
+      text-align: center; padding: 54px 28px; border-radius: 22px;
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.12), rgba(16, 185, 129, 0.10));
+      border: 1px solid var(--border-hi);
+    }
     footer {
-      border-top: 1px solid var(--border); padding: 28px 0 42px; color: var(--ink-subtle); font-size: 13.5px;
+      border-top: 1px solid var(--border); padding: 34px 0 42px;
+      color: var(--text-dim); font-size: 13px;
     }
-    @media (max-width: 720px) { .nav-links { display: none; } .hero { padding: 42px 0 24px; } }
+    .foot-inner {
+      max-width: 1120px; margin: 0 auto; padding: 0 24px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    }
+    .foot-links { display: flex; gap: 18px; flex-wrap: wrap; }
+    .foot-links a:hover { color: var(--text); }
+
+    @media (max-width: 900px) {
+      .grid-3, .dl-bar { grid-template-columns: 1fr; }
+      .grid-2 { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+      section { padding: 54px 0; }
+      .hero { padding: 42px 0 36px; }
+    }
+    @media (max-width: 600px) {
+      .wrap, .nav-inner, .foot-inner { padding-left: 16px; padding-right: 16px; }
+      .brand { font-size: 15px; gap: 7px; }
+      .brand img { width: 26px; height: 26px; }
+      h1.hero-title { font-size: 30px; }
+      .hero-sub { font-size: 14.5px; }
+      .hero-pill { font-size: 10.8px; padding: 5px 11px; }
+      .term-body { font-size: 11.5px; padding: 14px; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <div class="container nav-inner">
-      <a class="brand" href="#top">
-        <svg width="26" height="26" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-          <rect width="28" height="28" rx="8" fill="#0F172A"/>
-          <path d="M9 14L13 10L19 16L15 20L9 14Z" fill="#38BDF8"/>
-          <circle cx="19" cy="9" r="2.2" fill="#2563EB"/>
-        </svg>
-        <span id="nav-name"></span>
-        <span class="badge" id="nav-ver"></span>
+  <!-- Navigation -->
+  <header class="nav">
+    <div class="nav-inner">
+      <a href="#top" class="brand">
+        <img src="./assets/icon-192.png" alt="CalChem icon" />
+        <span>CalChem</span>
+        <span class="ver">v0.10.2</span>
       </a>
-      <nav class="nav-links">
-        <a href="#installer" data-i18n="nav_install">Install</a>
-        <a href="./manual.html" data-i18n="nav_manual" style="color:var(--primary);font-weight:700;">Manual &amp; Builder</a>
-        <a href="#capabilities" data-i18n="nav_caps">Capabilities</a>
-        <a href="#architecture" data-i18n="nav_arch">Workflow</a>
-        <a href="https://yangdw2024.github.io/agy-marketplace/" data-i18n="nav_hub">All 28 Sites ↗</a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features" data-i18n="nav_features"></a>
+        <a href="#capabilities" data-i18n="nav_caps"></a>
+        <a href="#benchmarks" data-i18n="nav_bench"></a>
+        <a href="#faq" data-i18n="nav_faq"></a>
+        <a href="./manual.html" data-i18n="nav_manual"></a>
       </nav>
       <div class="nav-actions">
-        <button class="btn-ghost" id="lang-toggle" type="button">中文 / EN</button>
-        <a class="btn-ghost" id="gh-link" target="_blank" rel="noopener">GitHub ↗</a>
+        <button id="langBtn" class="pill-btn" type="button" aria-label="Toggle language">EN</button>
+        <button id="themeBtn" class="pill-btn" type="button" aria-label="Toggle theme">☀</button>
       </div>
     </div>
   </header>
 
   <main id="top">
+    <!-- Section 1: Hero -->
     <section class="hero">
-      <div class="container">
-        <div class="pill">
-          <span class="pill-dot"></span>
-          <span id="hero-pill"></span>
+      <div class="wrap">
+        <img src="./assets/icon-256.png" class="hero-icon" alt="CalChem 3D Quantum Orbital Icon" />
+        <div class="hero-pill">
+          <span class="dot-ok"></span>
+          <span data-i18n="hero_pill"></span>
         </div>
-        <h1 id="hero-title"></h1>
-        <p class="hero-sub" id="hero-sub"></p>
-        <div class="cta-row">
-          <a class="btn-primary" href="./manual.html" data-i18n="cta_manual">📖 中文说明书 &amp; 命令生成器</a>
-          <a class="btn-secondary" href="#installer" data-i18n="cta_install">Quick Install ↓</a>
-          <a class="btn-secondary" id="cta-repo" target="_blank" rel="noopener" data-i18n="cta_repo">Source on GitHub ↗</a>
-          <a class="btn-secondary" href="https://yangdw2024.github.io/agy-marketplace/" data-i18n="cta_hub">Ecosystem Hub</a>
-        </div>
-
-        <div class="terminal-wrap" id="installer">
-          <div class="term-header">
-            <div style="display:flex;align-items:center;">
-              <div class="term-dots"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span></div>
-              <span class="term-title" id="term-title"></span>
-            </div>
-            <div class="term-tabs">
-              <button class="term-tab active" data-tab="win" type="button">Windows PowerShell</button>
-              <button class="term-tab" data-tab="unix" type="button">macOS / Linux</button>
-              <button class="term-tab" data-tab="verify" type="button">Verify / Test</button>
-            </div>
-          </div>
-          <div class="term-modules" id="term-modules"></div>
-          <div class="term-code-box">
-            <button class="copy-btn" id="copy-cmd" type="button">Copy</button>
-            <pre id="cmd-output"></pre>
-          </div>
+        <h1 class="hero-title" id="heroTitle"></h1>
+        <p class="hero-sub" data-i18n="hero_sub"></p>
+        <div class="hero-cta">
+          <a href="#download" class="btn btn-primary" data-i18n="cta_download"></a>
+          <a href="./manual.html" class="btn btn-ghost" data-i18n="cta_manual"></a>
         </div>
 
-        <div class="unlocked-bar">
-          <div><strong data-i18n="selected_lbl">Active Modules:</strong> <span id="selected-summary"></span></div>
-          <div class="topic-list" id="topic-list"></div>
+        <!-- Interactive Terminal -->
+        <div class="terminal" role="region" aria-label="Quick install terminal">
+          <div class="term-bar">
+            <div class="term-dots" aria-hidden="true">
+              <i style="background:#ef4444"></i>
+              <i style="background:#f59e0b"></i>
+              <i style="background:#10b981"></i>
+            </div>
+            <div class="term-tabs" role="tablist">
+              <button class="t-tab active" data-tab="pip" type="button">pip</button>
+              <button class="t-tab" data-tab="npx" type="button">npx</button>
+              <button class="t-tab" data-tab="bin" type="button">Binary</button>
+              <button class="t-tab" data-tab="cargo" type="button">Cargo</button>
+            </div>
+            <button id="copyCmdBtn" class="copy-btn" type="button" data-i18n="copy"></button>
+          </div>
+          <pre id="termOutput" class="term-body"></pre>
         </div>
       </div>
     </section>
 
+    <!-- Section 2: Three Iron Laws -->
+    <section id="features">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker" data-i18n="laws_kicker"></span>
+          <h2 class="sec-title" data-i18n="laws_title"></h2>
+          <p class="sec-sub" data-i18n="laws_sub"></p>
+        </div>
+        <div class="grid-3">
+          <article class="card">
+            <span class="card-num">01</span>
+            <h3 data-i18n="law1_t"></h3>
+            <p data-i18n="law1_d"></p>
+          </article>
+          <article class="card">
+            <span class="card-num">02</span>
+            <h3 data-i18n="law2_t"></h3>
+            <p data-i18n="law2_d"></p>
+          </article>
+          <article class="card">
+            <span class="card-num">03</span>
+            <h3 data-i18n="law3_t"></h3>
+            <p data-i18n="law3_d"></p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: 60-Second Workflow -->
+    <section>
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker" data-i18n="flow_kicker"></span>
+          <h2 class="sec-title" data-i18n="flow_title"></h2>
+          <p class="sec-sub" data-i18n="flow_sub"></p>
+        </div>
+        <div class="grid-3">
+          <article class="card step-card">
+            <span class="card-num">STEP 01</span>
+            <h3 data-i18n="s1_t"></h3>
+            <p data-i18n="s1_d"></p>
+            <div class="step-code">pip install -U calchem-qc</div>
+          </article>
+          <article class="card step-card">
+            <span class="card-num">STEP 02</span>
+            <h3 data-i18n="s2_t"></h3>
+            <p data-i18n="s2_d"></p>
+            <div class="step-code">calchem doctor</div>
+          </article>
+          <article class="card step-card">
+            <span class="card-num">STEP 03</span>
+            <h3 data-i18n="s3_t"></h3>
+            <p data-i18n="s3_d"></p>
+            <div class="step-code">calchem mol.xyz -p standard --write-fchk mol.fchk</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: 6-Card Capability Matrix -->
     <section id="capabilities">
-      <div class="container">
-        <h2 data-i18n="caps_h2">Core Capabilities</h2>
-        <p class="sec-p" data-i18n="caps_p">Verified architecture, deterministic execution, and reproducible engineering standards.</p>
-        <div class="grid-2" id="caps-grid"></div>
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker" data-i18n="cap_kicker"></span>
+          <h2 class="sec-title" data-i18n="cap_title"></h2>
+          <p class="sec-sub" data-i18n="cap_sub"></p>
+        </div>
+        <div class="grid-3">
+          <article class="card">
+            <h3><span data-i18n="c1_t"></span><span class="badge b-prod">PROD</span></h3>
+            <p data-i18n="c1_d"></p>
+          </article>
+          <article class="card">
+            <h3><span data-i18n="c2_t"></span><span class="badge b-prod">PROD</span></h3>
+            <p data-i18n="c2_d"></p>
+          </article>
+          <article class="card">
+            <h3><span data-i18n="c3_t"></span><span class="badge b-prod">PROD</span></h3>
+            <p data-i18n="c3_d"></p>
+          </article>
+          <article class="card">
+            <h3><span data-i18n="c4_t"></span><span class="badge b-prod">PROD</span></h3>
+            <p data-i18n="c4_d"></p>
+          </article>
+          <article class="card">
+            <h3><span data-i18n="c5_t"></span><span class="badge b-prod">PROD</span></h3>
+            <p data-i18n="c5_d"></p>
+          </article>
+          <article class="card">
+            <h3><span data-i18n="c6_t"></span><span class="badge b-prev">PREVIEW</span></h3>
+            <p data-i18n="c6_d"></p>
+          </article>
+        </div>
       </div>
     </section>
 
-    <section id="architecture">
-      <div class="container">
-        <h2 data-i18n="arch_h2">Pipeline &amp; Visuals</h2>
-        <p class="sec-p" data-i18n="arch_p">End-to-end execution flow and real repository media.</p>
-        <div class="pipeline" id="pipeline-grid" style="margin-bottom:22px;"></div>
-        <div class="grid-2" id="media-grid"></div>
+    <!-- Section 5: Native CLI, QCSchema & Ecosystem -->
+    <section>
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker" data-i18n="eco_kicker"></span>
+          <h2 class="sec-title" data-i18n="eco_title"></h2>
+          <p class="sec-sub" data-i18n="eco_sub"></p>
+        </div>
+        <div class="grid-2">
+          <article class="card">
+            <h3 data-i18n="eco1_t"></h3>
+            <p data-i18n="eco1_d"></p>
+            <div class="step-code">calchem mol.xyz --task opv-params --preset standard --json</div>
+            <div class="eco-list">
+              <a class="eco-chip" href="https://github.com/yangdw2024/MolForge">MolForge</a>
+              <a class="eco-chip" href="https://github.com/yangdw2024/WaveCraft">WaveCraft</a>
+              <a class="eco-chip" href="https://github.com/yangdw2024/MolNova">MolNova</a>
+              <a class="eco-chip" href="https://github.com/yangdw2024/DynaMol">DynaMol</a>
+            </div>
+          </article>
+          <article class="card">
+            <h3 data-i18n="eco2_t"></h3>
+            <p data-i18n="eco2_d"></p>
+            <div class="step-code">calchem dimer.xyz --task tddft --root 1 --write-nto-fchk s1.fchk</div>
+            <div class="eco-list">
+              <span class="eco-chip">.fchk v3</span>
+              <span class="eco-chip">NTO .fchk</span>
+              <span class="eco-chip">G16 TD .log</span>
+              <span class="eco-chip">opv.qc_couplings.v1</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Benchmarks & Comparison Table -->
+    <section id="benchmarks">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker" data-i18n="bench_kicker"></span>
+          <h2 class="sec-title" data-i18n="bench_title"></h2>
+          <p class="sec-sub" data-i18n="bench_sub"></p>
+        </div>
+        <div class="fig-card">
+          <img src="./assets/bench_same_cond_cpu_and_gpu.svg" alt="CalChem Same-Host CPU 8T and Single-GPU 8T Wall-Time Benchmarks" />
+          <p class="fig-cap" data-i18n="fig1_cap"></p>
+        </div>
+        <div class="fig-card">
+          <img src="./assets/bench_accuracy_matrix.svg" alt="CalChem Five-Engine Accuracy Matrix on GMTKN55 and S66/S22" />
+          <p class="fig-cap" data-i18n="fig2_cap"></p>
+        </div>
+
+        <div class="tbl-wrap" style="margin-top:26px;">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="th_dim"></th>
+                <th>CalChem v0.10.2</th>
+                <th data-i18n="th_trad"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n="r1_k"></td>
+                <td class="yes" data-i18n="r1_c"></td>
+                <td data-i18n="r1_t"></td>
+              </tr>
+              <tr>
+                <td data-i18n="r2_k"></td>
+                <td class="yes" data-i18n="r2_c"></td>
+                <td data-i18n="r2_t"></td>
+              </tr>
+              <tr>
+                <td data-i18n="r3_k"></td>
+                <td class="yes" data-i18n="r3_c"></td>
+                <td data-i18n="r3_t"></td>
+              </tr>
+              <tr>
+                <td data-i18n="r4_k"></td>
+                <td class="warn" data-i18n="r4_c"></td>
+                <td data-i18n="r4_t"></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 7: FAQ Accordion -->
+    <section id="faq">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker">FAQ</span>
+          <h2 class="sec-title" data-i18n="faq_title"></h2>
+        </div>
+        <div class="faq">
+          <details class="faq-item" open>
+            <summary data-i18n="q1"></summary>
+            <p data-i18n="a1"></p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="q2"></summary>
+            <p data-i18n="a2"></p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="q3"></summary>
+            <p data-i18n="a3"></p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="q4"></summary>
+            <p data-i18n="a4"></p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="q5"></summary>
+            <p data-i18n="a5"></p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 8: Download & Footer CTA -->
+    <section id="download">
+      <div class="wrap">
+        <div class="cta-box">
+          <h2 class="sec-title" data-i18n="cta_end_t"></h2>
+          <p class="sec-sub" style="margin-bottom:24px;" data-i18n="cta_end_d"></p>
+          <div class="hero-cta" style="margin-bottom:10px;">
+            <a href="https://github.com/yangdw2024/CalChem/releases/latest" class="btn btn-primary" data-i18n="cta_rel"></a>
+            <a href="./manual.html" class="btn btn-ghost" data-i18n="cta_manual"></a>
+          </div>
+          <div class="dl-bar" style="text-align:left; max-width:820px; margin:24px auto 0;">
+            <a class="dl-card" href="https://github.com/yangdw2024/CalChem/releases/latest/download/calchem_cli-windows-x86_64.zip">
+              <span class="dl-os">Windows x64</span>
+              <span class="dl-meta">25.69 MB · CPU + Dynamic CUDA</span>
+            </a>
+            <a class="dl-card" href="https://github.com/yangdw2024/CalChem/releases/latest/download/calchem_cli-linux-x86_64.tar.gz">
+              <span class="dl-os">Linux x64</span>
+              <span class="dl-meta">25.35 MB · CPU + Dynamic CUDA</span>
+            </a>
+            <a class="dl-card" href="https://github.com/yangdw2024/CalChem/releases/latest/download/calchem_cli-macos-arm64-cpu.tar.gz">
+              <span class="dl-os">macOS arm64</span>
+              <span class="dl-meta">6.72 MB · Apple Silicon CPU</span>
+            </a>
+          </div>
+        </div>
       </div>
     </section>
   </main>
 
   <footer>
-    <div class="container" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;">
-      <span id="footer-left"></span>
-      <span><a href="https://yangdw2024.github.io/agy-marketplace/" style="text-decoration:underline;" data-i18n="footer_hub">← Back to 28-Project Ecosystem Hub</a></span>
+    <div class="foot-inner">
+      <span>© 2026 Dewu Yang (yangdw2024) · Apache-2.0 License</span>
+      <div class="foot-links">
+        <a href="https://github.com/yangdw2024/CalChem">GitHub</a>
+        <a href="https://pypi.org/project/calchem-qc/">PyPI</a>
+        <a href="https://www.npmjs.com/package/@yangdw2024/calchem">npm</a>
+        <a href="https://crates.io/crates/calchem-cli">crates.io</a>
+        <a href="https://doi.org/10.5281/zenodo.24931948">Zenodo DOI</a>
+      </div>
     </div>
   </footer>
 
   <script>
-    const DATA = {"name": "CalChem", "ver": "v0.10.2", "lic": "APACHE-2.0", "cat": "Computational Chemistry", "en_sub": "Single-binary pure Rust + dynamic CUDA quantum chemistry engine (DFT, r2SCAN-3c, RI-MP2, RI-CCSD(T), CASSCF/SC-NEVPT2, SFX2C-1e, EPR, GIAO NMR, TD-DFT, QCSchema) benchmarked across 5 engines.", "zh_sub": "单二进制纯 Rust + 动态 CUDA 量子化学计算引擎（DFT、r2SCAN-3c、RI-MP2、RI-CCSD(T)、CASSCF/SC-NEVPT2、SFX2C-1e、EPR、GIAO NMR、TD-DFT 与 QCSchema），完成五大引擎国际基准集实测标定。", "modules": [{"id": "pypi", "label": "PyPI Zero-Config (pip)", "checked": true, "win": "pip install -U calchem-qc\ncalchem doctor\ncalchem demo", "unix": "pip install -U calchem-qc\ncalchem doctor\ncalchem demo", "verify": "calchem doctor"}, {"id": "npm", "label": "npx Instant Run (Node.js)", "checked": false, "win": "npx @yangdw2024/calchem doctor\nnpx @yangdw2024/calchem demo", "unix": "npx @yangdw2024/calchem doctor\nnpx @yangdw2024/calchem demo", "verify": "npx @yangdw2024/calchem --version"}, {"id": "rel", "label": "GitHub Release Portable", "checked": false, "win": "Invoke-WebRequest https://github.com/yangdw2024/CalChem/releases/latest/download/calchem_cli-windows-x86_64.zip -OutFile calchem.zip\nExpand-Archive calchem.zip -DestinationPath calchem_portable -Force\n.\\calchem_portable\\calchem_cli.exe doctor", "unix": "curl -L https://github.com/yangdw2024/CalChem/releases/latest/download/calchem_cli-linux-x86_64.tar.gz | tar -xz\n./calchem_cli doctor", "verify": "./calchem_cli demo"}, {"id": "cli", "label": "Build from Source (Cargo)", "checked": false, "win": "cargo build --release -p calchem-cli --jobs 2", "unix": "cargo build --release -p calchem-cli --jobs 2", "verify": ".\\target\\release\\calchem_cli.exe doctor"}], "caps": [["DFT / r2SCAN-3c / RIJCOSX", "Pure Rust SCF + D3BJ/D4/gCP + consumer GPU acceleration"], ["RI-MP2 / RI-CCSD(T) / SC-NEVPT2", "g-shell (L=4) correlation & string-based FCI/SA-CASSCF"], ["SFX2C-1e / GIAO NMR / EPR g & A", "All-electron scalar relativity & magnetic resonance spectra"], ["Single-Binary Dynamic CUDA", "Zero hard libcudart/libcublas deps with 3-tier CPU fallback"]], "pipeline": ["Input (.xyz / .gjf / .cif / QCSchema)", "Pure Rust + Dynamic CUDA Solver", "JSON / .fchk / Multi-Engine Audit"], "media": [{"label": "docs/media/demo.gif", "url": "https://raw.githubusercontent.com/yangdw2024/CalChem/master/docs/media/demo.gif"}], "topics": ["computational-chemistry", "cuda", "dft", "quantum-chemistry", "rust", "scientific-computing", "tddft", "ccsd-t", "nevpt2", "x2c"], "doi": "10.5281/zenodo.24931948", "repoUrl": "https://github.com/yangdw2024/CalChem"};
     const I18N = {
-      en: {
-        nav_install: "Install", nav_manual: "Manual & Builder", cta_manual: "📖 Manual & Command Builder", nav_caps: "Capabilities", nav_arch: "Workflow", nav_hub: "All 28 Sites ↗",
-        cta_install: "Quick Install ↓", cta_repo: "Source on GitHub ↗", cta_hub: "Ecosystem Hub",
-        selected_lbl: "Selected:", caps_h2: "Core Capabilities",
-        caps_p: "Verified architecture, deterministic execution, and reproducible engineering standards.",
-        arch_h2: "Pipeline & Visuals", arch_p: "End-to-end execution flow and repository assets.",
-        footer_hub: "← Back to 28-Project Ecosystem Hub"
-      },
       zh: {
-        nav_install: "安装终端", nav_manual: "说明书 & 命令生成器", cta_manual: "📖 在线说明书 & 命令生成器", nav_caps: "核心能力", nav_arch: "工作流与演示", nav_hub: "28 个项目总站 ↗",
-        cta_install: "一键配置安装 ↓", cta_repo: "GitHub 源码 ↗", cta_hub: "返回生态总站",
-        selected_lbl: "已选模块:", caps_h2: "核心特性与工程边界",
-        caps_p: "严格遵循可复现验证、零硬编码与安全隔离标准的开源实现。",
-        arch_h2: "架构流水线与实机演示", arch_p: "端到端运行链路与仓库真实演示素材。",
-        footer_hub: "← 返回 28 个自建项目官网总览"
+        nav_features: "底层架构", nav_caps: "能力矩阵", nav_bench: "实测基准", nav_faq: "FAQ", nav_manual: "交互手册",
+        hero_pill: "v0.10.2 · Apache-2.0 · 4/4 CI Green · 单二进制零依赖",
+        hero_title_html: '25.6 MB 量子化学引擎，<br /><span class="grad-text">装完就能算。</span>',
+        hero_sub: "20.9 万行纯 Rust + 三层动态 CUDA 内核，零 Fortran / C++ / Python 运行时依赖。22/22 能力覆盖，已完成 Gaussian 16、ORCA 6、PySCF 与 REST 同宿主机实测标定。",
+        cta_download: "立即下载 v0.10.2",
+        cta_manual: "查看交互手册",
+        copy: "复制命令", copied: "已复制 ✓",
+        laws_kicker: "WHY PURE RUST + CUDA",
+        laws_title: "三条不妥协的底层铁律",
+        laws_sub: "告别几 GB 依赖环境与动态库缺失报错，让量子化学像日常命令行工具一样可靠。",
+        law1_t: "零 Fortran / C++ / Python 依赖",
+        law1_d: "14 个模块化 Rust Workspace crate（20.9 万行源码），从积分内核到 CPKS Hessian 原生编译为单个可执行文件。",
+        law2_t: "单二进制三层动态 CUDA",
+        law2_d: "运行时动态加载 nvcuda.dll / libcuda.so.1（零硬链接 cudart/cublas）。有 NVIDIA 显卡秒加速，无显卡无损回退多核 CPU。",
+        law3_t: "透明开源与五引擎校验",
+        law3_d: "所有基准数字均源自仓库内落盘日志，纯 CPU 8T 与单卡 8T+GPU 分栏呈现，Preview 方法与精度残差如实披露。",
+        flow_kicker: "QUICKSTART",
+        flow_title: "从下载到出结果，全程 60 秒",
+        flow_sub: "无需手写输入卡空行格式，无需手动 formchk 转换。",
+        s1_t: "一键安装或解压即用",
+        s1_d: "通过 pip、npx 或 GitHub Release 压缩包获取 25.6 MB 单文件可执行程序，自动完成 SHA-256 校验。",
+        s2_t: "运行 doctor 自检",
+        s2_d: "30 ms 内自动探测 CPU 线程数、NVIDIA 显卡显存与内置水分子实时 DFT 收敛性。",
+        s3_t: "一条 preset 出结果",
+        s3_d: "直接喂入 .xyz 坐标，一键输出总能量、能隙、优化构型与 WaveCraft / Multiwfn 兼容的 .fchk 波函数。",
+        cap_kicker: "CAPABILITIES",
+        cap_title: "6 大核心计算能力矩阵",
+        cap_sub: "清晰区分生产可用（PROD）与预览态（PREVIEW）能力，绝不模糊边界。",
+        c1_t: "杂化 DFT & RIJCOSX",
+        c1_d: "原生支持 RHF/UHF/RKS/UKS、meta-GGA、r2SCAN-3c、D3BJ/D4 与半数值 RIJCOSX 加速，含解析梯度与 CPKS 频率。",
+        c2_t: "RI-MP2 & DLPNO-CCSD(T0)",
+        c2_d: "支持 g 轨道 (L=4) DF-RHF/RI-MP2 与 RI-CCSD(T)；M1 升级后 TS_H_N2O UCCSD(T) CPU 8T 收敛耗时 55.97 s（原超时）。",
+        c3_t: "激发态 TD-DFT & ADC(2)",
+        c3_d: "闭/开壳层 Full-LR TD-DFT、RI-ADC(2)、SOMF(1X) 旋轨耦合、空穴-电子分析与 NTO .fchk / G16 .log 导出。",
+        c4_t: "多参考态 CASSCF / NEVPT2",
+        c4_d: "原生 String-based FCI、SA-CASSCF 与多态 SC-NEVPT2，Water (6e,5o) 单卡仅 1.30 s（24.6× ORCA）。",
+        c5_t: "相对论 X2C & NMR / EPR",
+        c5_d: "全电子 SFX2C-1e、GIAO NMR（Caffeine Fine CPU 8T 27.5 s，偏差 0.0005 ppm）与 EPR g/A 张量（5.86 s）。",
+        c6_t: "周期性固体 PBC & 2C-X2C",
+        c6_d: "绝缘体/分子晶体 RSGDF 能带与 DOS、二分量 2C-X2C/amfX2C 与 MECI 预览态。CPU 8T 尚慢于 PySCF，暂缺周期性梯度。",
+        eco_kicker: "ECOSYSTEM & AGENTS",
+        eco_title: "原生 CLI、QCSchema 与生态协同",
+        eco_sub: "算完即画、算完即传，无缝连接 OPV 开源科研工具链与 AI Agent 工作流。",
+        eco1_t: "结构化 JSON 与 AI Agent 友好",
+        eco1_d: "加上 --json 或 --qcschema 即可输出纯净机器可读结果，零进度日志污染，适合 Python 脚本与 Agent 调度。",
+        eco2_t: "直连 WaveCraft / Multiwfn / MolNova",
+        eco2_d: "导出标准 Gaussian v3 .fchk、NTO .fchk 与兼容 TD .log，拖入即可出 600 DPI 出版级轨道、ESP 与光谱图。",
+        bench_kicker: "VERIFIED BENCHMARKS",
+        bench_title: "实测基准与架构对比",
+        bench_sub: "AMD Ryzen 7 9700X（限定 8 计算线程，16 GB 内存）+ RTX 5060 Ti 8 GiB 串行落盘实测。",
+        fig1_cap: "图 1：左栏严格为纯 CPU 8T vs 纯 CPU 8T；右栏单列 CalChem 8T + RTX 5060 Ti（fb = 0），绝不混比。",
+        fig2_cap: "图 2：GMTKN55 与 S66/S22 跨引擎误差矩阵（数据 100% 源自 docs/INTERNATIONAL_BENCHMARKS_V090.md）。",
+        th_dim: "对比维度", th_trad: "传统 Fortran / Python 套件",
+        r1_k: "安装包体积与依赖", r1_c: "25.6 MB 单文件 · 零运行库依赖", r1_t: "数 GB，常需 Conda / Intel MPI / GCC",
+        r2_k: "GPU 支持方式", r2_c: "单二进制动态加载（无卡自动回退）", r2_t: "常需单独编译 CUDA 版本或仅 CPU",
+        r3_k: "输入与后处理格式", r3_c: "原生 .xyz / --preset / .fchk / JSON", r3_t: "固定空行输入卡 + 手动 formchk 转换",
+        r4_k: "周期性固体 & 超重 2C", r4_c: "Preview（PBC 慢于 PySCF 1.5–10.5×）", r4_t: "成熟全面（如 PySCF / Gaussian 16）",
+        faq_title: "下载前你可能关心这些",
+        q1: "没有 NVIDIA 显卡能正常使用吗？",
+        a1: "完全可以。Windows 和 Linux 单二进制采用动态 CUDA 加载，无显卡或无驱动时零报错自动走多核 AVX2/AVX-512 CPU 计算；macOS Apple Silicon 原生提供 NEON CPU 版（6.72 MB）。",
+        q2: "8 GB 消费级显卡和 16 GB 内存能算多大分子？",
+        a2: "全部官方基准正是在 16 GB 内存 + 8 GiB RTX 5060 Ti 上完成的。DFT / RIJCOSX 与 TD-DFT 可流畅计算 24–36+ 原子有机分子；DLPNO-CCSD(T0) 已内置动态分批与磁盘流式防 OOM 机制。",
+        q3: "计算精度和 Gaussian 16 / ORCA / PySCF 差多少？",
+        a3: "在对齐球谐/笛卡尔基组与格点后，GMTKN55 闭壳层 B3LYP-D3BJ/def2-TZVP 反应能 MAE 为 0.0011（vs PySCF）/ 0.0014 kcal mol⁻¹（vs G16），Caffeine GIAO NMR 偏差 0.0005 ppm。",
+        q4: "为什么把 PBC、2C-X2C 和 MECI 标为 Preview？",
+        a4: "遵循科学诚实原则：这些模块目前在单点或小体系上可收敛，但尚存在性能或导数覆盖缺口（如 PBC 暂缺周期性梯度与 HSE06、amfX2C 耗时偏长、MECP 暂缺同自旋解析 NACV），因此明确标注 Preview。",
+        q5: "学术论文中如何正确引用 CalChem？",
+        a5: "请引用 Dewu Yang（Yang, Dewu），ORCID: 0009-0006-6247-4924，Zenodo DOI: 10.5281/zenodo.24931948（完整 BibTeX 与 CITATION.cff 见仓库根目录）。",
+        cta_end_t: "准备好开始第一次计算了吗？",
+        cta_end_d: "下载单个 25.6 MB 可执行文件，或直接通过 pip / npx 在 30 秒内完成自检。",
+        cta_rel: "前往 GitHub Releases",
+      },
+      en: {
+        nav_features: "Architecture", nav_caps: "Capabilities", nav_bench: "Benchmarks", nav_faq: "FAQ", nav_manual: "Manual",
+        hero_pill: "v0.10.2 · Apache-2.0 · 4/4 CI Green · Single Binary",
+        hero_title_html: '25.6 MB Quantum Chemistry.<br /><span class="grad-text">Ready in 30 Seconds.</span>',
+        hero_sub: "209k LOC pure Rust + 3-tier dynamic CUDA core with zero Fortran, C++, or Python runtime dependencies. 22/22 capabilities, verified against Gaussian 16, ORCA 6, PySCF, and REST.",
+        cta_download: "Download v0.10.2",
+        cta_manual: "Interactive Manual",
+        copy: "Copy", copied: "Copied ✓",
+        laws_kicker: "WHY PURE RUST + CUDA",
+        laws_title: "Three Uncompromising Engineering Rules",
+        laws_sub: "No multi-gigabyte environments, no missing libcudart errors — quantum chemistry as crisp as a modern CLI.",
+        law1_t: "Zero Fortran / C++ / Python Runtime",
+        law1_d: "14 modular Rust workspace crates (209k LOC) compiled natively from integrals to CPKS Hessians into a single portable binary.",
+        law2_t: "Single-Binary Dynamic CUDA",
+        law2_d: "Loads nvcuda.dll / libcuda.so.1 dynamically at runtime (zero hard cudart/cublas links). Instant GPU speedup when present, seamless CPU fallback otherwise.",
+        law3_t: "Open & 5-Engine Verified",
+        law3_d: "Every published metric maps directly to on-disk benchmark logs. Pure CPU 8T and single-GPU 8T results are strictly separated; Preview gaps are disclosed upfront.",
+        flow_kicker: "QUICKSTART",
+        flow_title: "Download to First Result in 60 Seconds",
+        flow_sub: "No brittle blank-line input cards, no manual formchk conversions.",
+        s1_t: "Install or Extract",
+        s1_d: "Grab the 25.6 MB single binary via pip, npx, or GitHub Releases with automatic SHA-256 verification.",
+        s2_t: "Run doctor Check",
+        s2_d: "Probes CPU threads, NVIDIA CUDA VRAM, and runs a <30 ms live H2O self-test.",
+        s3_t: "Launch with One Preset",
+        s3_d: "Feed any .xyz file and export energies, gaps, optimized geometry, and WaveCraft/Multiwfn-ready .fchk files.",
+        cap_kicker: "CAPABILITIES",
+        cap_title: "Six Core Electronic Structure Pillars",
+        cap_sub: "Clear separation between production-ready (PROD) and preview (PREVIEW) modules.",
+        c1_t: "Hybrid DFT & RIJCOSX",
+        c1_d: "Native RHF/UHF/RKS/UKS, meta-GGAs, r2SCAN-3c, D3BJ/D4, and semi-numerical RIJCOSX with analytic gradients & CPKS frequencies.",
+        c2_t: "RI-MP2 & DLPNO-CCSD(T0)",
+        c2_d: "g-shell (L=4) DF-RHF/RI-MP2 and RI-CCSD(T). M1 CPU 8T upgrades run TS_H_N2O UCCSD(T) in 55.97 s (prior >240 s timeout).",
+        c3_t: "TD-DFT & RI-ADC(2)",
+        c3_d: "Closed/open-shell Full-LR TD-DFT, RI-ADC(2), SOMF(1X) SOC, hole-electron indices, NTO .fchk, and G16-compatible TD .log export.",
+        c4_t: "CASSCF & SC-NEVPT2",
+        c4_d: "String-based FCI, SA-CASSCF, and multi-state SC-NEVPT2. Water (6e,5o) runs in 1.30 s on single GPU (24.6× faster than ORCA).",
+        c5_t: "X2C Relativity, NMR & EPR",
+        c5_d: "All-electron SFX2C-1e, GIAO NMR (Caffeine Fine CPU 8T: 27.5 s, 0.0005 ppm vs PySCF), and EPR g/A tensors (5.86 s).",
+        c6_t: "Periodic Solids PBC & 2C-X2C",
+        c6_d: "Insulator/molecular-crystal RSGDF bands & DOS, 2C-X2C/amfX2C, and MECI preview. CPU 8T is still slower than PySCF with no periodic gradients.",
+        eco_kicker: "ECOSYSTEM & AGENTS",
+        eco_title: "Native CLI, QCSchema & Ecosystem Handoff",
+        eco_sub: "Compute once, pipe cleanly into figure rendering, transport simulation, or AI Agent orchestration.",
+        eco1_t: "Clean JSON & Agent Ready",
+        eco1_d: "Pass --json or --qcschema for pure machine-readable output with zero progress-bar pollution.",
+        eco2_t: "Direct WaveCraft / Multiwfn / MolNova",
+        eco2_d: "Exports Gaussian v3 .fchk, NTO .fchk, and TD .log ready for 600 DPI orbitals, ESP surfaces, and UV-Vis spectra.",
+        bench_kicker: "VERIFIED BENCHMARKS",
+        bench_title: "Measured Benchmarks & Architecture Comparison",
+        bench_sub: "Serial same-host runs on AMD Ryzen 7 9700X (8 compute threads, 16 GB RAM) + RTX 5060 Ti 8 GiB.",
+        fig1_cap: "Fig 1: Panel (a) compares pure CPU 8T only; Panel (b) reports single-GPU 8T + RTX 5060 Ti (fb = 0) separately.",
+        fig2_cap: "Fig 2: GMTKN55 & S66/S22 cross-engine accuracy matrix (source: docs/INTERNATIONAL_BENCHMARKS_V090.md).",
+        th_dim: "Dimension", th_trad: "Legacy Fortran / Python Suites",
+        r1_k: "Install Footprint", r1_c: "25.6 MB single binary · zero runtime deps", r1_t: "Multiple GB, Conda / Intel MPI / GCC",
+        r2_k: "GPU Acceleration", r2_c: "Dynamic CUDA loading (auto CPU fallback)", r2_t: "Separate CUDA builds or CPU-only",
+        r3_k: "Input & Post-Processing", r3_c: "Direct .xyz / --preset / .fchk / JSON", r3_t: "Strict route cards + manual formchk",
+        r4_k: "PBC Solids & Heavy 2C", r4_c: "Preview (1.5–10.5× slower than PySCF)", r4_t: "Mature & broad (PySCF / Gaussian 16)",
+        faq_title: "Questions Before You Download",
+        q1: "Does CalChem run without an NVIDIA GPU?",
+        a1: "Yes. Windows and Linux binaries load CUDA dynamically at runtime and fall back cleanly to multi-core AVX2/AVX-512 CPU when no driver is present. macOS Apple Silicon ships a native 6.72 MB NEON CPU binary.",
+        q2: "How large a molecule fits on an 8 GB GPU and 16 GB RAM?",
+        a2: "All official benchmarks were executed on 16 GB host RAM and an 8 GiB RTX 5060 Ti. DFT/RIJCOSX and TD-DFT run comfortably on 24–36+ atom molecules; DLPNO-CCSD(T0) uses dynamic memory batching and disk streaming to prevent OOM.",
+        q3: "How close are energies to Gaussian 16, ORCA, and PySCF?",
+        a3: "With matched spherical/Cartesian basis and grids, GMTKN55 closed-shell B3LYP-D3BJ/def2-TZVP MAE is 0.0011 (vs PySCF) / 0.0014 kcal mol⁻¹ (vs G16), and Caffeine GIAO NMR matches PySCF within 0.0005 ppm.",
+        q4: "Why are PBC, 2C-X2C, and MECI marked as Preview?",
+        a4: "Honest disclosure: they converge on single points and small benchmarks today, but still have known gaps (no periodic gradients/HSE06 in PBC, slow amfX2C 2e screening, no same-spin NACV in MECP).",
+        q5: "How should I cite CalChem in a paper?",
+        a5: "Cite Dewu Yang (Yang, Dewu), ORCID: 0009-0006-6247-4924, Zenodo DOI: 10.5281/zenodo.24931948. See CITATION.cff and README.md for BibTeX.",
+        cta_end_t: "Ready for your first calculation?",
+        cta_end_d: "Download the 25.6 MB binary or verify your machine in 30 seconds via pip / npx.",
+        cta_rel: "Open GitHub Releases",
       }
     };
 
-    let lang = localStorage.getItem("agy_site_lang") || (navigator.language.startsWith("zh") ? "zh" : "en");
-    let activeTab = "win";
+    const TERM_CMDS = {
+      pip: {
+        raw: "pip install -U calchem-qc\ncalchem doctor\ncalchem demo",
+        html:
+`<span class="tok-p">$</span> pip install -U calchem-qc
+<span class="tok-p">$</span> calchem doctor
+<span class="tok-ok">✓</span> CalChem v0.10.2  ·  8 CPU threads  ·  RTX 5060 Ti (8.0 GiB CUDA ready)
+<span class="tok-ok">✓</span> Live H2O self-test converged in <span class="tok-num">24 ms</span>
+<span class="tok-p">$</span> calchem demo
+<span class="tok-ok">✓</span> E(B3LYP/def2-SVP) = <span class="tok-num">-76.35982 Ha</span>  ·  Gap = <span class="tok-num">8.61 eV</span>`
+      },
+      npx: {
+        raw: "npx @yangdw2024/calchem doctor\nnpx @yangdw2024/calchem demo",
+        html:
+`<span class="tok-p">$</span> npx @yangdw2024/calchem doctor
+<span class="tok-ok">✓</span> Single binary cached &amp; SHA-256 verified
+<span class="tok-ok">✓</span> Zero Python / Fortran / C++ runtime required
+<span class="tok-p">$</span> npx @yangdw2024/calchem demo`
+      },
+      bin: {
+        raw: "curl -LO https://github.com/yangdw2024/CalChem/releases/latest/download/calchem_cli-linux-x86_64.tar.gz\ntar -xzf calchem_cli-linux-x86_64.tar.gz\n./calchem_cli doctor",
+        html:
+`<span class="tok-dim"># Windows x64: 25.69 MB · Linux x64: 25.35 MB · macOS arm64: 6.72 MB</span>
+<span class="tok-p">$</span> curl -LO .../calchem_cli-linux-x86_64.tar.gz
+<span class="tok-p">$</span> tar -xzf calchem_cli-linux-x86_64.tar.gz
+<span class="tok-p">$</span> ./calchem_cli doctor`
+      },
+      cargo: {
+        raw: "cargo install --git https://github.com/yangdw2024/CalChem calchem-cli\ncalchem_cli doctor",
+        html:
+`<span class="tok-p">$</span> cargo install --git https://github.com/yangdw2024/CalChem calchem-cli
+<span class="tok-dim"># Builds 14-crate pure-Rust workspace (zero C/Fortran deps)</span>
+<span class="tok-p">$</span> calchem_cli doctor`
+      }
+    };
 
-    document.getElementById("nav-name").textContent = DATA.name;
-    document.getElementById("nav-ver").textContent = DATA.ver;
-    document.getElementById("gh-link").href = DATA.repoUrl;
-    document.getElementById("cta-repo").href = DATA.repoUrl;
-    document.getElementById("hero-pill").textContent = `${DATA.cat} · ${DATA.ver} · ${DATA.lic}`;
-    document.getElementById("hero-title").textContent = DATA.name;
-    document.getElementById("term-title").textContent = `terminal — ${DATA.name}`;
-    document.getElementById("topic-list").innerHTML = DATA.topics.slice(0, 6).map(t => `<span class="topic-pill">#${t}</span>`).join("");
+    let activeLang = (() => {
+      const q = new URLSearchParams(location.search).get("lang");
+      if (q === "zh" || q === "en") return q;
+      return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+    })();
+    let activeTab = "pip";
 
-    document.getElementById("caps-grid").innerHTML = DATA.caps.map(([title, desc]) => `
-      <div class="card"><h3>${title}</h3><p>${desc}</p></div>
-    `).join("");
-
-    document.getElementById("pipeline-grid").innerHTML = DATA.pipeline.map((step, i) => `
-      <div class="pipe-step"><span class="pipe-num">${i + 1}</span><span>${step}</span></div>
-    `).join("");
-
-    document.getElementById("media-grid").innerHTML = DATA.media.map(m => `
-      <div class="media-frame">
-        <div class="media-bar">${m.label}</div>
-        <img src="${m.url}" alt="${DATA.name} ${m.label}" loading="lazy" />
-      </div>
-    `).join("");
-
-    const modWrap = document.getElementById("term-modules");
-    modWrap.innerHTML = `<span style="font-size:12px;font-weight:600;color:#94a3b8;margin-right:4px;">Modules:</span>` +
-      DATA.modules.map((m, idx) => `
-        <label class="mod-chip ${m.checked ? "checked" : ""}">
-          <input type="checkbox" class="mod-cb" data-idx="${idx}" ${m.checked ? "checked" : ""} />
-          ${m.label}
-        </label>
-      `).join("");
-
-    function renderTerminal() {
-      const cbs = Array.from(document.querySelectorAll(".mod-cb"));
-      const chosen = cbs.filter(cb => cb.checked).map(cb => DATA.modules[Number(cb.dataset.idx)]);
-      document.querySelectorAll(".mod-chip").forEach(chip => {
-        const cb = chip.querySelector("input");
-        chip.classList.toggle("checked", cb && cb.checked);
-      });
-      const lines = chosen.length
-        ? chosen.map(m => m[activeTab] || m.win)
-        : [lang === "zh" ? "# 请至少勾选一个模块" : "# Select at least one module above"];
-      document.getElementById("cmd-output").textContent = lines.join("\n");
-      document.getElementById("selected-summary").textContent = chosen.map(m => m.label).join(" + ") || "None";
-    }
-
-    function applyLang() {
-      const dict = I18N[lang];
+    function applyLang(lang) {
+      activeLang = lang;
+      const d = I18N[lang];
+      document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
       document.querySelectorAll("[data-i18n]").forEach(el => {
         const k = el.getAttribute("data-i18n");
-        if (dict[k]) el.textContent = dict[k];
+        if (d[k]) el.textContent = d[k];
       });
-      document.getElementById("hero-sub").textContent = lang === "zh" ? DATA.zh_sub : DATA.en_sub;
-      document.getElementById("lang-toggle").textContent = lang === "zh" ? "EN / 中文" : "中文 / EN";
-      const doiPart = DATA.doi ? ` · DOI ${DATA.doi}` : "";
-      document.getElementById("footer-left").textContent = `© 2026 yangdw2024 · ${DATA.name} ${DATA.ver} (${DATA.lic})${doiPart}`;
-      renderTerminal();
+      document.getElementById("heroTitle").innerHTML = d.hero_title_html;
+      document.getElementById("langBtn").textContent = lang === "zh" ? "EN" : "中文";
+      const ogImg = lang === "zh"
+        ? "https://yangdw2024.github.io/CalChem/assets/og-image-zh.jpg"
+        : "https://yangdw2024.github.io/CalChem/assets/og-image-en.jpg";
+      document.querySelector('meta[property="og:image"]')?.setAttribute("content", ogImg);
     }
 
-    document.getElementById("lang-toggle").addEventListener("click", () => {
-      lang = lang === "zh" ? "en" : "zh";
-      localStorage.setItem("agy_site_lang", lang);
-      applyLang();
+    function applyTab(tab) {
+      activeTab = tab;
+      document.querySelectorAll(".t-tab").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+      document.getElementById("termOutput").innerHTML = TERM_CMDS[tab].html;
+    }
+
+    document.getElementById("langBtn").addEventListener("click", () => {
+      applyLang(activeLang === "zh" ? "en" : "zh");
     });
-    document.querySelectorAll(".term-tab").forEach(btn => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".term-tab").forEach(b => b.classList.remove("active"));
-        btn.classList.add("active");
-        activeTab = btn.dataset.tab;
-        renderTerminal();
-      });
+    document.getElementById("themeBtn").addEventListener("click", () => {
+      const html = document.documentElement;
+      const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      html.setAttribute("data-theme", next);
+      document.getElementById("themeBtn").textContent = next === "dark" ? "☀" : "☾";
     });
-    modWrap.addEventListener("change", renderTerminal);
-    document.getElementById("copy-cmd").addEventListener("click", async () => {
+    document.querySelectorAll(".t-tab").forEach(btn => {
+      btn.addEventListener("click", () => applyTab(btn.dataset.tab));
+    });
+    document.getElementById("copyCmdBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("copyCmdBtn");
       try {
-        await navigator.clipboard.writeText(document.getElementById("cmd-output").textContent);
-        const btn = document.getElementById("copy-cmd");
-        btn.textContent = lang === "zh" ? "已复制 ✓" : "Copied ✓";
-        btn.classList.add("copied");
-        setTimeout(() => { btn.textContent = "Copy"; btn.classList.remove("copied"); }, 1500);
-      } catch (_) {}
+        await navigator.clipboard.writeText(TERM_CMDS[activeTab].raw);
+        btn.textContent = I18N[activeLang].copied;
+        setTimeout(() => { btn.textContent = I18N[activeLang].copy; }, 1600);
+      } catch {
+        btn.textContent = I18N[activeLang].copy;
+      }
     });
 
-    applyLang();
+    applyLang(activeLang);
+    applyTab("pip");
   </script>
 </body>
 </html>

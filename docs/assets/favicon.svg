@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="bgFav" cx="50%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#132A4F"/>
+      <stop offset="100%" stop-color="#070D1D"/>
+    </radialGradient>
+    <linearGradient id="cyanLobe" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="emLobe" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bgFav)" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.5"/>
+  <!-- 4 d-orbital lobes -->
+  <ellipse cx="22.5" cy="22.5" rx="6.8" ry="11.2" transform="rotate(-45 22.5 22.5)" fill="url(#emLobe)"/>
+  <ellipse cx="41.5" cy="22.5" rx="6.8" ry="11.2" transform="rotate(45 41.5 22.5)" fill="url(#cyanLobe)"/>
+  <ellipse cx="22.5" cy="41.5" rx="6.8" ry="11.2" transform="rotate(45 22.5 41.5)" fill="url(#cyanLobe)"/>
+  <ellipse cx="41.5" cy="41.5" rx="6.8" ry="11.2" transform="rotate(-45 41.5 41.5)" fill="url(#emLobe)"/>
+  <!-- tilted rings -->
+  <ellipse cx="32" cy="32" rx="22" ry="9" transform="rotate(-24 32 32)" fill="none" stroke="#E2E8F0" stroke-width="2" stroke-opacity="0.9"/>
+  <ellipse cx="32" cy="32" rx="22.5" ry="9" transform="rotate(26 32 32)" fill="none" stroke="#F59E0B" stroke-width="1.8"/>
+  <!-- central sapphire core -->
+  <circle cx="32" cy="32" r="5.2" fill="#38BDF8"/>
+  <circle cx="32" cy="32" r="2.6" fill="#E0F2FE"/>
+</svg>
